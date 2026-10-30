@@ -1,0 +1,1023 @@
+import {
+  BackgroundAsset,
+  CharacterAsset,
+  CharacterExpression,
+  SceneConfig,
+  ExportPackage,
+  AiProviderConfig,
+  ImportedStoryRecord,
+  BookRecord,
+} from '../../types/vn';
+import { DeepSeekParser } from '../deepseekParser';
+
+/**
+ * Storage abstraction interface.
+ * Can be implemented by IndexedDBAssetRepository (client-side)
+ * or later CloudStorageAssetRepository (S3 / Firebase / Supabase)
+ * without altering any visual novel UI components.
+ */
+export interface IAssetRepository {
+  // Backgrounds
+  getBackgrounds(): Promise<BackgroundAsset[]>;
+  getBackground(id: string): Promise<BackgroundAsset | null>;
+  saveBackground(bg: BackgroundAsset, imageBlob?: Blob): Promise<void>;
+  deleteBackground(id: string): Promise<void>;
+
+  // Characters
+  getCharacters(): Promise<CharacterAsset[]>;
+  getCharacter(id: string): Promise<CharacterAsset | null>;
+  saveCharacter(char: CharacterAsset): Promise<void>;
+  saveCharacterExpression(
+    characterId: string,
+    expressionSlug: string,
+    label: string,
+    imageBlob: Blob
+  ): Promise<void>;
+  deleteCharacterExpression(characterId: string, expressionSlug: string): Promise<void>;
+  deleteCharacter(id: string): Promise<void>;
+
+  // Blobs
+  getBlob(blobId: string): Promise<Blob | null>;
+  getBlobUrl(blobId: string): Promise<string | null>;
+  saveBlob(blobId: string, blob: Blob): Promise<void>;
+  deleteBlob(blobId: string): Promise<void>;
+
+  // Scenes
+  getScenes(): Promise<SceneConfig[]>;
+  getScene(id: string): Promise<SceneConfig | null>;
+  saveScene(scene: SceneConfig): Promise<void>;
+  deleteScene(id: string): Promise<void>;
+
+  // Imported Stories & Story Bibles
+  getImportedStories(): Promise<ImportedStoryRecord[]>;
+  getImportedStory(id: string): Promise<ImportedStoryRecord | null>;
+  saveImportedStory(story: ImportedStoryRecord): Promise<void>;
+  deleteImportedStory(id: string): Promise<void>;
+  getActiveStoryId(): Promise<string | null>;
+  setActiveStoryId(id: string | null): Promise<void>;
+  repairPollutedStories(): Promise<{ repairedCount: number }>;
+
+  // Books
+  getBooks(): Promise<BookRecord[]>;
+  getBook(id: string): Promise<BookRecord | null>;
+  saveBook(book: BookRecord): Promise<void>;
+  deleteBook(id: string): Promise<void>;
+  getActiveBookId(): Promise<string | null>;
+  setActiveBookId(id: string | null): Promise<void>;
+  backupPreMigration(): Promise<{ timestamp: number; storyCount: number; backupKey: string }>;
+  getPreMigrationBackup(): Promise<any | null>;
+  migrateExistingStoryToBook1(): Promise<BookRecord | null>;
+
+  // Settings & Key-Value
+  getAiSettings(): Promise<AiProviderConfig | null>;
+  saveAiSettings(settings: AiProviderConfig): Promise<void>;
+  getSetting<T = any>(key: string): Promise<T | null>;
+  saveSetting<T = any>(key: string, value: T): Promise<void>;
+
+  // Export / Import
+  exportPackage(): Promise<ExportPackage>;
+  importPackage(data: ExportPackage): Promise<{ importedBgs: number; importedChars: number; importedScenes: number }>;
+
+  // Storage Stats
+  getStorageEstimate(): Promise<{ usedBytes: number; quotaBytes: number; percent: number }>;
+
+  // Reset
+  clearAll(): Promise<void>;
+}
+
+const DB_NAME = 'novelcraft_engine_db';
+const DB_VERSION = 3;
+
+export class IndexedDBAssetRepository implements IAssetRepository {
+  private dbPromise: Promise<IDBDatabase> | null = null;
+  private urlCache: Map<string, string> = new Map();
+
+  private getDB(): Promise<IDBDatabase> {
+    if (this.dbPromise) return this.dbPromise;
+
+    this.dbPromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+
+      request.onupgradeneeded = (event) => {
+        const db = (event.target as IDBOpenDBRequest).result;
+        if (!db.objectStoreNames.contains('blobs')) {
+          db.createObjectStore('blobs');
+        }
+        if (!db.objectStoreNames.contains('backgrounds')) {
+          db.createObjectStore('backgrounds', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('characters')) {
+          db.createObjectStore('characters', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('scenes')) {
+          db.createObjectStore('scenes', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('imported_stories')) {
+          db.createObjectStore('imported_stories', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('settings')) {
+          db.createObjectStore('settings');
+        }
+        if (!db.objectStoreNames.contains('books')) {
+          db.createObjectStore('books', { keyPath: 'id' });
+        }
+      };
+
+      request.onsuccess = () => {
+        resolve(request.result);
+      };
+
+      request.onerror = () => {
+        reject(request.error);
+      };
+    });
+
+    return this.dbPromise;
+  }
+
+  // --- Backgrounds ---
+  async getBackgrounds(): Promise<BackgroundAsset[]> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('backgrounds', 'readonly');
+      const store = tx.objectStore('backgrounds');
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getBackground(id: string): Promise<BackgroundAsset | null> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('backgrounds', 'readonly');
+      const store = tx.objectStore('backgrounds');
+      const req = store.get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveBackground(bg: BackgroundAsset, imageBlob?: Blob): Promise<void> {
+    const db = await this.getDB();
+    if (imageBlob) {
+      await this.saveBlob(bg.blobId, imageBlob);
+    }
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('backgrounds', 'readwrite');
+      const store = tx.objectStore('backgrounds');
+      const req = store.put(bg);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async deleteBackground(id: string): Promise<void> {
+    const bg = await this.getBackground(id);
+    if (bg?.blobId) {
+      await this.deleteBlob(bg.blobId);
+    }
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('backgrounds', 'readwrite');
+      const store = tx.objectStore('backgrounds');
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // --- Characters ---
+  async getCharacters(): Promise<CharacterAsset[]> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('characters', 'readonly');
+      const store = tx.objectStore('characters');
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getCharacter(id: string): Promise<CharacterAsset | null> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('characters', 'readonly');
+      const store = tx.objectStore('characters');
+      const req = store.get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveCharacter(char: CharacterAsset): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('characters', 'readwrite');
+      const store = tx.objectStore('characters');
+      const req = store.put(char);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveCharacterExpression(
+    characterId: string,
+    expressionSlug: string,
+    label: string,
+    imageBlob: Blob
+  ): Promise<void> {
+    const char = await this.getCharacter(characterId);
+    if (!char) {
+      throw new Error(`Character "${characterId}" does not exist.`);
+    }
+
+    const blobId = `char_${characterId}_${expressionSlug}_${Date.now()}`;
+    await this.saveBlob(blobId, imageBlob);
+
+    // If an old expression had a blob, delete old blob if distinct
+    const oldExpr = char.expressions[expressionSlug];
+    if (oldExpr && oldExpr.blobId && oldExpr.blobId !== blobId) {
+      await this.deleteBlob(oldExpr.blobId);
+    }
+
+    const updatedExpressions: Record<string, CharacterExpression> = {
+      ...char.expressions,
+      [expressionSlug]: {
+        expression: expressionSlug,
+        blobId,
+        label: label || expressionSlug,
+        mimeType: imageBlob.type || 'image/png',
+        updatedAt: Date.now(),
+      },
+    };
+
+    const updatedChar: CharacterAsset = {
+      ...char,
+      expressions: updatedExpressions,
+      defaultExpression: char.defaultExpression || expressionSlug,
+      updatedAt: Date.now(),
+    };
+
+    await this.saveCharacter(updatedChar);
+  }
+
+  async deleteCharacterExpression(characterId: string, expressionSlug: string): Promise<void> {
+    const char = await this.getCharacter(characterId);
+    if (!char) return;
+
+    const expr = char.expressions[expressionSlug];
+    if (expr?.blobId) {
+      await this.deleteBlob(expr.blobId);
+    }
+
+    const newExpressions = { ...char.expressions };
+    delete newExpressions[expressionSlug];
+
+    const remainingKeys = Object.keys(newExpressions);
+    let newDefault = char.defaultExpression;
+    if (newDefault === expressionSlug) {
+      newDefault = remainingKeys[0] || '';
+    }
+
+    await this.saveCharacter({
+      ...char,
+      expressions: newExpressions,
+      defaultExpression: newDefault,
+      updatedAt: Date.now(),
+    });
+  }
+
+  async deleteCharacter(id: string): Promise<void> {
+    const char = await this.getCharacter(id);
+    if (char) {
+      for (const expr of Object.values(char.expressions)) {
+        if (expr.blobId) {
+          await this.deleteBlob(expr.blobId);
+        }
+      }
+    }
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('characters', 'readwrite');
+      const store = tx.objectStore('characters');
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // --- Blobs ---
+  async getBlob(blobId: string): Promise<Blob | null> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('blobs', 'readonly');
+      const store = tx.objectStore('blobs');
+      const req = store.get(blobId);
+      req.onsuccess = () => resolve((req.result as Blob) || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getBlobUrl(blobId: string): Promise<string | null> {
+    if (this.urlCache.has(blobId)) {
+      return this.urlCache.get(blobId)!;
+    }
+    const blob = await this.getBlob(blobId);
+    if (!blob) return null;
+    const url = URL.createObjectURL(blob);
+    this.urlCache.set(blobId, url);
+    return url;
+  }
+
+  async saveBlob(blobId: string, blob: Blob): Promise<void> {
+    const db = await this.getDB();
+    // Revoke cached URL if it exists
+    if (this.urlCache.has(blobId)) {
+      URL.revokeObjectURL(this.urlCache.get(blobId)!);
+      this.urlCache.delete(blobId);
+    }
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('blobs', 'readwrite');
+      const store = tx.objectStore('blobs');
+      const req = store.put(blob, blobId);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async deleteBlob(blobId: string): Promise<void> {
+    if (this.urlCache.has(blobId)) {
+      URL.revokeObjectURL(this.urlCache.get(blobId)!);
+      this.urlCache.delete(blobId);
+    }
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('blobs', 'readwrite');
+      const store = tx.objectStore('blobs');
+      const req = store.delete(blobId);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // --- Scenes ---
+  async getScenes(): Promise<SceneConfig[]> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('scenes', 'readonly');
+      const store = tx.objectStore('scenes');
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getScene(id: string): Promise<SceneConfig | null> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('scenes', 'readonly');
+      const store = tx.objectStore('scenes');
+      const req = store.get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveScene(scene: SceneConfig): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('scenes', 'readwrite');
+      const store = tx.objectStore('scenes');
+      const req = store.put(scene);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async deleteScene(id: string): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('scenes', 'readwrite');
+      const store = tx.objectStore('scenes');
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // --- Imported Stories & Story Bibles ---
+  async getImportedStories(): Promise<ImportedStoryRecord[]> {
+    const db = await this.getDB();
+    const stories: ImportedStoryRecord[] = await new Promise((resolve, reject) => {
+      const tx = db.transaction('imported_stories', 'readonly');
+      const store = tx.objectStore('imported_stories');
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+
+    // Automatic migration: repair any polluted stories in-place
+    const sanitizedStories: ImportedStoryRecord[] = [];
+    for (const story of stories) {
+      const { repairedStory, wasRepaired } = DeepSeekParser.sanitizeStoryRecord(story);
+      if (wasRepaired) {
+        // Save back to preserve clean state in IndexedDB
+        await this.saveImportedStory(repairedStory);
+        sanitizedStories.push(repairedStory);
+      } else {
+        sanitizedStories.push(story);
+      }
+    }
+
+    return sanitizedStories;
+  }
+
+  async getImportedStory(id: string): Promise<ImportedStoryRecord | null> {
+    const db = await this.getDB();
+    const story: ImportedStoryRecord | null = await new Promise((resolve, reject) => {
+      const tx = db.transaction('imported_stories', 'readonly');
+      const store = tx.objectStore('imported_stories');
+      const req = store.get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+
+    if (!story) return null;
+
+    const { repairedStory, wasRepaired } = DeepSeekParser.sanitizeStoryRecord(story);
+    if (wasRepaired) {
+      await this.saveImportedStory(repairedStory);
+      return repairedStory;
+    }
+    return story;
+  }
+
+  async repairPollutedStories(): Promise<{ repairedCount: number }> {
+    const db = await this.getDB();
+    const rawStories: ImportedStoryRecord[] = await new Promise((resolve, reject) => {
+      const tx = db.transaction('imported_stories', 'readonly');
+      const store = tx.objectStore('imported_stories');
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+
+    let repairedCount = 0;
+    for (const story of rawStories) {
+      const { repairedStory, wasRepaired } = DeepSeekParser.sanitizeStoryRecord(story);
+      if (wasRepaired) {
+        await this.saveImportedStory(repairedStory);
+        repairedCount++;
+      }
+    }
+    return { repairedCount };
+  }
+
+
+  async saveImportedStory(story: ImportedStoryRecord): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('imported_stories', 'readwrite');
+      const store = tx.objectStore('imported_stories');
+      const req = store.put(story);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async deleteImportedStory(id: string): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('imported_stories', 'readwrite');
+      const store = tx.objectStore('imported_stories');
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getActiveStoryId(): Promise<string | null> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('settings', 'readonly');
+      const store = tx.objectStore('settings');
+      const req = store.get('active_story_id');
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async setActiveStoryId(id: string | null): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('settings', 'readwrite');
+      const store = tx.objectStore('settings');
+      const req = id ? store.put(id, 'active_story_id') : store.delete('active_story_id');
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // --- Books ---
+  async getBooks(): Promise<BookRecord[]> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('books', 'readonly');
+      const store = tx.objectStore('books');
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const books = (req.result || []) as BookRecord[];
+        // Sort by lastPlayedAt descending, then updatedAt descending
+        books.sort((a, b) => (b.lastPlayedAt || b.updatedAt || 0) - (a.lastPlayedAt || a.updatedAt || 0));
+        resolve(books);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getBook(id: string): Promise<BookRecord | null> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('books', 'readonly');
+      const store = tx.objectStore('books');
+      const req = store.get(id);
+      req.onsuccess = () => resolve((req.result as BookRecord) || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveBook(book: BookRecord): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('books', 'readwrite');
+      const store = tx.objectStore('books');
+      const req = store.put(book);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async deleteBook(id: string): Promise<void> {
+    const db = await this.getDB();
+    const activeId = await this.getActiveBookId();
+    if (activeId === id) {
+      await this.setActiveBookId(null);
+    }
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('books', 'readwrite');
+      const store = tx.objectStore('books');
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getActiveBookId(): Promise<string | null> {
+    return this.getSetting<string>('active_book_id');
+  }
+
+  async setActiveBookId(id: string | null): Promise<void> {
+    if (id) {
+      await this.saveSetting('active_book_id', id);
+    } else {
+      const db = await this.getDB();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('settings', 'readwrite');
+        const store = tx.objectStore('settings');
+        const req = store.delete('active_book_id');
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      });
+    }
+  }
+
+  // --- Key-Value Settings ---
+  async getSetting<T = any>(key: string): Promise<T | null> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('settings', 'readonly');
+      const store = tx.objectStore('settings');
+      const req = store.get(key);
+      req.onsuccess = () => resolve(req.result !== undefined ? (req.result as T) : null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveSetting<T = any>(key: string, value: T): Promise<void> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('settings', 'readwrite');
+      const store = tx.objectStore('settings');
+      const req = store.put(value, key);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // --- Safe Pre-Migration Backup & Migration ---
+  async backupPreMigration(): Promise<{ timestamp: number; storyCount: number; backupKey: string }> {
+    const db = await this.getDB();
+    const stores = ['imported_stories', 'backgrounds', 'characters', 'scenes', 'settings'];
+    const snapshot: Record<string, any[]> = {};
+
+    for (const sName of stores) {
+      snapshot[sName] = await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(sName, 'readonly');
+          const store = tx.objectStore(sName);
+          const req = store.getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => resolve([]);
+        } catch {
+          resolve([]);
+        }
+      });
+    }
+
+    const backupKey = 'backup_pre_book_migration';
+    const backupData = {
+      timestamp: Date.now(),
+      version: DB_VERSION,
+      snapshot,
+    };
+
+    await this.saveSetting(backupKey, backupData);
+    return {
+      timestamp: backupData.timestamp,
+      storyCount: snapshot['imported_stories']?.length || 0,
+      backupKey,
+    };
+  }
+
+  async getPreMigrationBackup(): Promise<any | null> {
+    return this.getSetting('backup_pre_book_migration');
+  }
+
+  async migrateExistingStoryToBook1(): Promise<BookRecord | null> {
+    // Idempotency check: reload must never duplicate or re-run migration
+    const isMigrated = await this.getSetting<boolean>('book_migration_v1_complete');
+    if (isMigrated) {
+      const existingBooks = await this.getBooks();
+      const activeId = await this.getActiveBookId();
+      if (activeId) {
+        const activeBook = existingBooks.find((b) => b.id === activeId);
+        if (activeBook) return activeBook;
+      }
+      return existingBooks[0] || null;
+    }
+
+    // 1. Create safe pre-migration backup before touching anything
+    await this.backupPreMigration();
+
+    // 2. Discover existing HP story in storage
+    const stories = await this.getImportedStories();
+    let primaryStory = stories.find((s) => {
+      const titleLower = (s.title || '').toLowerCase();
+      return (
+        titleLower.includes('draco') ||
+        titleLower.includes('hospital wing') ||
+        titleLower.includes('grey line') ||
+        titleLower.includes('hogwarts')
+      );
+    }) || stories[0];
+
+    // If no stories exist at all, construct starter HP (1) story record
+    if (!primaryStory) {
+      const storyBibleText = `# STORY BIBLE: HOGWARTS CHRONICLES (AUTHORITATIVE CANON)
+## CONTINUITY RULES
+- The Hospital Wing is patrolled by Madam Pomfrey until midnight.
+- Draco Malfoy is secretly recovering from a cursed artifact accident, hiding the truth from his family.
+- The player character is a trusted confidant who stayed by his side despite curfew warnings.
+- The Slytherin common room must remain unaware of his injury.
+
+## CHARACTER PROFILES
+### Draco Malfoy
+- Personality: Guarded, cynical, defensive, yet quiet and vulnerable when alone in the dark.
+- Facts: Recovering in the corner bed of the Hospital Wing; wand hidden under his pillow; refuses to return to the Slytherin common room until the dark marks fade.`;
+
+      primaryStory = {
+        id: `story_the_grey_line_${Date.now()}`,
+        title: 'The Grey Line: Chapter One',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        transcriptFileName: 'deepseek_draco_hospital_wing.json',
+        originalTranscriptJson: JSON.stringify({
+          messages: [
+            {
+              message_id: 3273,
+              role: 'user',
+              content: 'You stay silent, pulling up a wooden chair beside his hospital bed instead of arguing.',
+            },
+            {
+              message_id: 3274,
+              role: 'assistant',
+              content:
+                'You say nothing.\n\nYou just sit with him.\n\nThe quiet of the Hospital Wing wraps around the two of you as the pale moonlight filters through the high gothic arches.',
+            },
+          ],
+        }),
+        parsedMessages: [
+          {
+            id: 'msg_demo_1',
+            role: 'user',
+            speaker: 'Player',
+            content: 'You stay silent, pulling up a wooden chair beside his hospital bed instead of arguing.',
+            timestamp: Date.now() - 60000,
+          },
+          {
+            id: 'msg_demo_2',
+            role: 'assistant',
+            speaker: 'Narrator',
+            content:
+              'You say nothing.\n\nYou just sit with him.\n\nThe quiet of the Hospital Wing wraps around the two of you as the pale moonlight filters through the high gothic arches.',
+            timestamp: Date.now(),
+          },
+        ],
+        hasStoryBible: true,
+        storyBibleFileName: 'Story_Bible_Hogwarts.txt',
+        originalStoryBibleText: storyBibleText,
+        editedStoryBibleText: storyBibleText,
+        editableSummary:
+          'The player remained in the Hospital Wing past curfew to sit vigil beside Draco Malfoy while he recovers from a dark magic accident.',
+        extractedContinuityRules: [
+          'The Hospital Wing is patrolled by Madam Pomfrey until midnight.',
+          'Draco Malfoy is secretly recovering from a cursed artifact accident, hiding the truth from his family.',
+          'The player character is a trusted confidant who stayed by his side despite curfew warnings.',
+        ],
+        extractedCharacterProfiles: [
+          {
+            name: 'Draco Malfoy',
+            personality: 'Guarded, cynical, defensive, yet quiet and vulnerable when alone in the dark.',
+            facts: [
+              'Recovering in the corner bed of the Hospital Wing',
+              'Wand hidden under his pillow',
+              'Refuses to return to the Slytherin common room until the dark marks fade',
+            ],
+          },
+        ],
+        detectedCharacters: ['Draco Malfoy'],
+        potentialConflicts: [],
+        continuationPoint: {
+          lastSpeaker: 'Narrator',
+          lastDialogue:
+            'You say nothing.\n\nYou just sit with him.\n\nThe quiet of the Hospital Wing wraps around the two of you as the pale moonlight filters through the high gothic arches.',
+          narration: 'Pale silver moonlight stretches long shadows across the empty infirmary beds.',
+          backgroundId: 'hospital_wing',
+          characters: [
+            {
+              characterId: 'draco',
+              expression: 'uncertain',
+              position: 'right',
+              isSpeaking: false,
+            },
+          ],
+          choices: [
+            {
+              id: 'c1',
+              text: 'Reach out and place a hand gently over his',
+              promptHint: 'Reach out gently to Draco',
+            },
+            {
+              id: 'c2',
+              text: 'Break the silence and ask what really happened',
+              promptHint: 'Ask him what caused the curse injury',
+            },
+            {
+              id: 'c3',
+              text: 'Stand up to check if Madam Pomfrey is patrolling the corridor',
+              promptHint: 'Check the infirmary door cautiously',
+            },
+          ],
+        },
+      };
+
+      await this.saveImportedStory(primaryStory);
+    }
+
+    // 3. Construct Book 1 record
+    const book1Id = 'book_the_grey_line';
+    const book1: BookRecord = {
+      id: book1Id,
+      title: 'The Grey Line',
+      description:
+        'An interactive Hogwarts drama focusing on Draco Malfoy, ancient magic, and difficult choices in the Slytherin shadows.',
+      universe: 'Harry Potter',
+      genre: 'Dark Fantasy / Drama',
+      status: 'in_progress',
+      coverGradient: 'from-emerald-950 via-slate-900 to-amber-950',
+      createdAt: primaryStory.createdAt || Date.now(),
+      updatedAt: Date.now(),
+      lastPlayedAt: primaryStory.updatedAt || Date.now(),
+      currentChapter: 'Chapter 1: The Grey Line',
+      activeStoryId: primaryStory.id,
+      characterIds: ['draco', 'hermione', 'ron'],
+      backgroundIds: ['hospital_wing', 'bedroom_night', 'great_hall', 'potions_dungeon', 'forbidden_forest'],
+      narrativeSettings: {
+        pov: 'second_person',
+        writingStyle:
+          'Gothic fantasy, atmospheric sensory descriptions, tense emotional dialogue, choice-driven roleplay',
+        tone: 'Mysterious, guarded, immersive',
+      },
+    };
+
+    // 4. Save Book 1 and set active references
+    await this.saveBook(book1);
+    await this.setActiveBookId(book1.id);
+    await this.setActiveStoryId(primaryStory.id);
+
+    // 5. Mark migration complete so it never runs repeatedly
+    await this.saveSetting('book_migration_v1_complete', true);
+
+    // 6. Verify read-back from storage
+    const verified = await this.getBook(book1.id);
+    if (!verified) {
+      throw new Error('Migration verification failed: Could not retrieve migrated Book 1 from storage.');
+    }
+
+    return verified;
+  }
+
+  // --- Settings ---
+  async getAiSettings(): Promise<AiProviderConfig | null> {
+    return this.getSetting<AiProviderConfig>('ai_config');
+  }
+
+  async saveAiSettings(settings: AiProviderConfig): Promise<void> {
+    return this.saveSetting('ai_config', settings);
+  }
+
+  // --- Export & Import ---
+  private async blobToBase64(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        resolve(reader.result as string);
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  private base64ToBlob(base64: string): Blob {
+    const parts = base64.split(';base64,');
+    const contentType = parts[0].split(':')[1] || 'image/png';
+    const raw = window.atob(parts[1]);
+    const rawLength = raw.length;
+    const uInt8Array = new Uint8Array(rawLength);
+    for (let i = 0; i < rawLength; ++i) {
+      uInt8Array[i] = raw.charCodeAt(i);
+    }
+    return new Blob([uInt8Array], { type: contentType });
+  }
+
+  async exportPackage(): Promise<ExportPackage> {
+    const backgrounds = await this.getBackgrounds();
+    const characters = await this.getCharacters();
+    const scenes = await this.getScenes();
+
+    const packagedBackgrounds = await Promise.all(
+      backgrounds.map(async (bg) => {
+        const blob = await this.getBlob(bg.blobId);
+        const base64Data = blob ? await this.blobToBase64(blob) : '';
+        const { blobId: _, ...rest } = bg;
+        return { ...rest, base64Data };
+      })
+    );
+
+    const packagedCharacters = await Promise.all(
+      characters.map(async (char) => {
+        const expressionsWithData: Record<string, any> = {};
+        for (const [exprKey, expr] of Object.entries(char.expressions)) {
+          const blob = await this.getBlob(expr.blobId);
+          const base64Data = blob ? await this.blobToBase64(blob) : '';
+          const { blobId: _, ...exprRest } = expr;
+          expressionsWithData[exprKey] = { ...exprRest, base64Data };
+        }
+        return {
+          id: char.id,
+          name: char.name,
+          defaultExpression: char.defaultExpression,
+          description: char.description,
+          tags: char.tags,
+          defaultScale: char.defaultScale,
+          defaultPosition: char.defaultPosition,
+          updatedAt: char.updatedAt,
+          expressions: expressionsWithData,
+        };
+      })
+    );
+
+    return {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      backgrounds: packagedBackgrounds,
+      characters: packagedCharacters,
+      scenes,
+    };
+  }
+
+  async importPackage(data: ExportPackage): Promise<{
+    importedBgs: number;
+    importedChars: number;
+    importedScenes: number;
+  }> {
+    let importedBgs = 0;
+    let importedChars = 0;
+    let importedScenes = 0;
+
+    // Import Backgrounds
+    for (const bg of data.backgrounds || []) {
+      const blobId = `bg_${bg.id}_${Date.now()}`;
+      if (bg.base64Data) {
+        const blob = this.base64ToBlob(bg.base64Data);
+        await this.saveBlob(blobId, blob);
+      }
+      const { base64Data: _, ...bgMeta } = bg;
+      await this.saveBackground({
+        ...bgMeta,
+        blobId,
+        updatedAt: Date.now(),
+      });
+      importedBgs++;
+    }
+
+    // Import Characters
+    for (const char of data.characters || []) {
+      const expressions: Record<string, CharacterExpression> = {};
+      for (const [exprKey, exprData] of Object.entries(char.expressions || {})) {
+        const blobId = `char_${char.id}_${exprKey}_${Date.now()}`;
+        if (exprData.base64Data) {
+          const blob = this.base64ToBlob(exprData.base64Data);
+          await this.saveBlob(blobId, blob);
+        }
+        const { base64Data: _, ...exprMeta } = exprData;
+        expressions[exprKey] = {
+          ...exprMeta,
+          blobId,
+          updatedAt: Date.now(),
+        };
+      }
+
+      await this.saveCharacter({
+        id: char.id,
+        name: char.name,
+        expressions,
+        defaultExpression: char.defaultExpression || Object.keys(expressions)[0] || '',
+        description: char.description,
+        tags: char.tags,
+        defaultScale: char.defaultScale || 1.0,
+        defaultPosition: char.defaultPosition || 'center',
+        updatedAt: Date.now(),
+      });
+      importedChars++;
+    }
+
+    // Import Scenes
+    for (const scene of data.scenes || []) {
+      await this.saveScene({
+        ...scene,
+        updatedAt: Date.now(),
+      });
+      importedScenes++;
+    }
+
+    return { importedBgs, importedChars, importedScenes };
+  }
+
+  async getStorageEstimate(): Promise<{ usedBytes: number; quotaBytes: number; percent: number }> {
+    if (navigator.storage && navigator.storage.estimate) {
+      try {
+        const estimate = await navigator.storage.estimate();
+        const used = estimate.usage || 0;
+        const quota = estimate.quota || 1024 * 1024 * 500; // fallback 500MB
+        return {
+          usedBytes: used,
+          quotaBytes: quota,
+          percent: Math.min(100, Math.round((used / quota) * 100)),
+        };
+      } catch {
+        // ignore
+      }
+    }
+    return { usedBytes: 0, quotaBytes: 1024 * 1024 * 500, percent: 0 };
+  }
+
+  async clearAll(): Promise<void> {
+    const db = await this.getDB();
+    for (const storeName of ['blobs', 'backgrounds', 'characters', 'scenes', 'settings', 'imported_stories', 'books']) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        const req = store.clear();
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      });
+    }
+    this.urlCache.forEach((url) => URL.revokeObjectURL(url));
+    this.urlCache.clear();
+  }
+}
+
+// Singleton repository instance
+export const assetRepository: IAssetRepository = new IndexedDBAssetRepository();

@@ -1,0 +1,449 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  BackgroundAsset,
+  CharacterAsset,
+  SceneConfig,
+  AiProviderConfig,
+  ImportedStoryRecord,
+  BookRecord,
+} from './types/vn';
+import { assetRepository } from './services/storage/assetRepository';
+import { checkAndSeedStarterPack } from './services/seedData';
+import { Navbar } from './components/Navigation/Navbar';
+import { StoryEngine } from './components/StoryEngine/StoryEngine';
+import { SceneEditor } from './components/SceneEditor/SceneEditor';
+import { AssetManager } from './components/AssetManager/AssetManager';
+import { BookLibrary } from './components/Library/BookLibrary';
+import { AiSettingsModal } from './components/Settings/AiSettingsModal';
+import { StoryImportModal } from './components/StoryImport/StoryImportModal';
+import { RefreshCw, AlertCircle, X } from 'lucide-react';
+
+export default function App() {
+  // Navigation: My Library is the default starting screen
+  const [activeView, setActiveView] = useState<'books' | 'play' | 'editor' | 'assets'>('books');
+  const [backgrounds, setBackgrounds] = useState<BackgroundAsset[]>([]);
+  const [characters, setCharacters] = useState<CharacterAsset[]>([]);
+  const [savedScenes, setSavedScenes] = useState<SceneConfig[]>([]);
+  const [currentSceneForPlay, setCurrentSceneForPlay] = useState<SceneConfig | null>(null);
+  const [sceneForEditor, setSceneForEditor] = useState<SceneConfig | null>(null);
+
+  // Books & Active Story
+  const [books, setBooks] = useState<BookRecord[]>([]);
+  const [activeBook, setActiveBook] = useState<BookRecord | null>(null);
+  const [activeStory, setActiveStory] = useState<ImportedStoryRecord | null>(null);
+  const [importedStories, setImportedStories] = useState<ImportedStoryRecord[]>([]);
+  const [bookLoadError, setBookLoadError] = useState<string | null>(null);
+
+  const [aiConfig, setAiConfig] = useState<AiProviderConfig>({
+    provider: 'gemini',
+    deepseekBaseUrl: 'https://api.deepseek.com',
+    deepseekModel: 'deepseek-chat',
+    storyPremise: 'An interactive Hogwarts fantasy drama with romance, mystery, and ancient magic.',
+  });
+
+  const [storagePercent, setStoragePercent] = useState(0);
+  const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
+  const [isStoryImportOpen, setIsStoryImportOpen] = useState(false);
+  const [isInitialized, setIsInitialized] = useState(false);
+
+  // Load all data from IndexedDB
+  const reloadData = useCallback(async () => {
+    try {
+      const [
+        bgs,
+        chars,
+        scenes,
+        aiSettings,
+        estimate,
+        stories,
+        allBooks,
+        storedActiveBookId,
+        storedActiveStoryId,
+      ] = await Promise.all([
+        assetRepository.getBackgrounds(),
+        assetRepository.getCharacters(),
+        assetRepository.getScenes(),
+        assetRepository.getAiSettings(),
+        assetRepository.getStorageEstimate(),
+        assetRepository.getImportedStories(),
+        assetRepository.getBooks(),
+        assetRepository.getActiveBookId(),
+        assetRepository.getActiveStoryId(),
+      ]);
+
+      setBackgrounds(bgs);
+      setCharacters(chars);
+      setSavedScenes(scenes);
+      setImportedStories(stories);
+      setBooks(allBooks);
+      setStoragePercent(estimate.percent);
+
+      if (aiSettings) {
+        setAiConfig(aiSettings);
+      }
+
+      // Resolve Active Book
+      let resolvedBook: BookRecord | null = null;
+      if (storedActiveBookId) {
+        resolvedBook = allBooks.find((b) => b.id === storedActiveBookId) || null;
+      }
+      if (!resolvedBook && allBooks.length > 0) {
+        resolvedBook = allBooks[0];
+      }
+      setActiveBook(resolvedBook);
+
+      // Resolve Active Story linked to the active book
+      if (resolvedBook) {
+        const linkedStory = stories.find((s) => s.id === resolvedBook.activeStoryId);
+        if (linkedStory) {
+          setActiveStory(linkedStory);
+        } else {
+          // If story not in cached list, query directly from storage
+          const queried = await assetRepository.getImportedStory(resolvedBook.activeStoryId);
+          setActiveStory(queried);
+        }
+        if (resolvedBook.aiConfiguration) {
+          setAiConfig(resolvedBook.aiConfiguration);
+        }
+      } else if (storedActiveStoryId) {
+        const found = stories.find((s) => s.id === storedActiveStoryId);
+        setActiveStory(found || stories[0] || null);
+      } else if (stories.length > 0) {
+        setActiveStory(stories[0]);
+      }
+    } catch (err) {
+      console.error('Failed to load data from IndexedDB:', err);
+    }
+  }, []);
+
+  // Initial startup: check starter pack, perform idempotent Book 1 migration, and load data
+  useEffect(() => {
+    let isMounted = true;
+    const init = async () => {
+      try {
+        // 1. Seed assets if fresh instance
+        await checkAndSeedStarterPack();
+
+        // 2. Perform safe pre-migration backup & idempotent migration of HP story to Book 1
+        await assetRepository.migrateExistingStoryToBook1();
+
+        if (isMounted) {
+          await reloadData();
+          setIsInitialized(true);
+        }
+      } catch (err) {
+        console.error('Initialization error:', err);
+        if (isMounted) setIsInitialized(true);
+      }
+    };
+
+    init();
+    return () => {
+      isMounted = false;
+    };
+  }, [reloadData]);
+
+  // Handle Book Switching with Strict Isolation & Explicit Error Reporting
+  const handleSelectBook = async (bookId: string) => {
+    try {
+      setBookLoadError(null);
+
+      // 1. If currently playing, save existing story timestamp
+      if (activeStory) {
+        await assetRepository.saveImportedStory({
+          ...activeStory,
+          updatedAt: Date.now(),
+        });
+      }
+
+      // 2. Fetch the target book
+      const targetBook = await assetRepository.getBook(bookId);
+      if (!targetBook) {
+        setBookLoadError(`Unable to load book: Book record "${bookId}" was not found in storage.`);
+        return;
+      }
+
+      // 3. Fetch the linked story record
+      const linkedStory = await assetRepository.getImportedStory(targetBook.activeStoryId);
+      if (!linkedStory) {
+        // STRICT REQUIREMENT: Explicit error notification instead of silent fallback to demo story
+        setBookLoadError(
+          `Unable to load book "${targetBook.title}": Linked story context was not found. Please verify library integrity.`
+        );
+        return;
+      }
+
+      // 4. Update active references in storage and state
+      await assetRepository.setActiveBookId(targetBook.id);
+      await assetRepository.setActiveStoryId(linkedStory.id);
+
+      // 5. Update book lastPlayedAt
+      const updatedBook: BookRecord = {
+        ...targetBook,
+        lastPlayedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      await assetRepository.saveBook(updatedBook);
+
+      setActiveBook(updatedBook);
+      setActiveStory(linkedStory);
+
+      // 6. Sync independent AI configuration if present
+      if (targetBook.aiConfiguration) {
+        setAiConfig(targetBook.aiConfiguration);
+      }
+
+      // Refresh books list to reflect updated order
+      const allBooks = await assetRepository.getBooks();
+      setBooks(allBooks);
+    } catch (err: any) {
+      console.error('Failed to switch book:', err);
+      setBookLoadError(
+        `Unable to load book: ${err?.message || 'An unexpected error occurred during book activation.'}`
+      );
+    }
+  };
+
+  // Save AI Config and link to active book
+  const handleSaveAiConfig = async (newConfig: AiProviderConfig) => {
+    setAiConfig(newConfig);
+    await assetRepository.saveAiSettings(newConfig);
+
+    if (activeBook) {
+      const updatedBook: BookRecord = {
+        ...activeBook,
+        aiConfiguration: newConfig,
+        updatedAt: Date.now(),
+      };
+      await assetRepository.saveBook(updatedBook);
+      setActiveBook(updatedBook);
+      setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+    }
+  };
+
+  // Quick Export
+  const handleQuickExport = async () => {
+    try {
+      const pkg = await assetRepository.exportPackage();
+      const jsonStr = JSON.stringify(pkg, null, 2);
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `novelcraft_backup_${new Date().toISOString().slice(0, 10)}.novelcraft`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      alert('Export failed. See console for details.');
+    }
+  };
+
+  // Switch to Play with a specific scene
+  const handlePlayScene = (scene: SceneConfig) => {
+    setCurrentSceneForPlay(scene);
+    setActiveView('play');
+  };
+
+  // Switch to Scene Editor with a chosen background or character
+  const handleSelectBackgroundForScene = (bg: BackgroundAsset) => {
+    setSceneForEditor({
+      id: `scene_${bg.id}_${Date.now()}`,
+      name: `Scene in ${bg.name}`,
+      backgroundId: bg.id,
+      characters: characters[0]
+        ? [
+            {
+              characterId: characters[0].id,
+              expression: characters[0].defaultExpression || 'neutral',
+              position: 'center',
+              scale: 1.0,
+              yOffset: 0,
+              isSpeaking: true,
+            },
+          ]
+        : [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    setActiveView('editor');
+  };
+
+  // Handle story import complete
+  const handleImportComplete = async (story: ImportedStoryRecord) => {
+    setActiveStory(story);
+    setIsStoryImportOpen(false);
+    await assetRepository.setActiveStoryId(story.id);
+
+    // If an active book exists, link it; otherwise reload
+    if (activeBook) {
+      const updatedBook: BookRecord = {
+        ...activeBook,
+        activeStoryId: story.id,
+        updatedAt: Date.now(),
+        lastPlayedAt: Date.now(),
+      };
+      await assetRepository.saveBook(updatedBook);
+    }
+    await reloadData();
+  };
+
+  // Switch active story by ID
+  const handleSelectStory = async (storyId: string) => {
+    await assetRepository.setActiveStoryId(storyId);
+    const found = importedStories.find((s) => s.id === storyId);
+    if (found) {
+      setActiveStory(found);
+    }
+  };
+
+  // Handle updating active story (e.g. Story Bible edits, turn generation, or continuation points)
+  const handleUpdateActiveStory = async (updated: ImportedStoryRecord) => {
+    setActiveStory(updated);
+    setImportedStories((prev) => {
+      const exists = prev.some((s) => s.id === updated.id);
+      if (exists) {
+        return prev.map((s) => (s.id === updated.id ? updated : s));
+      }
+      return [updated, ...prev];
+    });
+    await assetRepository.saveImportedStory(updated);
+
+    // Update active book timestamp
+    if (activeBook && activeBook.activeStoryId === updated.id) {
+      const updatedBook: BookRecord = {
+        ...activeBook,
+        lastPlayedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      await assetRepository.saveBook(updatedBook);
+      setActiveBook(updatedBook);
+    }
+  };
+
+  if (!isInitialized) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center text-slate-300 space-y-4">
+        <RefreshCw className="w-8 h-8 text-amber-400 animate-spin" />
+        <p className="text-sm font-serif tracking-wide text-slate-200">
+          Loading NovelCraft Visual Novel Engine &amp; IndexedDB Assets...
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col antialiased selection:bg-amber-500 selection:text-slate-950 font-sans">
+      {/* Top Navigation */}
+      <Navbar
+        activeView={activeView}
+        onSelectView={setActiveView}
+        onOpenAiSettings={() => setIsAiSettingsOpen(true)}
+        onQuickExport={handleQuickExport}
+        onOpenStoryImport={() => setIsStoryImportOpen(true)}
+        storageUsagePercent={storagePercent}
+        activeBookTitle={activeBook?.title}
+      />
+
+      {/* Book Load Error Banner (Visible when book loading fails) */}
+      {bookLoadError && (
+        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-4">
+          <div className="p-4 bg-red-950/80 border border-red-800 rounded-2xl text-red-200 text-xs sm:text-sm flex items-start justify-between gap-3 shadow-lg">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold text-red-100 mb-0.5">Book Activation Error</p>
+                <p className="text-red-300/90 leading-relaxed">{bookLoadError}</p>
+              </div>
+            </div>
+            <button
+              onClick={() => setBookLoadError(null)}
+              className="p-1 rounded-lg text-red-400 hover:text-red-200 hover:bg-red-900/50 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Viewport */}
+      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-12">
+        {/* Top-Level Section: My Library */}
+        {activeView === 'books' && (
+          <BookLibrary
+            books={books}
+            activeBookId={activeBook?.id || null}
+            onSelectBook={handleSelectBook}
+            onRefreshBooks={reloadData}
+            onNavigateToPlay={() => setActiveView('play')}
+          />
+        )}
+
+        {/* Story Play */}
+        {activeView === 'play' && (
+          <StoryEngine
+            backgrounds={backgrounds}
+            characters={characters}
+            initialScene={currentSceneForPlay}
+            activeStory={activeStory}
+            importedStories={importedStories}
+            onSelectStory={handleSelectStory}
+            onUpdateActiveStory={handleUpdateActiveStory}
+            onOpenStoryImport={() => setIsStoryImportOpen(true)}
+            aiConfig={aiConfig}
+            onOpenAiSettings={() => setIsAiSettingsOpen(true)}
+            onOpenSceneEditor={(scene) => {
+              setSceneForEditor(scene);
+              setActiveView('editor');
+            }}
+          />
+        )}
+
+        {/* Scene Editor */}
+        {activeView === 'editor' && (
+          <SceneEditor
+            backgrounds={backgrounds}
+            characters={characters}
+            savedScenes={savedScenes}
+            onRefreshScenes={reloadData}
+            onPlayScene={handlePlayScene}
+            initialScene={sceneForEditor}
+          />
+        )}
+
+        {/* Asset Library */}
+        {activeView === 'assets' && (
+          <AssetManager
+            backgrounds={backgrounds}
+            characters={characters}
+            onRefresh={reloadData}
+            onSelectForScene={handleSelectBackgroundForScene}
+          />
+        )}
+      </main>
+
+      {/* Story Import Modal */}
+      {isStoryImportOpen && (
+        <StoryImportModal
+          backgrounds={backgrounds}
+          characters={characters}
+          onImportComplete={handleImportComplete}
+          onClose={() => setIsStoryImportOpen(false)}
+        />
+      )}
+
+      {/* AI Settings Modal */}
+      {isAiSettingsOpen && (
+        <AiSettingsModal
+          config={aiConfig}
+          backgrounds={backgrounds}
+          characters={characters}
+          activeStory={activeStory}
+          onSave={handleSaveAiConfig}
+          onClose={() => setIsAiSettingsOpen(false)}
+        />
+      )}
+    </div>
+  );
+}

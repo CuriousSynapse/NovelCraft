@@ -1,0 +1,6 @@
+{
+  "name": "NovelCraft - Visual Novel Studio & Engine",
+  "description": "Visual novel engine with custom artwork asset management, character sprite expression studio, scene staging, and AI story orchestration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

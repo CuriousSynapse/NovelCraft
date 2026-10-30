@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NovelCraft - Visual Novel Studio &amp; Engine</title>
+    <meta name="description" content="Visual novel engine with custom artwork asset management, character sprite expression studio, scene staging, and AI story orchestration." />
+    <meta property="og:title" content="NovelCraft - Visual Novel Studio &amp; Engine" />
+    <meta property="og:description" content="Visual novel engine with custom artwork asset management, character sprite expression studio, scene staging, and AI story orchestration." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <script>
+      // Prevent Vite HMR WebSocket connection failure in AI Studio preview iframe
+      (function() {
+        if (typeof window !== 'undefined') {
+          const NativeWebSocket = window.WebSocket;
+          if (NativeWebSocket) {
+            class ViteHmrMockSocket extends EventTarget {
+              static CONNECTING = 0;
+              static OPEN = 1;
+              static CLOSING = 2;
+              static CLOSED = 3;
+              CONNECTING = 0;
+              OPEN = 1;
+              CLOSING = 2;
+              CLOSED = 3;
+
+              constructor(url, protocols) {
+                super();
+                this.url = url;
+                this.protocol = Array.isArray(protocols) ? protocols[0] : (protocols || '');
+                this.readyState = 0;
+                setTimeout(() => {
+                  this.readyState = 1;
+                  this.dispatchEvent(new Event('open'));
+                }, 0);
+              }
+              send() {}
+              close() {
+                this.readyState = 3;
+                this.dispatchEvent(new Event('close'));
+              }
+            }
+
+            window.WebSocket = function(url, protocols) {
+              const proto = Array.isArray(protocols) ? protocols[0] : protocols;
+              if (proto === 'vite-hmr' || (typeof url === 'string' && (url.includes('vite-hmr') || (url.includes('token=') && url.includes('vite'))))) {
+                return new ViteHmrMockSocket(url, protocols);
+              }
+              return new NativeWebSocket(url, protocols);
+            };
+            window.WebSocket.CONNECTING = 0;
+            window.WebSocket.OPEN = 1;
+            window.WebSocket.CLOSING = 2;
+            window.WebSocket.CLOSED = 3;
+            window.WebSocket.prototype = NativeWebSocket.prototype;
+          }
+
+          window.addEventListener('unhandledrejection', function(event) {
+            const reason = event?.reason;
+            const msg = typeof reason === 'string' ? reason : (reason?.message || '');
+            const stack = reason?.stack || '';
+            if (
+              msg.includes('WebSocket') ||
+              stack.includes('createWebSocketModuleRunnerTransport') ||
+              stack.includes('@vite/client')
+            ) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          });
+
+          window.addEventListener('error', function(event) {
+            const msg = event?.message || '';
+            const file = event?.filename || '';
+            const stack = event?.error?.stack || '';
+            if (
+              msg.includes('WebSocket') ||
+              file.includes('@vite/client') ||
+              stack.includes('createWebSocketModuleRunnerTransport')
+            ) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          }, true);
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
