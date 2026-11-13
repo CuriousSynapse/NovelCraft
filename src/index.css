@@ -1,1 +1,26 @@
 @import "tailwindcss";
+
+/* Subtle dark-theme custom scrollbar for Story Play dialogue box */
+.novelcraft-dialogue-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+
+.novelcraft-dialogue-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.novelcraft-dialogue-scroll::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.25);
+  border-radius: 9999px;
+}
+
+.novelcraft-dialogue-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.32);
+  border-radius: 9999px;
+  transition: background-color 150ms ease;
+}
+
+.novelcraft-dialogue-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(251, 191, 36, 0.55);
+}

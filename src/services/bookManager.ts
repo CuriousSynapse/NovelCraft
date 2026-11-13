@@ -1,5 +1,6 @@
 import {
   BookRecord,
+  BookStatus,
   BookExportPackage,
   ImportedStoryRecord,
   NarrativeSettings,
@@ -7,8 +8,18 @@ import {
   BackgroundAsset,
   CharacterAsset,
   SceneConfig,
+  GameBibleConfig,
+  BookInitializationWorkflow,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
+import { StoryImporterService } from './storyImporter';
+import {
+  isBackgroundAccessibleToBook,
+  isCharacterAccessibleToBook,
+  resolveBackgroundAsset,
+  resolveCharacterAsset,
+  normalizeAssetSlug,
+} from './assetMatcher';
 
 export interface CreateOptionAParams {
   title: string;
@@ -18,6 +29,13 @@ export interface CreateOptionAParams {
   coverGradient?: string;
   narrativeSettings?: NarrativeSettings;
   aiConfiguration?: AiProviderConfig;
+  // Optional materials:
+  gameBibleText?: string;
+  gameBibleFileName?: string;
+  storyBibleText?: string;
+  storyBibleFileName?: string;
+  conversationTranscriptJson?: string;
+  conversationFileName?: string;
 }
 
 export interface CreateOptionBParams {
@@ -29,6 +47,7 @@ export interface CreateOptionBParams {
   description?: string;
   coverGradient?: string;
   inheritStoryBible: boolean;
+  inheritGameBible?: boolean;
   inheritRules: boolean;
   selectedCharacterProfiles?: string[];
   inheritAssets: boolean;
@@ -71,8 +90,9 @@ export const base64ToBlobUniversal = (dataUri: string): Blob => {
 export class BookManagerService {
   /**
    * Option A: Creates a completely new, empty, and independent book.
-   * Fresh story context, empty transcript, no inherited Story Bible, default AI config.
-   * Never triggers automated generation on creation.
+   * Supports optional Game Bible / Instructions, optional Story Bible / Lore,
+   * and optional Conversation Transcript.
+   * If no conversation transcript is uploaded, conversation history is completely empty.
    */
   static async createOptionABook(
     params: CreateOptionAParams,
@@ -86,28 +106,97 @@ export class BookManagerService {
     const bookId = `book_${slug}_${timestamp}`;
     const storyId = `story_${bookId}`;
 
-    const newStory: ImportedStoryRecord = {
-      id: storyId,
-      title: `${params.title} (Story Context)`,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      transcriptFileName: 'empty_transcript.json',
-      originalTranscriptJson: JSON.stringify({ messages: [] }),
-      parsedMessages: [], // Absolutely empty transcript
-      hasStoryBible: false,
-      storyBibleFileName: '',
-      originalStoryBibleText: '',
-      editedStoryBibleText: '',
-      editableSummary: '',
-      extractedContinuityRules: [],
-      extractedCharacterProfiles: [],
-      detectedCharacters: [],
-      potentialConflicts: [],
-      continuationPoint: {
+    const existingBgs = await repo.getBackgrounds();
+    const defaultBg = existingBgs[0]?.id || 'default_bg';
+
+    // 1. Process Game Bible if provided
+    let gameBibleConfig: GameBibleConfig | undefined = undefined;
+    const hasGameBible = !!(params.gameBibleText && params.gameBibleText.trim());
+    if (hasGameBible && params.gameBibleText) {
+      gameBibleConfig = StoryImporterService.parseGameBible(params.gameBibleText, params.gameBibleFileName);
+    }
+
+    // 2. Process Story Bible if provided
+    let storyBibleCharacters: any[] = [];
+    let storyBibleRules: string[] = [];
+    const hasStoryBible = !!(params.storyBibleText && params.storyBibleText.trim());
+    if (hasStoryBible && params.storyBibleText) {
+      const parsedStoryBible = StoryImporterService.parseStoryBible(params.storyBibleText, params.storyBibleFileName);
+      storyBibleCharacters = parsedStoryBible.characters || [];
+      storyBibleRules = parsedStoryBible.continuityRules || [];
+    }
+
+    // 3. Process Conversation Transcript if provided (STRICTLY OPTIONAL)
+    let parsedMessages: any[] = [];
+    let transcriptFileName = 'empty_transcript.json';
+    let originalTranscriptJson = JSON.stringify({ messages: [] });
+    let detectedCharacters: string[] = [];
+    let transcriptContinuationPoint: any = null;
+
+    if (params.conversationTranscriptJson && params.conversationTranscriptJson.trim()) {
+      try {
+        const transcriptResult = StoryImporterService.parseConversationTranscript(
+          params.conversationTranscriptJson,
+          params.conversationFileName || 'transcript.json'
+        );
+        parsedMessages = transcriptResult.messages || [];
+        transcriptFileName = params.conversationFileName || 'transcript.json';
+        originalTranscriptJson = params.conversationTranscriptJson;
+        detectedCharacters = transcriptResult.detectedCharacters || [];
+        transcriptContinuationPoint = transcriptResult.continuationPoint;
+      } catch (err) {
+        console.warn('Failed to parse optional conversation transcript, initializing empty history:', err);
+      }
+    }
+
+    // 4. Determine initialization workflow state
+    let initializationWorkflow: BookInitializationWorkflow;
+    if (parsedMessages.length > 0) {
+      initializationWorkflow = {
+        state: 'story_in_progress',
+        isConfirmed: true,
+      };
+    } else if (gameBibleConfig && gameBibleConfig.hasCharacterCreation) {
+      initializationWorkflow = {
+        state: 'awaiting_character_creation_method',
+        creationMethod: undefined,
+        requiredAttributes: gameBibleConfig.requiredAttributes,
+        currentAttributeIndex: 0,
+        collectedAttributes: {},
+        isConfirmed: false,
+      };
+    } else {
+      initializationWorkflow = {
+        state: 'ready_to_start',
+        isConfirmed: true,
+      };
+    }
+
+    // 5. Build starting continuation point
+    let continuationPoint: any;
+    if (transcriptContinuationPoint) {
+      continuationPoint = transcriptContinuationPoint;
+    } else if (gameBibleConfig?.startingSceneName) {
+      continuationPoint = {
         lastSpeaker: 'Narrator',
-        lastDialogue: 'The story begins here...',
-        narration: params.description || 'A new tale begins.',
-        backgroundId: 'hospital_wing', // Safe fallback seed background
+        lastDialogue: gameBibleConfig.startingSceneName,
+        narration: params.description ? `${gameBibleConfig.startingSceneName} — ${params.description}` : gameBibleConfig.startingSceneName,
+        backgroundId: defaultBg,
+        characters: [],
+        choices: [
+          {
+            id: 'c1',
+            text: 'Begin Scene',
+            promptHint: `Start the opening scene: ${gameBibleConfig.startingSceneName}`,
+          },
+        ],
+      };
+    } else {
+      continuationPoint = {
+        lastSpeaker: 'Narrator',
+        lastDialogue: params.description ? `${params.description}` : `The journey of "${params.title}" begins here...`,
+        narration: params.description || `Opening scene of ${params.title}.`,
+        backgroundId: defaultBg,
         characters: [],
         choices: [
           {
@@ -116,7 +205,33 @@ export class BookManagerService {
             promptHint: 'Set the opening scene and introduce the protagonist.',
           },
         ],
-      },
+      };
+    }
+
+    const newStory: ImportedStoryRecord = {
+      id: storyId,
+      title: `${params.title} (Story Context)`,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      transcriptFileName,
+      originalTranscriptJson,
+      parsedMessages, // Completely empty if no transcript uploaded
+      hasStoryBible,
+      storyBibleFileName: params.storyBibleFileName || '',
+      originalStoryBibleText: params.storyBibleText || '',
+      editedStoryBibleText: params.storyBibleText || '',
+      editableSummary: params.description || '',
+      extractedContinuityRules: storyBibleRules,
+      extractedCharacterProfiles: storyBibleCharacters,
+      detectedCharacters,
+      potentialConflicts: [],
+      continuationPoint,
+      hasGameBible,
+      gameBibleFileName: params.gameBibleFileName || '',
+      originalGameBibleText: params.gameBibleText || '',
+      gameBibleText: params.gameBibleText || '',
+      gameBibleConfig,
+      initializationWorkflow,
     };
 
     const newBook: BookRecord = {
@@ -135,12 +250,25 @@ export class BookManagerService {
       activeStoryId: newStory.id,
       characterIds: [],
       backgroundIds: [],
+      hasGameBible,
+      gameBibleFileName: params.gameBibleFileName || '',
+      gameBibleConfig,
+      initializationWorkflow,
       narrativeSettings: params.narrativeSettings || {
         pov: 'second_person',
         writingStyle: 'Atmospheric descriptive prose, dynamic choice-driven branching, dialogue-rich',
         tone: 'Immersive',
       },
-      aiConfiguration: params.aiConfiguration,
+      aiConfiguration: params.aiConfiguration || {
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        deepseekApiKey: '',
+        deepseekBaseUrl: 'https://api.deepseek.com',
+        narrativeMode: 'novel_roleplay',
+        thinkingMode: false,
+        reasoningEffort: 'high',
+        maxOutputTokens: 4096,
+      },
     };
 
     await repo.saveImportedStory(newStory);
@@ -151,7 +279,7 @@ export class BookManagerService {
 
   /**
    * Option B: Continue an existing universe.
-   * Granularly inherits Story Bible, canon rules, character profiles, assets, and narrative settings.
+   * Granularly inherits Story Bible, Game Bible, canon rules, character profiles, assets, and narrative settings.
    * CRITICAL: Source conversation transcript is NEVER copied!
    * Source book remains 100% untouched and independent.
    */
@@ -178,6 +306,8 @@ export class BookManagerService {
 
     const detectedNames = inheritedProfiles.map((cp) => cp.name);
 
+    const hasGameBible = !!params.inheritGameBible && !!sourceStory.hasGameBible;
+
     // Build the independent story context with inherited lore, but empty transcript
     const newStory: ImportedStoryRecord = {
       id: storyId,
@@ -196,11 +326,20 @@ export class BookManagerService {
       extractedCharacterProfiles: inheritedProfiles,
       detectedCharacters: detectedNames.length > 0 ? detectedNames : [...(sourceStory.detectedCharacters || [])],
       potentialConflicts: [],
+      hasGameBible,
+      gameBibleFileName: hasGameBible ? sourceStory.gameBibleFileName : '',
+      originalGameBibleText: hasGameBible ? sourceStory.originalGameBibleText : '',
+      gameBibleText: hasGameBible ? sourceStory.gameBibleText : '',
+      gameBibleConfig: hasGameBible ? sourceStory.gameBibleConfig : undefined,
+      initializationWorkflow: {
+        state: 'ready_to_start',
+        isConfirmed: true,
+      },
       continuationPoint: {
         lastSpeaker: 'Narrator',
         lastDialogue: `A new chapter begins in the universe of ${sourceBook.universe || sourceBook.title}...`,
         narration: params.description || `Sequel continuation from ${sourceBook.title}.`,
-        backgroundId: sourceStory.continuationPoint?.backgroundId || 'hospital_wing',
+        backgroundId: sourceStory.continuationPoint?.backgroundId || (await repo.getBackgrounds())[0]?.id || 'default_bg',
         characters: [],
         choices: [
           {
@@ -232,6 +371,13 @@ export class BookManagerService {
       activeStoryId: newStory.id,
       characterIds: params.inheritAssets ? [...(sourceBook.characterIds || [])] : [],
       backgroundIds: params.inheritAssets ? [...(sourceBook.backgroundIds || [])] : [],
+      hasGameBible,
+      gameBibleFileName: hasGameBible ? sourceStory.gameBibleFileName : '',
+      gameBibleConfig: hasGameBible ? sourceStory.gameBibleConfig : undefined,
+      initializationWorkflow: {
+        state: 'ready_to_start',
+        isConfirmed: true,
+      },
       narrativeSettings: params.inheritNarrativeSettings
         ? { ...(sourceBook.narrativeSettings || {}) }
         : {
@@ -348,11 +494,13 @@ export class BookManagerService {
       throw new Error(`Linked story record not found for book: ${bookId}`);
     }
 
-    // Gather backgrounds linked to this book
+    // Gather backgrounds linked to or owned by this book
     const allBgs = await repo.getBackgrounds();
-    const relevantBgs = allBgs.filter((bg) =>
-      book.backgroundIds?.length ? book.backgroundIds.includes(bg.id) : true
-    );
+    const relevantBgs = allBgs.filter((bg) => {
+      if (bg.bookId === book.id) return true;
+      if (book.backgroundIds?.length) return book.backgroundIds.includes(bg.id);
+      return isBackgroundAccessibleToBook(bg, book);
+    });
     const packagedBgs: (Omit<BackgroundAsset, 'blobId'> & { base64Data: string })[] = [];
 
     for (const bg of relevantBgs) {
@@ -364,11 +512,13 @@ export class BookManagerService {
       }
     }
 
-    // Gather characters linked to this book
+    // Gather characters linked to or owned by this book
     const allChars = await repo.getCharacters();
-    const relevantChars = allChars.filter((c) =>
-      book.characterIds?.length ? book.characterIds.includes(c.id) : true
-    );
+    const relevantChars = allChars.filter((c) => {
+      if (c.bookId === book.id) return true;
+      if (book.characterIds?.length) return book.characterIds.includes(c.id);
+      return isCharacterAccessibleToBook(c, book);
+    });
     const packagedChars: (Omit<CharacterAsset, 'expressions'> & {
       expressions: Record<string, any>;
     })[] = [];
@@ -406,8 +556,8 @@ export class BookManagerService {
   }
 
   /**
-   * Imports a `.novelcraft` book package with optional deduplication protection.
-   * If asCopy is true or book already exists, re-keys IDs to avoid overwriting existing books.
+   * Imports a `.novelcraft` book package with deduplication & book isolation protection.
+   * Deduplicates existing shared assets by canonical ID/aliases and isolates book-private assets cleanly.
    */
   static async importBookPackage(
     pkg: BookExportPackage,
@@ -427,32 +577,111 @@ export class BookManagerService {
       : pkg.book.id;
     const storyId = shouldRename ? `story_${bookId}` : pkg.story.id;
 
-    // Restore backgrounds if provided
+    const existingBgs = await repo.getBackgrounds();
+    const existingChars = await repo.getCharacters();
+    const bgIdMap: Record<string, string> = {};
+    const charIdMap: Record<string, string> = {};
+
+    // Restore backgrounds with deduplication & book scoping
     if (pkg.backgrounds?.length) {
       for (const bg of pkg.backgrounds) {
-        const blobId = `bg_${bg.id}_${timestamp}`;
+        const matchedExisting = resolveBackgroundAsset(bg.id, bg.name, existingBgs);
+        const { base64Data: _, ...bgMeta } = bg;
+
+        // If a shared or identical-book asset already exists by canonical ID or alias, deduplicate & merge aliases
+        if (
+          matchedExisting &&
+          (matchedExisting.isShared !== false || matchedExisting.bookId === bookId)
+        ) {
+          bgIdMap[bg.id] = matchedExisting.id;
+          const mergedAliases = Array.from(
+            new Set([
+              ...(matchedExisting.aliases || []),
+              ...(bg.aliases || []),
+              bg.name,
+            ])
+          );
+          await repo.saveBackground({
+            ...matchedExisting,
+            aliases: mergedAliases,
+            updatedAt: timestamp,
+          });
+          continue;
+        }
+
+        // If book-private asset collides in ID with an unrelated book, scope the ID cleanly
+        const needsScopedId =
+          Boolean(matchedExisting) && matchedExisting?.bookId !== bookId;
+        const targetBgId = needsScopedId
+          ? `${normalizeAssetSlug(bg.id)}_${normalizeAssetSlug(bookId).slice(-8)}`
+          : bg.id;
+        bgIdMap[bg.id] = targetBgId;
+
+        const blobId = `bg_${targetBgId}_${timestamp}`;
         const blob = base64ToBlobUniversal(bg.base64Data);
         await repo.saveBlob(blobId, blob);
-        const { base64Data: _, ...bgMeta } = bg;
-        await repo.saveBackground({ ...bgMeta, blobId, updatedAt: timestamp });
+        await repo.saveBackground({
+          ...bgMeta,
+          id: targetBgId,
+          blobId,
+          bookId: bgMeta.isShared ? undefined : bookId,
+          isShared: Boolean(bgMeta.isShared),
+          initializationStatus: bgMeta.initializationStatus || 'initialized',
+          createdAt: bgMeta.createdAt || timestamp,
+          updatedAt: timestamp,
+        });
       }
     }
 
-    // Restore characters if provided
+    // Restore characters with deduplication & book scoping
     if (pkg.characters?.length) {
       for (const char of pkg.characters) {
+        const matchedExisting = resolveCharacterAsset(char.id, char.name, existingChars);
+        const { expressions: _, ...charMeta } = char;
+
+        if (
+          matchedExisting &&
+          (matchedExisting.isShared !== false || matchedExisting.bookId === bookId)
+        ) {
+          charIdMap[char.id] = matchedExisting.id;
+          const mergedAliases = Array.from(
+            new Set([
+              ...(matchedExisting.aliases || []),
+              ...(char.aliases || []),
+              char.name,
+            ])
+          );
+          await repo.saveCharacter({
+            ...matchedExisting,
+            aliases: mergedAliases,
+            updatedAt: timestamp,
+          });
+          continue;
+        }
+
+        const needsScopedId =
+          Boolean(matchedExisting) && matchedExisting?.bookId !== bookId;
+        const targetCharId = needsScopedId
+          ? `${normalizeAssetSlug(char.id)}_${normalizeAssetSlug(bookId).slice(-8)}`
+          : char.id;
+        charIdMap[char.id] = targetCharId;
+
         const expressions: Record<string, any> = {};
         for (const [exprKey, exprData] of Object.entries(char.expressions)) {
-          const blobId = `char_${char.id}_${exprKey}_${timestamp}`;
+          const blobId = `char_${targetCharId}_${exprKey}_${timestamp}`;
           const blob = base64ToBlobUniversal((exprData as any).base64Data);
           await repo.saveBlob(blobId, blob);
           const { base64Data: _, ...exprMeta } = exprData as any;
           expressions[exprKey] = { ...exprMeta, blobId, updatedAt: timestamp };
         }
-        const { expressions: _, ...charMeta } = char;
         await repo.saveCharacter({
           ...charMeta,
+          id: targetCharId,
           expressions,
+          bookId: charMeta.isShared ? undefined : bookId,
+          isShared: Boolean(charMeta.isShared),
+          initializationStatus: charMeta.initializationStatus || 'initialized',
+          createdAt: charMeta.createdAt || timestamp,
           updatedAt: timestamp,
         });
       }
@@ -461,17 +690,52 @@ export class BookManagerService {
     // Restore scenes if provided
     if (pkg.scenes?.length) {
       for (const scene of pkg.scenes) {
-        await repo.saveScene({ ...scene, updatedAt: timestamp });
+        await repo.saveScene({
+          ...scene,
+          backgroundId: bgIdMap[scene.backgroundId] || scene.backgroundId,
+          characters: (scene.characters || []).map((c) => ({
+            ...c,
+            characterId: charIdMap[c.characterId] || c.characterId,
+          })),
+          updatedAt: timestamp,
+        });
       }
     }
+
+    // Remap continuationPoint references if any asset IDs were deduplicated or re-scoped
+    const remappedContinuationBg =
+      bgIdMap[pkg.story.continuationPoint?.backgroundId] ||
+      pkg.story.continuationPoint?.backgroundId;
+    const remappedContinuationChars = (pkg.story.continuationPoint?.characters || []).map(
+      (c) => ({
+        ...c,
+        characterId: charIdMap[c.characterId] || c.characterId,
+      })
+    );
 
     // Prepare restored story
     const restoredStory: ImportedStoryRecord = {
       ...pkg.story,
       id: storyId,
       title: shouldRename ? `${pkg.story.title} (Imported)` : pkg.story.title,
+      continuationPoint: {
+        ...pkg.story.continuationPoint,
+        backgroundId: remappedContinuationBg,
+        characters: remappedContinuationChars,
+      },
       updatedAt: timestamp,
     };
+
+    const nextBackgroundIds = Array.from(
+      new Set(
+        (pkg.book.backgroundIds || []).map((id) => bgIdMap[id] || id)
+      )
+    );
+    const nextCharacterIds = Array.from(
+      new Set(
+        (pkg.book.characterIds || []).map((id) => charIdMap[id] || id)
+      )
+    );
 
     // Prepare restored book
     const restoredBook: BookRecord = {
@@ -479,6 +743,8 @@ export class BookManagerService {
       id: bookId,
       title: shouldRename ? `${pkg.book.title} (Imported)` : pkg.book.title,
       activeStoryId: storyId,
+      backgroundIds: nextBackgroundIds,
+      characterIds: nextCharacterIds,
       createdAt: shouldRename ? timestamp : pkg.book.createdAt || timestamp,
       updatedAt: timestamp,
       lastPlayedAt: timestamp,
@@ -489,5 +755,89 @@ export class BookManagerService {
 
     return { book: restoredBook, story: restoredStory };
   }
+
+  /**
+   * Updates a book's status (e.g. 'completed', 'in_progress', 'archived')
+   * Persists the change in storage and updates updatedAt.
+   */
+  static async updateBookStatus(
+    bookId: string,
+    status: BookStatus,
+    repo: IAssetRepository = assetRepository
+  ): Promise<BookRecord> {
+    const book = await repo.getBook(bookId);
+    if (!book) {
+      throw new Error(`Book not found: ${bookId}`);
+    }
+    const updated: BookRecord = {
+      ...book,
+      status,
+      updatedAt: Date.now(),
+    };
+    await repo.saveBook(updated);
+    return updated;
+  }
+
+  /**
+   * Safely deletes a book and its isolated context data from storage.
+   * - Deletes ONLY the selected book.
+   * - Safely cleans up the book's dedicated story record (if not referenced by another book).
+   * - Never deletes shared assets or other books.
+   * - If the deleted book was the currently active book, safely switches active pointers
+   *   to another existing book (e.g., The Grey Line) and updates storage.
+   */
+  static async deleteBook(
+    bookId: string,
+    repo: IAssetRepository = assetRepository
+  ): Promise<{ success: boolean; fallbackBookId: string | null }> {
+    const book = await repo.getBook(bookId);
+    if (!book) {
+      throw new Error(`Book not found: ${bookId}`);
+    }
+
+    const allBooks = await repo.getBooks();
+    const remainingBooks = allBooks.filter((b) => b.id !== bookId);
+
+    // 1. Safe cascade of dedicated story context (only if no other book references it)
+    if (book.activeStoryId) {
+      const isSharedStory = remainingBooks.some((b) => b.activeStoryId === book.activeStoryId);
+      if (!isSharedStory) {
+        try {
+          await repo.deleteImportedStory(book.activeStoryId);
+        } catch (storyErr) {
+          console.warn(`Could not delete linked story ${book.activeStoryId}:`, storyErr);
+        }
+      }
+    }
+
+    // 2. Check if this was the active book and update pointers
+    const currentActiveBookId = await repo.getActiveBookId();
+    let fallbackBookId: string | null = null;
+
+    if (currentActiveBookId === bookId) {
+      if (remainingBooks.length > 0) {
+        // Prioritize original "The Grey Line" (Book 1), or first non-copy/imported book, or first remaining book
+        const fallback =
+          remainingBooks.find((b) => b.id === 'book_the_grey_line_1') ||
+          remainingBooks.find((b) => b.title === 'The Grey Line') ||
+          remainingBooks.find((b) => b.title.includes('Grey Line') && !b.title.includes('(Imported)')) ||
+          remainingBooks[0];
+        fallbackBookId = fallback.id;
+        await repo.setActiveBookId(fallback.id);
+        if (fallback.activeStoryId) {
+          await repo.setActiveStoryId(fallback.activeStoryId);
+        }
+      } else {
+        await repo.setActiveBookId(null);
+        await repo.setActiveStoryId(null);
+      }
+    }
+
+    // 3. Delete the book record from storage
+    await repo.deleteBook(bookId);
+
+    return { success: true, fallbackBookId };
+  }
 }
+
 

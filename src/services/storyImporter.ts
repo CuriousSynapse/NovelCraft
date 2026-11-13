@@ -6,6 +6,7 @@ import {
   BackgroundAsset,
   CharacterAsset,
   StoryChoice,
+  GameBibleConfig,
 } from '../types/vn';
 import { DeepSeekParser } from './deepseekParser';
 
@@ -154,6 +155,18 @@ export class StoryImporterService {
     }
 
     return [];
+  }
+
+  /**
+   * Alias for parseConversationTranscript
+   */
+  static parseTranscript(
+    rawJsonStr: string,
+    filename: string = 'transcript.json',
+    availableBackgrounds: BackgroundAsset[] = [],
+    availableCharacters: CharacterAsset[] = []
+  ): ParseTranscriptResult {
+    return this.parseConversationTranscript(rawJsonStr, filename, availableBackgrounds, availableCharacters);
   }
 
   /**
@@ -417,6 +430,7 @@ export class StoryImporterService {
       const isHeading =
         line.startsWith('#') ||
         line.startsWith('===') ||
+        /^[A-Za-z\s]{3,35}:$/.test(line) ||
         (/^[A-Z\s]{4,30}:?$/.test(line) && !line.includes('.'));
 
       if (isHeading) {
@@ -459,25 +473,49 @@ export class StoryImporterService {
         if (cleanText.length > 5) {
           continuityRules.push(cleanText);
         }
-      } else if (currentCharacter) {
-        if (cleanText.toLowerCase().startsWith('personality:')) {
-          currentCharacter.personality = cleanText.substring(12).trim();
-        } else if (cleanText.toLowerCase().startsWith('relationship:')) {
-          if (!currentCharacter.relationships) currentCharacter.relationships = [];
-          currentCharacter.relationships.push(cleanText.substring(13).trim());
-        } else if (cleanText.length > 5) {
-          currentCharacter.facts.push(cleanText);
-        }
       } else {
-        // General statement; if it sounds like a rule, capture it
+        // Check for inline character declaration: e.g. "Draco Malfoy: Reserved, observant..."
+        const charLineMatch = cleanText.match(/^([A-Z][a-zA-Z\s]{1,30}):\s*(.+)$/);
         if (
-          cleanText.toLowerCase().includes('must') ||
-          cleanText.toLowerCase().includes('always') ||
-          cleanText.toLowerCase().includes('never') ||
-          cleanText.toLowerCase().includes('secret') ||
-          cleanText.toLowerCase().includes('canon')
+          charLineMatch &&
+          !['note', 'scene', 'canon', 'rules', 'rule', 'world', 'tone', 'universe', 'setting'].includes(
+            charLineMatch[1].toLowerCase().trim()
+          )
         ) {
-          continuityRules.push(cleanText);
+          const charName = charLineMatch[1].trim();
+          const charFact = charLineMatch[2].trim();
+          let existing = characters.find((c) => c.name.toLowerCase() === charName.toLowerCase());
+          if (!existing) {
+            existing = { name: charName, facts: [] };
+            characters.push(existing);
+          }
+          if (charFact.length > 3) {
+            existing.facts.push(charFact);
+          }
+          currentCharacter = existing;
+          continue;
+        }
+
+        if (currentCharacter) {
+          if (cleanText.toLowerCase().startsWith('personality:')) {
+            currentCharacter.personality = cleanText.substring(12).trim();
+          } else if (cleanText.toLowerCase().startsWith('relationship:')) {
+            if (!currentCharacter.relationships) currentCharacter.relationships = [];
+            currentCharacter.relationships.push(cleanText.substring(13).trim());
+          } else if (cleanText.length > 5) {
+            currentCharacter.facts.push(cleanText);
+          }
+        } else {
+          // General statement; if it sounds like a rule, capture it
+          if (
+            cleanText.toLowerCase().includes('must') ||
+            cleanText.toLowerCase().includes('always') ||
+            cleanText.toLowerCase().includes('never') ||
+            cleanText.toLowerCase().includes('secret') ||
+            cleanText.toLowerCase().includes('canon')
+          ) {
+            continuityRules.push(cleanText);
+          }
         }
       }
     }
@@ -490,6 +528,240 @@ export class StoryImporterService {
   }
 
   /**
+   * Part 2 & 4: Parse Game Bible / Game Instructions.
+   * Defines operational rules, character creation requirements, favorability mechanics,
+   * and designated starting scene.
+   */
+  static parseGameBible(text: string, fileName?: string): GameBibleConfig {
+    if (!text || typeof text !== 'string') {
+      return {
+        fileName,
+        rawText: '',
+        hasCharacterCreation: false,
+      };
+    }
+
+    const lines = text.split('\n').map((l) => l.trim());
+
+    // 1. Detect title from heading or filename
+    let title: string | undefined = undefined;
+    for (const l of lines) {
+      if (l.startsWith('# ') || l.startsWith('## ') || l.startsWith('**')) {
+        const cleanTitle = l.replace(/^[#*]+\s*|\s*[*]+$/g, '').trim();
+        if (cleanTitle.length > 3) {
+          title = cleanTitle;
+          break;
+        }
+      }
+    }
+    if (!title && fileName) {
+      title = fileName.replace(/\.[^/.]+$/, '').replace(/_/g, ' ');
+    }
+
+    const lowerText = text.toLowerCase();
+
+    // 2. Detect character creation requirements
+    const hasCharCreationKeywords =
+      lowerText.includes('character creation') ||
+      lowerText.includes('character generation') ||
+      lowerText.includes('create your character') ||
+      lowerText.includes('create a character') ||
+      lowerText.includes('character profile') ||
+      lowerText.includes('eleven attributes') ||
+      lowerText.includes('11 attributes') ||
+      lowerText.includes('character attributes') ||
+      lowerText.includes('random character') ||
+      lowerText.includes('manual character') ||
+      lowerText.includes('character setup');
+
+    // 3. Methods supported (Random vs Manual)
+    const creationMethods: ('random' | 'manual')[] = [];
+    if (lowerText.includes('random character') || lowerText.includes('random generation') || lowerText.includes('random')) {
+      creationMethods.push('random');
+    }
+    if (lowerText.includes('manual character') || lowerText.includes('manual creation') || lowerText.includes('manual')) {
+      creationMethods.push('manual');
+    }
+    if (hasCharCreationKeywords && creationMethods.length === 0) {
+      creationMethods.push('random', 'manual');
+    }
+
+    // 4. Attribute extraction:
+    const requiredAttributes: string[] = [];
+    let inAttributeSection = false;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const lowerLine = line.toLowerCase();
+
+      if (
+        lowerLine.includes('attribute') ||
+        lowerLine.includes('character sheet') ||
+        lowerLine.includes('character traits') ||
+        lowerLine.includes('eleven attributes') ||
+        lowerLine.includes('11 attributes')
+      ) {
+        inAttributeSection = true;
+        continue;
+      }
+
+      if (inAttributeSection) {
+        if (
+          line.startsWith('#') ||
+          lowerLine.includes('review') ||
+          lowerLine.includes('starting favorability') ||
+          lowerLine.includes('starting scene') ||
+          lowerLine.includes('gameplay') ||
+          lowerLine.includes('operational rules')
+        ) {
+          if (requiredAttributes.length >= 3) {
+            inAttributeSection = false;
+            continue;
+          }
+        }
+
+        // Check numbered list e.g. "1. Full Name", "2. Blood Status"
+        const numberedMatch = line.match(/^(\d+)[\.\)]\s*(.+)$/);
+        if (numberedMatch) {
+          const attrRaw = numberedMatch[2].trim();
+          const cleanAttr = attrRaw.split(/[:\-\(—]/)[0].trim();
+          if (cleanAttr.length > 1 && cleanAttr.length < 50 && !requiredAttributes.includes(cleanAttr)) {
+            requiredAttributes.push(cleanAttr);
+          }
+        } else if (line.startsWith('-') || line.startsWith('*')) {
+          const bulletMatch = line.replace(/^[-*]\s*/, '').trim();
+          const cleanAttr = bulletMatch.split(/[:\-\(—]/)[0].trim();
+          if (cleanAttr.length > 1 && cleanAttr.length < 50 && !requiredAttributes.includes(cleanAttr)) {
+            requiredAttributes.push(cleanAttr);
+          }
+        }
+      }
+    }
+
+    // If character creation is indicated, but no numbered attributes were found, check for the classic 11 HP attributes or universal defaults
+    if (hasCharCreationKeywords && requiredAttributes.length === 0) {
+      if (lowerText.includes('harry potter') || lowerText.includes('hogwarts') || lowerText.includes('companion')) {
+        requiredAttributes.push(
+          'Full Name',
+          'Blood Status',
+          'House / Alignment',
+          'Appearance',
+          'Wand',
+          'Patronus',
+          'Personality Trait',
+          'Magical Aptitude',
+          'Ambition',
+          'Family Background',
+          'Boggart'
+        );
+      } else {
+        requiredAttributes.push(
+          'Character Name',
+          'Background & Origin',
+          'Appearance',
+          'Primary Specialty / Skills',
+          'Personality Trait',
+          'Core Motivation / Goal'
+        );
+      }
+    }
+
+    // 5. Detect starting scene
+    let startingSceneName: string | undefined = undefined;
+    let startingScenePrompt: string | undefined = undefined;
+
+    const owlPostMatch = text.match(/One Month Before Hogwarts Begins[—\s-]+The Owl Post/i);
+    if (owlPostMatch) {
+      startingSceneName = 'One Month Before Hogwarts Begins — The Owl Post';
+      startingScenePrompt = 'The summer morning brings an unexpected tapping at the window. A tawny owl awaits with a parchment letter bearing the emerald Hogwarts seal.';
+    } else {
+      for (const line of lines) {
+        const m = line.match(/(?:starting scene|start(?:ing)? (?:point|chapter|moment)|begins at|opening scene)[\s:—\-]+["']?([^"'\n]+)["']?/i);
+        if (m && m[1].trim().length > 3) {
+          startingSceneName = m[1].trim();
+          startingScenePrompt = `Opening scene: ${startingSceneName}`;
+          break;
+        }
+      }
+    }
+
+    // 6. Detect initial favorability
+    const initialFavorability: Record<string, number> = {};
+    let inFavorabilitySection = false;
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const lower = line.toLowerCase();
+      if (lower.includes('favorability') || lower.includes('starting relationship') || lower.includes('affinity')) {
+        inFavorabilitySection = true;
+        continue;
+      }
+      if (inFavorabilitySection && (line.startsWith('#') || lower.includes('starting scene') || lower.includes('operational rules'))) {
+        inFavorabilitySection = false;
+        continue;
+      }
+
+      if (inFavorabilitySection) {
+        const itemMatch = line.match(/^[-*\d.]*\s*([^:—=\n]+?)[\s]*[:—=][\s]*(?:[A-Za-z\s]+)?\(?([+\-]?\d+)\)?/);
+        if (itemMatch) {
+          const char = itemMatch[1].trim();
+          const score = parseInt(itemMatch[2], 10);
+          if (!isNaN(score) && char.length > 1) {
+            initialFavorability[char] = score;
+          }
+        }
+      } else {
+        const favMatch = line.match(/(?:favorability|relationship|affinity)[\s:—\-]+([^:—=\n]+?)[\s]*[:—=][\s]*(?:[A-Za-z\s]+)?\(?([+\-]?\d+)\)?/i);
+        if (favMatch) {
+          const char = favMatch[1].trim();
+          const score = parseInt(favMatch[2], 10);
+          if (!isNaN(score) && char.length > 1) {
+            initialFavorability[char] = score;
+          }
+        }
+      }
+    }
+
+    // 7. Operational rules
+    const operationalRules: string[] = [];
+    for (const line of lines) {
+      if (
+        line.startsWith('-') ||
+        line.startsWith('*') ||
+        /^\d+\./.test(line)
+      ) {
+        const clean = line.replace(/^[-*\d.]+\s*/, '').trim();
+        const lower = clean.toLowerCase();
+        if (
+          lower.includes('rule') ||
+          lower.includes('mechanic') ||
+          lower.includes('favorability') ||
+          lower.includes('command') ||
+          lower.includes('instruction') ||
+          lower.includes('dice') ||
+          lower.includes('must')
+        ) {
+          operationalRules.push(clean);
+        }
+      }
+    }
+
+    return {
+      fileName,
+      rawText: text,
+      title,
+      hasCharacterCreation: hasCharCreationKeywords,
+      creationMethods: creationMethods.length > 0 ? creationMethods : undefined,
+      requiredAttributes: requiredAttributes.length > 0 ? requiredAttributes : undefined,
+      initialFavorability: Object.keys(initialFavorability).length > 0 ? initialFavorability : undefined,
+      startingSceneName,
+      startingScenePrompt,
+      operationalRules: operationalRules.length > 0 ? operationalRules.slice(0, 10) : undefined,
+    };
+  }
+
+  /**
    * Synthesize continuation point from conversation history
    */
   private static synthesizeContinuationPoint(
@@ -498,10 +770,27 @@ export class StoryImporterService {
     availableBackgrounds: BackgroundAsset[],
     availableCharacters: CharacterAsset[]
   ): StoryContinuationPoint {
+    if (!messages || messages.length === 0) {
+      return {
+        lastSpeaker: 'Narrator',
+        lastDialogue: 'The story begins here...',
+        narration: 'A new journey begins.',
+        backgroundId: availableBackgrounds[0]?.id || 'default_bg',
+        characters: [],
+        choices: [
+          {
+            id: 'c1',
+            text: 'Begin Chapter 1',
+            promptHint: 'Set the opening scene and introduce the protagonist.',
+          },
+        ],
+      };
+    }
+
     const lastMsg = messages[messages.length - 1];
     const prevMsg = messages[messages.length - 2];
 
-    const lastSpeaker = lastMsg?.speaker || 'Draco';
+    const lastSpeaker = lastMsg?.speaker || 'Narrator';
     let rawLastDialogue = DeepSeekParser.cleanProse(lastMsg?.content || '...');
     let narration: string | undefined = undefined;
 
@@ -518,7 +807,7 @@ export class StoryImporterService {
 
     // Determine background from context
     const fullContent = (messages.slice(-5).map((m) => m.content).join(' ')).toLowerCase();
-    let backgroundId = availableBackgrounds[0]?.id || 'bedroom_night';
+    let backgroundId = availableBackgrounds[0]?.id || 'default_bg';
 
     if (fullContent.includes('great hall') || fullContent.includes('feast') || fullContent.includes('dinner')) {
       const found = availableBackgrounds.find((b) => b.id.includes('great_hall') || b.id.includes('hall'));
@@ -538,10 +827,12 @@ export class StoryImporterService {
     const stagedCharacters: StoryContinuationPoint['characters'] = [];
 
     // Map detected characters to library
-    const primaryCharName = lastSpeaker !== 'Player' && lastSpeaker !== 'Narrator' ? lastSpeaker : detectedCharacters[0] || 'draco';
-    const primaryCharDef = availableCharacters.find(
-      (c) => c.name.toLowerCase().includes(primaryCharName.toLowerCase()) || c.id.toLowerCase().includes(primaryCharName.toLowerCase())
-    ) || availableCharacters[0];
+    const primaryCharName = lastSpeaker !== 'Player' && lastSpeaker !== 'Narrator' ? lastSpeaker : detectedCharacters[0];
+    const primaryCharDef = primaryCharName
+      ? availableCharacters.find(
+          (c) => c.name.toLowerCase().includes(primaryCharName.toLowerCase()) || c.id.toLowerCase().includes(primaryCharName.toLowerCase())
+        )
+      : undefined;
 
     if (primaryCharDef) {
       const exprs = Object.keys(primaryCharDef.expressions);

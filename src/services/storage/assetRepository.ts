@@ -6,6 +6,7 @@ import {
   ExportPackage,
   AiProviderConfig,
   ImportedStoryRecord,
+  ImportedSourceRecord,
   BookRecord,
 } from '../../types/vn';
 import { DeepSeekParser } from '../deepseekParser';
@@ -57,6 +58,13 @@ export interface IAssetRepository {
   setActiveStoryId(id: string | null): Promise<void>;
   repairPollutedStories(): Promise<{ repairedCount: number }>;
 
+  // Imported Sources (Raw backup & provenance tracking)
+  getImportedSources(bookId?: string): Promise<ImportedSourceRecord[]>;
+  getImportedSource(id: string): Promise<ImportedSourceRecord | null>;
+  saveImportedSource(source: ImportedSourceRecord): Promise<void>;
+  deleteImportedSource(id: string): Promise<void>;
+  migrateToUnifiedBookSources(): Promise<{ migratedCount: number; backupKey: string }>;
+
   // Books
   getBooks(): Promise<BookRecord[]>;
   getBook(id: string): Promise<BookRecord | null>;
@@ -86,7 +94,7 @@ export interface IAssetRepository {
 }
 
 const DB_NAME = 'novelcraft_engine_db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 export class IndexedDBAssetRepository implements IAssetRepository {
   private dbPromise: Promise<IDBDatabase> | null = null;
@@ -120,6 +128,9 @@ export class IndexedDBAssetRepository implements IAssetRepository {
         }
         if (!db.objectStoreNames.contains('books')) {
           db.createObjectStore('books', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('imported_sources')) {
+          db.createObjectStore('imported_sources', { keyPath: 'id' });
         }
       };
 
@@ -517,6 +528,173 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });
+  }
+
+  // --- Imported Sources (Raw backup & provenance tracking) ---
+  async getImportedSources(bookId?: string): Promise<ImportedSourceRecord[]> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('imported_sources')) {
+      // Graceful fallback to settings if store not yet created in older instance
+      const sourcesList = (await this.getSetting<ImportedSourceRecord[]>('app_imported_sources_fallback')) || [];
+      if (bookId) return sourcesList.filter((s) => s.bookId === bookId);
+      return sourcesList;
+    }
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('imported_sources', 'readonly');
+      const store = tx.objectStore('imported_sources');
+      const req = store.getAll();
+      req.onsuccess = () => {
+        let sources = (req.result || []) as ImportedSourceRecord[];
+        if (bookId) {
+          sources = sources.filter((s) => s.bookId === bookId);
+        }
+        sources.sort((a, b) => (b.importedAt || 0) - (a.importedAt || 0));
+        resolve(sources);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getImportedSource(id: string): Promise<ImportedSourceRecord | null> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('imported_sources')) {
+      const list = (await this.getSetting<ImportedSourceRecord[]>('app_imported_sources_fallback')) || [];
+      return list.find((s) => s.id === id) || null;
+    }
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('imported_sources', 'readonly');
+      const store = tx.objectStore('imported_sources');
+      const req = store.get(id);
+      req.onsuccess = () => resolve((req.result as ImportedSourceRecord) || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveImportedSource(source: ImportedSourceRecord): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('imported_sources')) {
+      const list = (await this.getSetting<ImportedSourceRecord[]>('app_imported_sources_fallback')) || [];
+      const idx = list.findIndex((s) => s.id === source.id);
+      if (idx >= 0) list[idx] = source;
+      else list.push(source);
+      await this.saveSetting('app_imported_sources_fallback', list);
+      return;
+    }
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('imported_sources', 'readwrite');
+      const store = tx.objectStore('imported_sources');
+      const req = store.put(source);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async deleteImportedSource(id: string): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('imported_sources')) {
+      const list = (await this.getSetting<ImportedSourceRecord[]>('app_imported_sources_fallback')) || [];
+      const filtered = list.filter((s) => s.id !== id);
+      await this.saveSetting('app_imported_sources_fallback', filtered);
+      return;
+    }
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('imported_sources', 'readwrite');
+      const store = tx.objectStore('imported_sources');
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async migrateToUnifiedBookSources(): Promise<{ migratedCount: number; backupKey: string }> {
+    const isDone = await this.getSetting<boolean>('unified_sources_migration_v1_complete');
+    if (isDone) {
+      return { migratedCount: 0, backupKey: 'already_migrated' };
+    }
+
+    const backup = await this.backupPreMigration();
+    const allStories = await this.getImportedStories();
+    const allBooks = await this.getBooks();
+    const activeBookId = await this.getActiveBookId();
+    const primaryBook = (activeBookId ? allBooks.find((b) => b.id === activeBookId) : null) || allBooks[0];
+
+    let migratedCount = 0;
+    if (primaryBook) {
+      const primaryStory = await this.getImportedStory(primaryBook.activeStoryId);
+      if (primaryStory) {
+        const existingSources = await this.getImportedSources(primaryBook.id);
+        const primarySourceId = `source_primary_${primaryStory.id}`;
+        const hasPrimarySource = existingSources.some(
+          (s) => s.id === primarySourceId || s.fileName === primaryStory.transcriptFileName
+        );
+
+        if (!hasPrimarySource && (primaryStory.transcriptFileName || primaryStory.parsedMessages?.length > 0)) {
+          const sourceRec: ImportedSourceRecord = {
+            id: primarySourceId,
+            bookId: primaryBook.id,
+            fileName: primaryStory.transcriptFileName || 'original_transcript.json',
+            importedAt: primaryStory.createdAt,
+            sourceType: primaryStory.hasStoryBible ? 'combined' : 'transcript',
+            rawContent: primaryStory.originalTranscriptJson || JSON.stringify(primaryStory.parsedMessages || []),
+            messageCount: primaryStory.parsedMessages?.length || 0,
+            isIncorporated: true,
+            importedMessageIds: (primaryStory.parsedMessages || []).map((m) => m.id),
+            summary: primaryStory.editableSummary,
+            storyBibleExtracted: primaryStory.hasStoryBible,
+          };
+          await this.saveImportedSource(sourceRec);
+
+          // Tag existing messages with sourceId
+          let messagesUpdated = false;
+          const updatedMessages = (primaryStory.parsedMessages || []).map((m) => {
+            if (!m.sourceId) {
+              messagesUpdated = true;
+              return { ...m, sourceId: primarySourceId };
+            }
+            return m;
+          });
+          if (messagesUpdated) {
+            primaryStory.parsedMessages = updatedMessages;
+            primaryStory.importedSourceIds = [primarySourceId];
+            await this.saveImportedStory(primaryStory);
+          }
+          migratedCount++;
+        }
+
+        // Scan all other imported_stories records (test conversations uploaded during testing)
+        for (const story of allStories) {
+          if (story.id === primaryStory.id) continue;
+          const sourceId = `source_${story.id}`;
+          const alreadyConverted = existingSources.some(
+            (s) => s.id === sourceId || (s.fileName === story.transcriptFileName && s.importedAt === story.createdAt)
+          );
+          if (!alreadyConverted && (story.originalTranscriptJson || (story.parsedMessages && story.parsedMessages.length > 0))) {
+            const sourceRec: ImportedSourceRecord = {
+              id: sourceId,
+              bookId: primaryBook.id,
+              fileName: story.transcriptFileName || `${story.title}.json`,
+              importedAt: story.createdAt || Date.now(),
+              sourceType: story.hasStoryBible ? 'combined' : 'transcript',
+              rawContent: story.originalTranscriptJson || JSON.stringify(story.parsedMessages || []),
+              messageCount: story.parsedMessages?.length || 0,
+              isIncorporated: false,
+              importedMessageIds: (story.parsedMessages || []).map((m) => m.id),
+              summary: story.editableSummary || story.title,
+              storyBibleExtracted: story.hasStoryBible,
+            };
+            await this.saveImportedSource(sourceRec);
+            migratedCount++;
+          }
+        }
+      }
+    }
+
+    await this.saveSetting('unified_sources_migration_v1_complete', true);
+    return { migratedCount, backupKey: backup.backupKey };
   }
 
   // --- Books ---

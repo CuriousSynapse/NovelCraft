@@ -1,16 +1,19 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { BackgroundAsset, ScaleMode } from '../../types/vn';
+import { BackgroundAsset, BookRecord, ScaleMode } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
-import { Upload, Trash2, Edit3, Image as ImageIcon, Sliders, Check, RefreshCw, ZoomIn, Eye } from 'lucide-react';
+import { resolveBackgroundAsset, normalizeAssetSlug } from '../../services/assetMatcher';
+import { Upload, Trash2, Edit3, Image as ImageIcon, Sliders, Check, RefreshCw, ZoomIn, Eye, Globe, Lock } from 'lucide-react';
 
 interface BackgroundLibraryProps {
   backgrounds: BackgroundAsset[];
+  activeBook?: BookRecord | null;
   onRefresh: () => Promise<void>;
   onSelectForScene?: (bg: BackgroundAsset) => void;
 }
 
 export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
   backgrounds,
+  activeBook,
   onRefresh,
   onSelectForScene,
 }) => {
@@ -25,6 +28,8 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
   const [formName, setFormName] = useState('');
   const [formDescription, setFormDescription] = useState('');
   const [formTags, setFormTags] = useState('');
+  const [formAliases, setFormAliases] = useState('');
+  const [formIsShared, setFormIsShared] = useState(true);
   const [formScaleMode, setFormScaleMode] = useState<ScaleMode>('cover');
   const [formFocalX, setFormFocalX] = useState(50);
   const [formFocalY, setFormFocalY] = useState(50);
@@ -103,6 +108,8 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
       );
       setFormDescription('');
       setFormTags('interior, location');
+      setFormAliases('');
+      setFormIsShared(!activeBook);
       setFormScaleMode('cover');
       setFormFocalX(50);
       setFormFocalY(50);
@@ -112,7 +119,7 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
 
   const handleSaveBackground = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanId = formId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+    const cleanId = normalizeAssetSlug(formId.trim());
     if (!cleanId) {
       setErrorMessage('Asset ID is required.');
       return;
@@ -127,10 +134,13 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
       return;
     }
 
-    // Check collision if new ID
-    if (editMode === 'create' && backgrounds.some((b) => b.id === cleanId)) {
-      setErrorMessage(`Asset ID "${cleanId}" is already taken. Please choose a unique ID.`);
-      return;
+    // Check collision / duplicate alias if creating new asset
+    if (editMode === 'create') {
+      const existingMatch = resolveBackgroundAsset(cleanId, formName.trim(), backgrounds);
+      if (existingMatch && (existingMatch.isShared !== false || existingMatch.bookId === activeBook?.id)) {
+        setErrorMessage(`Asset "${existingMatch.name}" (${existingMatch.id}) already exists or matches an existing alias.`);
+        return;
+      }
     }
 
     setIsUploading(true);
@@ -138,6 +148,16 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
 
     try {
       const blobId = pendingBlob ? `bg_${cleanId}_${Date.now()}` : selectedBg?.blobId || `bg_${cleanId}`;
+      const parsedAliases = Array.from(
+        new Set(
+          formAliases
+            .split(',')
+            .map((a) => a.trim())
+            .filter(Boolean)
+        )
+      );
+
+      const now = Date.now();
       const asset: BackgroundAsset = {
         id: cleanId,
         name: formName.trim(),
@@ -147,6 +167,11 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
           .split(',')
           .map((t) => t.trim().toLowerCase())
           .filter(Boolean),
+        aliases: parsedAliases,
+        bookId: formIsShared ? undefined : (selectedBg?.bookId || activeBook?.id),
+        isShared: formIsShared,
+        initializationStatus: 'initialized',
+        createdAt: selectedBg?.createdAt || now,
         scaleMode: formScaleMode,
         focalPoint: { x: formFocalX, y: formFocalY },
         zoom: formZoom,
@@ -154,7 +179,7 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
         fileSize: pendingBlob?.size || selectedBg?.fileSize || 0,
         width: pendingDimensions?.width || selectedBg?.width,
         height: pendingDimensions?.height || selectedBg?.height,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
 
       await assetRepository.saveBackground(asset, pendingBlob || undefined);
@@ -227,7 +252,9 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
     setFormId(bg.id);
     setFormName(bg.name);
     setFormDescription(bg.description || '');
-    setFormTags(bg.tags.join(', '));
+    setFormTags((bg.tags || []).join(', '));
+    setFormAliases((bg.aliases || []).join(', '));
+    setFormIsShared(bg.isShared !== false && !bg.bookId);
     setFormScaleMode(bg.scaleMode);
     setFormFocalX(bg.focalPoint.x);
     setFormFocalY(bg.focalPoint.y);
@@ -257,6 +284,8 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
             setFormName('');
             setFormDescription('');
             setFormTags('');
+            setFormAliases('');
+            setFormIsShared(!activeBook);
             setFormScaleMode('cover');
             setFormFocalX(50);
             setFormFocalY(50);
@@ -366,12 +395,15 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
                 )}
 
                 {/* Badges Overlay */}
-                <div className="absolute top-2 left-2 flex items-center gap-1.5">
+                <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1.5">
                   <span className="px-2 py-0.5 rounded bg-black/75 backdrop-blur-md text-[11px] font-mono text-amber-300 border border-amber-500/30">
                     {bg.id}
                   </span>
                   <span className="px-2 py-0.5 rounded bg-black/60 backdrop-blur-md text-[10px] text-slate-300 uppercase">
                     {bg.scaleMode}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-md text-[10px] text-emerald-300 border border-slate-700">
+                    {bg.bookId && bg.isShared === false ? 'Book-Scoped' : 'Shared'}
                   </span>
                 </div>
 
@@ -416,8 +448,20 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
                   {bg.description && (
                     <p className="text-xs text-slate-400 mt-1 line-clamp-2">{bg.description}</p>
                   )}
+                  {bg.aliases && bg.aliases.length > 0 && (
+                    <div className="flex flex-wrap gap-1 mt-2">
+                      {bg.aliases.map((alias) => (
+                        <span
+                          key={alias}
+                          className="px-1.5 py-0.5 rounded text-[10px] bg-amber-950/60 border border-amber-800/40 text-amber-300"
+                        >
+                          aka {alias}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {bg.tags?.length > 0 && (
-                    <div className="flex flex-wrap gap-1 mt-2.5">
+                    <div className="flex flex-wrap gap-1 mt-2">
                       {bg.tags.map((tag) => (
                         <span
                           key={tag}
@@ -602,15 +646,62 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">Tags (Comma-separated)</label>
-                <input
-                  type="text"
-                  value={formTags}
-                  onChange={(e) => setFormTags(e.target.value)}
-                  placeholder="e.g. night, bedroom, moody, castle"
-                  className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">Tags (Comma-separated)</label>
+                  <input
+                    type="text"
+                    value={formTags}
+                    onChange={(e) => setFormTags(e.target.value)}
+                    placeholder="e.g. night, bedroom, moody, castle"
+                    className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">Location Aliases (Comma-separated)</label>
+                  <input
+                    type="text"
+                    value={formAliases}
+                    onChange={(e) => setFormAliases(e.target.value)}
+                    placeholder="e.g. King's Cross, Platform 9 3/4"
+                    className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between p-3 rounded-xl bg-slate-950 border border-slate-800">
+                <div>
+                  <span className="text-xs font-medium text-slate-200 block">Library Sharing Scope</span>
+                  <span className="text-[10px] text-slate-400">
+                    {formIsShared ? 'Available across all books' : `Private to active book${activeBook ? `: ${activeBook.title}` : ''}`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setFormIsShared(false)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium border flex items-center gap-1 cursor-pointer ${
+                      !formIsShared
+                        ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    <Lock className="w-3 h-3" />
+                    Book-Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFormIsShared(true)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium border flex items-center gap-1 cursor-pointer ${
+                      formIsShared
+                        ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    <Globe className="w-3 h-3" />
+                    Shared
+                  </button>
+                </div>
               </div>
 
               {/* Submit / Cancel */}

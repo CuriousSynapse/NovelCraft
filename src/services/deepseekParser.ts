@@ -1,4 +1,4 @@
-import { StoryChoice, StoryTurn, ImportedStoryRecord, ImportedMessage, MessageClassification } from '../types/vn';
+import { StoryChoice, StoryTurn, ImportedStoryRecord, ImportedMessage, MessageClassification, StoryBeatSegment } from '../types/vn';
 
 /**
  * Robust DeepSeek Conversation & API Parser
@@ -801,9 +801,22 @@ export class DeepSeekParser {
           `^(?:\\*\\*)?${charName}\\b[^"”]{0,140}?["“]`,
           'i'
         );
+        const speechTagAfterRegex = new RegExp(
+          `["”][^"”\\n]{0,80}?\\b(?:said|whispered|murmured|muttered|spoke|replied|snarled|drawled|sneered|sighed|asked)\\s+${charName}\\b`,
+          'i'
+        );
+        const speechTagBeforeRegex = new RegExp(
+          `["”][^"”\\n]{0,80}?\\b${charName}\\s+(?:said|whispered|murmured|muttered|spoke|replied|snarled|drawled|sneered|sighed|asked|looked|nodded)`,
+          'i'
+        );
         const tagRegex = new RegExp(`^(?:\\*\\*)?${charName}(?:\\*\\*)?:`, 'i');
 
-        if (speechActionRegex.test(trimmed) || tagRegex.test(trimmed)) {
+        if (
+          speechActionRegex.test(trimmed) ||
+          speechTagAfterRegex.test(trimmed) ||
+          speechTagBeforeRegex.test(trimmed) ||
+          tagRegex.test(trimmed)
+        ) {
           return {
             speaker: charName,
             cleanContent: text,
@@ -822,17 +835,133 @@ export class DeepSeekParser {
   }
 
   /**
-   * Sanitizes live DeepSeek API response so that reasoning_content or raw objects
-   * are never exposed in dialogue.
+   * Decomposes multi-paragraph novel prose into playable visual novel scene beats.
+   * Alternates between narration and character dialogue lines with accurate speaker attribution.
    */
-  static sanitizeLiveResponse(rawResponse: any): Partial<StoryTurn> {
-    if (!rawResponse || typeof rawResponse !== 'object') {
+  static parseNarrativeBeats(
+    prose: string,
+    knownCharacters: any = []
+  ): StoryBeatSegment[] {
+    if (!prose || typeof prose !== 'string') return [];
+    const clean = this.cleanProse(prose);
+    const { cleanDialogue } = this.extractChoices(clean);
+
+    const rawParagraphs = cleanDialogue
+      .split(/\n\s*\n+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+
+    if (rawParagraphs.length === 0) {
+      return [{ id: 'seg_0', speaker: 'Narrator', text: cleanDialogue }];
+    }
+
+    const charList = Array.isArray(knownCharacters) ? knownCharacters : knownCharacters ? [knownCharacters] : [];
+    const charNames = charList.map((c) => (typeof c === 'string' ? c : c?.name || '')).filter(Boolean);
+    const segments: StoryBeatSegment[] = [];
+    let activeCharacter: string = charNames[0] || 'Narrator';
+
+    rawParagraphs.forEach((para, idx) => {
+      // 1. Explicit speaker tag: e.g. "Draco: ..." or "**Draco:** ..."
+      const prefixMatch = para.match(/^(?:\*\*|\[)?([A-Z][a-zA-Z\s]{1,18}?)(?:\*\*|\])?:\s*["“]?([\s\S]*)$/);
+      if (
+        prefixMatch &&
+        prefixMatch[1] &&
+        !['Note', 'Scene', 'System', 'Context', 'Action', 'Options', 'Choices', 'Assistant', 'Narrator', 'Chapter'].includes(
+          prefixMatch[1].trim()
+        )
+      ) {
+        const spk = prefixMatch[1].trim();
+        const txt = prefixMatch[2].trim() ? prefixMatch[2].replace(/^["“]|["”]$/g, '').trim() : para;
+        activeCharacter = spk;
+        segments.push({
+          id: `seg_${idx}_${Date.now()}`,
+          speaker: spk,
+          text: txt || para,
+        });
+        return;
+      }
+
+      // Check if this paragraph mentions a character by name
+      const mentioned = charNames.find((cn) => new RegExp(`\\b${cn}\\b`, 'i').test(para));
+      if (mentioned) {
+        activeCharacter = mentioned;
+      }
+
+      // 2. Determine speaker via determineSpeaker
+      const det = this.determineSpeaker(undefined, 'assistant', para, charNames);
+      const hasQuotes = para.includes('"') || para.includes('“') || para.includes('”');
+
+      let effectiveSpk = det.speaker;
+      if (effectiveSpk === 'Narrator' && hasQuotes && activeCharacter !== 'Narrator') {
+        effectiveSpk = activeCharacter;
+      }
+
+      // Check if lead narration precedes speech or follows speech
+      const quoteMatch = para.match(/^([^"“]+?)["“]([\s\S]+?)["”]([\s\S]*)$/);
+      const quoteFirstMatch = para.match(/^["“]([\s\S]+?)["”]([\s\S]*)$/);
+
+      if (effectiveSpk !== 'Narrator') {
+        if (quoteFirstMatch) {
+          const spoken = quoteFirstMatch[1].trim();
+          const trailing = quoteFirstMatch[2].replace(/^[,.\s]+/, '').trim();
+          segments.push({
+            id: `seg_${idx}_${Date.now()}`,
+            speaker: effectiveSpk,
+            text: spoken,
+            narration: trailing || undefined,
+          });
+        } else if (quoteMatch) {
+          const leadIn = quoteMatch[1].trim();
+          const spoken = quoteMatch[2].trim();
+          const trailing = quoteMatch[3].trim();
+          segments.push({
+            id: `seg_${idx}_${Date.now()}`,
+            speaker: effectiveSpk,
+            text: spoken,
+            narration: leadIn || trailing || undefined,
+          });
+        } else {
+          segments.push({
+            id: `seg_${idx}_${Date.now()}`,
+            speaker: effectiveSpk,
+            text: para,
+          });
+        }
+      } else {
+        segments.push({
+          id: `seg_${idx}_${Date.now()}`,
+          speaker: 'Narrator',
+          text: para,
+        });
+      }
+    });
+
+    return segments.length > 0 ? segments : [{ id: 'seg_0', speaker: 'Narrator', text: cleanDialogue }];
+  }
+
+  /**
+   * Sanitizes live DeepSeek API response so that reasoning_content or raw objects
+   * are never exposed in dialogue. Automatically structures multi-paragraph novel responses
+   * into alternating visual novel scene beats.
+   */
+  static sanitizeLiveResponse(rawResponse: any, knownCharacters: any[] = []): Partial<StoryTurn> {
+    const targetObj = typeof rawResponse === 'string' ? { dialogue: rawResponse } : rawResponse;
+    if (!targetObj || typeof targetObj !== 'object') {
       throw new Error('Invalid or empty response from DeepSeek API.');
     }
 
-    // If response is the standard OpenAI/DeepSeek chat completion format
-    if (rawResponse.choices && Array.isArray(rawResponse.choices)) {
-      const firstChoice = rawResponse.choices[0];
+    let extractedDialogue = '';
+    let extractedSpeaker = 'Narrator';
+    let extractedNarration: string | undefined = undefined;
+    let extractedChoices: StoryChoice[] = [];
+    let backgroundId = targetObj.backgroundId;
+    let locationName = targetObj.locationName || targetObj.backgroundName;
+    let locationDescription = targetObj.locationDescription;
+    let characters = targetObj.characters;
+
+    // Standard OpenAI/DeepSeek chat completion format
+    if (targetObj.choices && Array.isArray(targetObj.choices)) {
+      const firstChoice = targetObj.choices[0];
       const message = firstChoice?.message;
       if (!message) {
         throw new Error('No message choice returned in DeepSeek API response.');
@@ -853,36 +982,67 @@ export class DeepSeekParser {
         }
         const parsed = JSON.parse(jsonStr);
         if (parsed && typeof parsed === 'object') {
-          return {
-            backgroundId: parsed.backgroundId,
-            characters: parsed.characters,
-            speaker: parsed.speaker || 'Narrator',
-            dialogue: this.unescapeText(parsed.dialogue || ''),
-            narration: parsed.narration ? this.unescapeText(parsed.narration) : undefined,
-            choices: parsed.choices,
-          };
+          backgroundId = parsed.backgroundId || backgroundId;
+          locationName = parsed.locationName || parsed.backgroundName || locationName;
+          locationDescription = parsed.locationDescription || locationDescription;
+          characters = parsed.characters || characters;
+          extractedSpeaker = parsed.speaker || 'Narrator';
+          extractedDialogue = this.unescapeText(parsed.dialogue || parsed.content || '');
+          extractedNarration = parsed.narration ? this.unescapeText(parsed.narration) : undefined;
+          extractedChoices = parsed.choices || [];
         }
       } catch {
         const { cleanDialogue, choices } = this.extractChoices(cleanContent);
-        return {
-          speaker: 'Narrator',
-          dialogue: cleanDialogue,
-          choices: choices.length > 0 ? choices : undefined,
-        };
+        extractedDialogue = cleanDialogue;
+        extractedChoices = choices;
+        extractedSpeaker = 'Narrator';
       }
+    } else {
+      // Extracted turn or proxy parsed object
+      const rawText = targetObj.dialogue || targetObj.rawContent || targetObj.content || '';
+      const dialogue = this.extractUserFacingContent(rawText);
+      const { cleanDialogue, choices } = this.extractChoices(dialogue || rawText);
+      extractedDialogue = cleanDialogue || dialogue || rawText;
+      extractedSpeaker = targetObj.speaker || 'Narrator';
+      extractedNarration = targetObj.narration ? this.unescapeText(targetObj.narration) : undefined;
+      extractedChoices = (targetObj.choices && targetObj.choices.length > 0) ? targetObj.choices : choices;
     }
 
-    // If it's already an extracted turn object
-    const dialogue = this.extractUserFacingContent(rawResponse.dialogue || rawResponse.content || '');
-    const { cleanDialogue, choices } = this.extractChoices(dialogue);
+    // Build multi-beat scene segments for extended storytelling
+    const charactersList: any[] = Array.isArray(knownCharacters) ? [...knownCharacters] : [];
+    if (
+      extractedSpeaker &&
+      extractedSpeaker !== 'Narrator' &&
+      extractedSpeaker !== 'Unspecified' &&
+      !charactersList.some((c) => (typeof c === 'string' ? c : c?.name) === extractedSpeaker)
+    ) {
+      charactersList.push(extractedSpeaker);
+    }
+
+    const segments = this.parseNarrativeBeats(extractedDialogue, charactersList);
+    if (segments.length === 1 && extractedSpeaker && extractedSpeaker !== 'Narrator' && extractedSpeaker !== 'Unspecified') {
+      segments[0].speaker = extractedSpeaker;
+    }
+
+    const initialBeat = segments[0] || { speaker: extractedSpeaker, text: extractedDialogue };
+    const effectiveSpeaker =
+      extractedSpeaker && extractedSpeaker !== 'Narrator' && extractedSpeaker !== 'Unspecified'
+        ? extractedSpeaker
+        : initialBeat.speaker || extractedSpeaker;
+
+    const isDecisionPoint = extractedChoices.length > 0;
 
     return {
-      backgroundId: rawResponse.backgroundId,
-      characters: rawResponse.characters,
-      speaker: rawResponse.speaker || 'Narrator',
-      dialogue: cleanDialogue,
-      narration: rawResponse.narration ? this.unescapeText(rawResponse.narration) : undefined,
-      choices: (rawResponse.choices && rawResponse.choices.length > 0) ? rawResponse.choices : (choices.length > 0 ? choices : undefined),
+      backgroundId,
+      locationName,
+      locationDescription,
+      characters,
+      speaker: effectiveSpeaker,
+      dialogue: initialBeat.text || extractedDialogue,
+      narration: initialBeat.narration || extractedNarration,
+      choices: isDecisionPoint ? extractedChoices : undefined,
+      segments: segments.length > 1 ? segments : undefined,
+      isDecisionPoint,
     };
   }
 

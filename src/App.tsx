@@ -14,9 +14,15 @@ import { StoryEngine } from './components/StoryEngine/StoryEngine';
 import { SceneEditor } from './components/SceneEditor/SceneEditor';
 import { AssetManager } from './components/AssetManager/AssetManager';
 import { BookLibrary } from './components/Library/BookLibrary';
+import { ManageSourcesModal } from './components/Library/ManageSourcesModal';
 import { AiSettingsModal } from './components/Settings/AiSettingsModal';
 import { StoryImportModal } from './components/StoryImport/StoryImportModal';
 import { RefreshCw, AlertCircle, X } from 'lucide-react';
+import { ImportedSourceRecord } from './types/vn';
+import {
+  filterBackgroundsForBook,
+  filterCharactersForBook,
+} from './services/assetMatcher';
 
 export default function App() {
   // Navigation: My Library is the default starting screen
@@ -33,12 +39,17 @@ export default function App() {
   const [activeStory, setActiveStory] = useState<ImportedStoryRecord | null>(null);
   const [importedStories, setImportedStories] = useState<ImportedStoryRecord[]>([]);
   const [bookLoadError, setBookLoadError] = useState<string | null>(null);
+  const [isManageSourcesOpen, setIsManageSourcesOpen] = useState(false);
 
   const [aiConfig, setAiConfig] = useState<AiProviderConfig>({
-    provider: 'gemini',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
     deepseekBaseUrl: 'https://api.deepseek.com',
     deepseekModel: 'deepseek-chat',
-    storyPremise: 'An interactive Hogwarts fantasy drama with romance, mystery, and ancient magic.',
+    narrativeMode: 'novel_roleplay',
+    thinkingMode: false,
+    reasoningEffort: 'high',
+    maxOutputTokens: 4096,
   });
 
   const [storagePercent, setStoragePercent] = useState(0);
@@ -103,7 +114,11 @@ export default function App() {
           setActiveStory(queried);
         }
         if (resolvedBook.aiConfiguration) {
-          setAiConfig(resolvedBook.aiConfiguration);
+          setAiConfig((prev) => ({
+            ...prev,
+            ...resolvedBook.aiConfiguration,
+            deepseekApiKey: resolvedBook.aiConfiguration?.deepseekApiKey || prev.deepseekApiKey,
+          }));
         }
       } else if (storedActiveStoryId) {
         const found = stories.find((s) => s.id === storedActiveStoryId);
@@ -126,6 +141,9 @@ export default function App() {
 
         // 2. Perform safe pre-migration backup & idempotent migration of HP story to Book 1
         await assetRepository.migrateExistingStoryToBook1();
+
+        // 3. Migrate and integrate existing story transcripts into unified sources
+        await assetRepository.migrateToUnifiedBookSources();
 
         if (isMounted) {
           await reloadData();
@@ -190,7 +208,11 @@ export default function App() {
 
       // 6. Sync independent AI configuration if present
       if (targetBook.aiConfiguration) {
-        setAiConfig(targetBook.aiConfiguration);
+        setAiConfig((prev) => ({
+          ...prev,
+          ...targetBook.aiConfiguration,
+          deepseekApiKey: targetBook.aiConfiguration?.deepseekApiKey || prev.deepseekApiKey,
+        }));
       }
 
       // Refresh books list to reflect updated order
@@ -270,32 +292,74 @@ export default function App() {
     setActiveView('editor');
   };
 
-  // Handle story import complete
-  const handleImportComplete = async (story: ImportedStoryRecord) => {
-    setActiveStory(story);
+  // Handle story import complete: integrates messages into the active book's single continuous storyline
+  const handleImportComplete = async (incomingStory: ImportedStoryRecord) => {
     setIsStoryImportOpen(false);
-    await assetRepository.setActiveStoryId(story.id);
 
-    // If an active book exists, link it; otherwise reload
-    if (activeBook) {
+    if (activeBook && activeStory) {
+      const timestamp = Date.now();
+      const sourceId = `source_${timestamp}`;
+      const taggedMessages = (incomingStory.parsedMessages || []).map((m, idx) => ({
+        ...m,
+        id: m.id || `msg_${sourceId}_${idx}`,
+        sourceId,
+      }));
+
+      const unifiedMessages = [...(activeStory.parsedMessages || []), ...taggedMessages];
+      const hasBible = activeStory.hasStoryBible || incomingStory.hasStoryBible;
+      const bibleText =
+        incomingStory.editedStoryBibleText ||
+        incomingStory.originalStoryBibleText ||
+        activeStory.editedStoryBibleText ||
+        activeStory.originalStoryBibleText;
+
+      const unifiedStory: ImportedStoryRecord = {
+        ...activeStory,
+        updatedAt: timestamp,
+        parsedMessages: unifiedMessages,
+        continuationPoint: incomingStory.continuationPoint || activeStory.continuationPoint,
+        hasStoryBible: hasBible,
+        editedStoryBibleText: bibleText,
+        originalStoryBibleText: activeStory.originalStoryBibleText || incomingStory.originalStoryBibleText,
+        storyBibleFileName: incomingStory.storyBibleFileName || activeStory.storyBibleFileName,
+        extractedContinuityRules: Array.from(
+          new Set([...(activeStory.extractedContinuityRules || []), ...(incomingStory.extractedContinuityRules || [])])
+        ),
+        importedSourceIds: Array.from(new Set([...(activeStory.importedSourceIds || []), sourceId])),
+      };
+
+      // Save raw source record for backup & provenance
+      const newSource: ImportedSourceRecord = {
+        id: sourceId,
+        bookId: activeBook.id,
+        fileName: incomingStory.transcriptFileName || 'imported_transcript.json',
+        importedAt: timestamp,
+        sourceType: incomingStory.hasStoryBible ? 'combined' : 'transcript',
+        rawContent: incomingStory.originalTranscriptJson || JSON.stringify(incomingStory.parsedMessages || []),
+        messageCount: taggedMessages.length,
+        isIncorporated: true,
+        importedMessageIds: taggedMessages.map((m) => m.id),
+        summary: incomingStory.editableSummary,
+        storyBibleExtracted: incomingStory.hasStoryBible,
+      };
+
+      await assetRepository.saveImportedSource(newSource);
+      await assetRepository.saveImportedStory(unifiedStory);
+      setActiveStory(unifiedStory);
+
       const updatedBook: BookRecord = {
         ...activeBook,
-        activeStoryId: story.id,
-        updatedAt: Date.now(),
-        lastPlayedAt: Date.now(),
+        updatedAt: timestamp,
+        lastPlayedAt: timestamp,
       };
       await assetRepository.saveBook(updatedBook);
+      setActiveBook(updatedBook);
+    } else {
+      await assetRepository.saveImportedStory(incomingStory);
+      setActiveStory(incomingStory);
     }
-    await reloadData();
-  };
 
-  // Switch active story by ID
-  const handleSelectStory = async (storyId: string) => {
-    await assetRepository.setActiveStoryId(storyId);
-    const found = importedStories.find((s) => s.id === storyId);
-    if (found) {
-      setActiveStory(found);
-    }
+    await reloadData();
   };
 
   // Handle updating active story (e.g. Story Bible edits, turn generation, or continuation points)
@@ -322,6 +386,23 @@ export default function App() {
     }
   };
 
+  // Update active book metadata (e.g., pendingAssets, linked assetIds, scoping)
+  const handleUpdateActiveBook = async (updatedBook: BookRecord) => {
+    setActiveBook(updatedBook);
+    setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+    await assetRepository.saveBook(updatedBook);
+  };
+
+  const bookScopedBackgrounds = React.useMemo(
+    () => filterBackgroundsForBook(backgrounds, activeBook),
+    [backgrounds, activeBook]
+  );
+
+  const bookScopedCharacters = React.useMemo(
+    () => filterCharactersForBook(characters, activeBook),
+    [characters, activeBook]
+  );
+
   if (!isInitialized) {
     return (
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center text-slate-300 space-y-4">
@@ -341,7 +422,7 @@ export default function App() {
         onSelectView={setActiveView}
         onOpenAiSettings={() => setIsAiSettingsOpen(true)}
         onQuickExport={handleQuickExport}
-        onOpenStoryImport={() => setIsStoryImportOpen(true)}
+        onOpenStoryImport={() => (activeBook ? setIsManageSourcesOpen(true) : setIsStoryImportOpen(true))}
         storageUsagePercent={storagePercent}
         activeBookTitle={activeBook?.title}
       />
@@ -383,15 +464,20 @@ export default function App() {
         {/* Story Play */}
         {activeView === 'play' && (
           <StoryEngine
-            backgrounds={backgrounds}
-            characters={characters}
+            backgrounds={bookScopedBackgrounds}
+            characters={bookScopedCharacters}
+            allLibraryBackgrounds={backgrounds}
+            allLibraryCharacters={characters}
             initialScene={currentSceneForPlay}
             activeStory={activeStory}
-            importedStories={importedStories}
-            onSelectStory={handleSelectStory}
+            activeBook={activeBook}
             onUpdateActiveStory={handleUpdateActiveStory}
-            onOpenStoryImport={() => setIsStoryImportOpen(true)}
+            onUpdateActiveBook={handleUpdateActiveBook}
+            onRefreshAssets={reloadData}
+            onOpenStoryImport={() => setIsManageSourcesOpen(true)}
+            onOpenManageSources={() => setIsManageSourcesOpen(true)}
             aiConfig={aiConfig}
+            onSaveAiConfig={handleSaveAiConfig}
             onOpenAiSettings={() => setIsAiSettingsOpen(true)}
             onOpenSceneEditor={(scene) => {
               setSceneForEditor(scene);
@@ -417,6 +503,7 @@ export default function App() {
           <AssetManager
             backgrounds={backgrounds}
             characters={characters}
+            activeBook={activeBook}
             onRefresh={reloadData}
             onSelectForScene={handleSelectBackgroundForScene}
           />
@@ -437,11 +524,25 @@ export default function App() {
       {isAiSettingsOpen && (
         <AiSettingsModal
           config={aiConfig}
+          activeBook={activeBook}
           backgrounds={backgrounds}
           characters={characters}
           activeStory={activeStory}
           onSave={handleSaveAiConfig}
           onClose={() => setIsAiSettingsOpen(false)}
+        />
+      )}
+
+      {/* Manage Imported Sources Modal */}
+      {isManageSourcesOpen && activeBook && (
+        <ManageSourcesModal
+          book={activeBook}
+          story={activeStory}
+          onStoryUpdated={async (updated) => {
+            setActiveStory(updated);
+            await reloadData();
+          }}
+          onClose={() => setIsManageSourcesOpen(false)}
         />
       )}
     </div>

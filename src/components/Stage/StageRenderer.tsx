@@ -6,12 +6,15 @@ import {
   LightingMood,
 } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
+import { resolveCharacterAsset } from '../../services/assetMatcher';
 import { FallbackBackground } from '../common/FallbackBackground';
 import { FallbackSprite } from '../common/FallbackSprite';
 
 interface StageRendererProps {
   background?: BackgroundAsset | null;
   backgroundId?: string;
+  locationName?: string;
+  locationDescription?: string;
   characters: SceneCharacterPlacement[];
   allCharacters: CharacterAsset[];
   lighting?: LightingMood;
@@ -19,11 +22,15 @@ interface StageRendererProps {
   selectedCharIndex?: number | null;
   aspectRatioClass?: string;
   showGrid?: boolean;
+  onInitializeBackground?: () => void;
+  onInitializeCharacter?: (placement: SceneCharacterPlacement) => void;
 }
 
 export const StageRenderer: React.FC<StageRendererProps> = ({
   background,
   backgroundId,
+  locationName,
+  locationDescription,
   characters,
   allCharacters,
   lighting = 'day',
@@ -31,6 +38,8 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
   selectedCharIndex,
   aspectRatioClass = 'aspect-[16/9]',
   showGrid = false,
+  onInitializeBackground,
+  onInitializeCharacter,
 }) => {
   const [bgUrl, setBgUrl] = useState<string | null>(null);
   const [spriteUrls, setSpriteUrls] = useState<Record<string, string>>({});
@@ -54,16 +63,20 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
 
   // Stable string key of character placements to avoid re-running on new array reference
   const characterKey = (characters || [])
-    .map((c) => `${c.characterId}_${c.expression}`)
+    .map((c) => `${c.characterId}_${c.characterName || ''}_${c.expression}`)
     .join('|');
 
-  // Load character sprite URLs
+  // Load character sprite URLs using canonical ID + alias matching
   useEffect(() => {
     let isMounted = true;
     const loadSprites = async () => {
       const urls: Record<string, string> = {};
       for (const charPlacement of characters) {
-        const charDef = allCharacters.find((c) => c.id === charPlacement.characterId);
+        const charDef = resolveCharacterAsset(
+          charPlacement.characterId,
+          charPlacement.characterName,
+          allCharacters
+        );
         if (!charDef) continue;
 
         const expr =
@@ -133,7 +146,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     <div
       className={`relative w-full ${aspectRatioClass} overflow-hidden rounded-xl bg-slate-950 select-none shadow-2xl border border-slate-800/80 group`}
     >
-      {/* 1. Background Layer */}
+      {/* 1. Background Layer (never substitutes unrelated location when missing) */}
       {bgUrl ? (
         <div
           className="absolute inset-0 w-full h-full transition-transform duration-700 ease-out"
@@ -145,12 +158,19 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                 ? 'contain'
                 : background?.scaleMode === 'fill'
                 ? '100% 100%'
-                : `${(background?.zoom ?? 1.0) * 100}% auto`,
+                : background?.zoom && background.zoom !== 1
+                ? `${background.zoom * 100}% auto`
+                : 'cover',
             backgroundRepeat: 'no-repeat',
           }}
         />
       ) : (
-        <FallbackBackground id={backgroundId || background?.id} name={background?.name} />
+        <FallbackBackground
+          id={backgroundId || background?.id}
+          name={locationName || background?.name}
+          description={locationDescription || background?.description}
+          onInitializeClick={onInitializeBackground}
+        />
       )}
 
       {/* 2. Lighting Mood Overlay */}
@@ -174,7 +194,11 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
       {/* 4. Character Sprites Layer */}
       <div className="absolute inset-0 pointer-events-none">
         {characters.map((placement, index) => {
-          const charDef = allCharacters.find((c) => c.id === placement.characterId);
+          const charDef = resolveCharacterAsset(
+            placement.characterId,
+            placement.characterName,
+            allCharacters
+          );
           const posX = getPositionX(placement);
           const scale = (placement.scale ?? 1.0) * (charDef?.defaultScale ?? 1.0);
           const yOffset = placement.yOffset ?? 0;
@@ -182,6 +206,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
           const spriteUrl = spriteUrls[spriteKey];
           const isSelected = selectedCharIndex === index;
           const isSpeaking = placement.isSpeaking;
+          const displayName = charDef?.name || placement.characterName || placement.characterId;
 
           return (
             <div
@@ -192,7 +217,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                   interactiveSelect(index);
                 }
               }}
-              className={`absolute bottom-0 transition-all duration-300 ease-out origin-bottom pointer-events-auto cursor-pointer ${
+              className={`absolute bottom-0 h-[78%] flex items-end justify-center transition-all duration-300 ease-out origin-bottom pointer-events-auto cursor-pointer ${
                 isSelected ? 'ring-2 ring-amber-400 ring-offset-2 ring-offset-black/50 rounded-lg' : ''
               }`}
               style={{
@@ -207,18 +232,23 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                 opacity: isSpeaking ? 1 : 0.92,
               }}
             >
-              {spriteUrl ? (
+              {charDef && spriteUrl ? (
                 <img
                   src={spriteUrl}
-                  alt={`${charDef?.name || placement.characterId} - ${placement.expression}`}
-                  className="max-h-[75vh] w-auto object-contain select-none pointer-events-none drop-shadow-xl"
+                  alt={`${displayName} - ${placement.expression}`}
+                  className="max-h-full w-auto object-contain select-none pointer-events-none drop-shadow-xl"
                   draggable={false}
                 />
               ) : (
                 <FallbackSprite
                   characterId={placement.characterId}
-                  characterName={charDef?.name}
+                  characterName={displayName}
                   expression={placement.expression}
+                  onInitializeClick={
+                    onInitializeCharacter
+                      ? () => onInitializeCharacter(placement)
+                      : undefined
+                  }
                 />
               )}
 
@@ -229,7 +259,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                 }`}
                 style={{ transform: placement.flipped ? 'translateX(-50%) scaleX(-1)' : 'translateX(-50%)' }}
               >
-                <span className="font-semibold text-amber-300">{charDef?.name || placement.characterId}</span>
+                <span className="font-semibold text-amber-300">{displayName}</span>
                 <span className="mx-1 text-slate-500">·</span>
                 <span className="text-slate-300">{placement.expression}</span>
               </div>

@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { CharacterAsset, BackgroundAsset } from '../../types/vn';
+import { CharacterAsset, BackgroundAsset, BookRecord } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
+import { resolveCharacterAsset, normalizeAssetSlug } from '../../services/assetMatcher';
 import {
   User,
   Plus,
@@ -14,11 +15,15 @@ import {
   Sparkles,
   Eye,
   AlertCircle,
+  Edit3,
+  Globe,
+  Lock,
 } from 'lucide-react';
 
 interface CharacterLibraryProps {
   characters: CharacterAsset[];
   backgrounds: BackgroundAsset[];
+  activeBook?: BookRecord | null;
   onRefresh: () => Promise<void>;
   onSelectCharacterForScene?: (char: CharacterAsset) => void;
 }
@@ -36,6 +41,7 @@ const COMMON_EXPRESSIONS = [
 export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
   characters,
   backgrounds,
+  activeBook,
   onRefresh,
   onSelectCharacterForScene,
 }) => {
@@ -51,16 +57,22 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
 
   // Modals & form state
   const [isCharModalOpen, setIsCharModalOpen] = useState(false);
+  const [charModalMode, setCharModalMode] = useState<'create' | 'edit'>('create');
   const [isExprModalOpen, setIsExprModalOpen] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // New Character Form
+  // Character Profile Form (Create / Edit)
   const [newCharId, setNewCharId] = useState('');
   const [newCharName, setNewCharName] = useState('');
   const [newCharDescription, setNewCharDescription] = useState('');
+  const [newCharAliases, setNewCharAliases] = useState('');
+  const [newCharRole, setNewCharRole] = useState('');
+  const [newCharAge, setNewCharAge] = useState('');
+  const [newCharAppearance, setNewCharAppearance] = useState('');
+  const [newCharIsShared, setNewCharIsShared] = useState(true);
   const [newCharTags, setNewCharTags] = useState('');
   const [newCharDefaultPos, setNewCharDefaultPos] = useState<'left' | 'center' | 'right'>('center');
   const [newCharScale, setNewCharScale] = useState(1.0);
@@ -136,10 +148,10 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
     };
   }, [pendingSpritePreviewUrl]);
 
-  // Handle new character creation
+  // Handle character create / edit
   const handleSaveCharacter = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanId = newCharId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+    const cleanId = normalizeAssetSlug(newCharId.trim());
     if (!cleanId) {
       setErrorMessage('Character ID is required.');
       return;
@@ -148,31 +160,57 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
       setErrorMessage('Character name is required.');
       return;
     }
-    if (characters.some((c) => c.id === cleanId)) {
-      setErrorMessage(`Character ID "${cleanId}" is already registered.`);
-      return;
+    if (charModalMode === 'create') {
+      const existingMatch = resolveCharacterAsset(cleanId, newCharName.trim(), characters);
+      if (existingMatch && (existingMatch.isShared !== false || existingMatch.bookId === activeBook?.id)) {
+        setErrorMessage(`Character "${existingMatch.name}" (${existingMatch.id}) is already registered or matches an existing alias.`);
+        return;
+      }
     }
 
+    const existing = characters.find((c) => c.id === cleanId);
+    const parsedAliases = Array.from(
+      new Set(
+        newCharAliases
+          .split(',')
+          .map((a) => a.trim())
+          .filter(Boolean)
+      )
+    );
+
     try {
-      const newChar: CharacterAsset = {
+      const now = Date.now();
+      const updatedChar: CharacterAsset = {
         id: cleanId,
         name: newCharName.trim(),
-        expressions: {},
-        defaultExpression: 'neutral',
+        expressions: existing?.expressions || {},
+        defaultExpression: existing?.defaultExpression || 'neutral',
+        aliases: parsedAliases,
+        role: newCharRole.trim() || undefined,
+        age: newCharAge.trim() || undefined,
+        appearance: newCharAppearance.trim() || undefined,
         description: newCharDescription.trim(),
         tags: newCharTags.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean),
         defaultScale: newCharScale,
         defaultPosition: newCharDefaultPos,
-        updatedAt: Date.now(),
+        bookId: newCharIsShared ? undefined : (existing?.bookId || activeBook?.id),
+        isShared: newCharIsShared,
+        initializationStatus: existing?.initializationStatus || 'initialized',
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
       };
 
-      await assetRepository.saveCharacter(newChar);
+      await assetRepository.saveCharacter(updatedChar);
       await onRefresh();
       setSelectedCharId(cleanId);
       setIsCharModalOpen(false);
-      setStatusMessage(`Character "${cleanId}" created. You can now upload sprite expressions.`);
+      setStatusMessage(
+        charModalMode === 'create'
+          ? `Character "${cleanId}" created. You can now upload sprite expressions.`
+          : `Character "${cleanId}" profile updated.`
+      );
     } catch (err: any) {
-      setErrorMessage(err.message || 'Failed to create character');
+      setErrorMessage(err.message || 'Failed to save character');
     }
   };
 
@@ -301,9 +339,15 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
         <div className="flex items-center gap-2">
           <button
             onClick={() => {
+              setCharModalMode('create');
               setNewCharId('');
               setNewCharName('');
               setNewCharDescription('');
+              setNewCharAliases('');
+              setNewCharRole('');
+              setNewCharAge('');
+              setNewCharAppearance('');
+              setNewCharIsShared(!activeBook);
               setNewCharTags('');
               setNewCharDefaultPos('center');
               setNewCharScale(1.0);
@@ -410,14 +454,37 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
             <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-4">
               <div className="flex items-start justify-between border-b border-slate-800 pb-3">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h4 className="text-base font-semibold text-slate-100">{activeChar.name}</h4>
                     <code className="px-2 py-0.5 rounded bg-black/60 text-amber-300 font-mono text-xs border border-amber-500/20">
                       ID: {activeChar.id}
                     </code>
+                    <span className="px-2 py-0.5 rounded bg-slate-800 text-[10px] text-emerald-300 border border-slate-700">
+                      {activeChar.bookId && activeChar.isShared === false ? 'Book-Scoped' : 'Shared'}
+                    </span>
                   </div>
+                  {(activeChar.role || activeChar.age) && (
+                    <p className="text-[11px] text-indigo-300 mt-1">
+                      {[activeChar.role, activeChar.age ? `Age: ${activeChar.age}` : ''].filter(Boolean).join(' · ')}
+                    </p>
+                  )}
+                  {activeChar.appearance && (
+                    <p className="text-xs text-slate-300 mt-1">Appearance: {activeChar.appearance}</p>
+                  )}
                   {activeChar.description && (
                     <p className="text-xs text-slate-400 mt-1">{activeChar.description}</p>
+                  )}
+                  {activeChar.aliases && activeChar.aliases.length > 0 && (
+                    <div className="flex flex-wrap gap-1 mt-2">
+                      {activeChar.aliases.map((alias) => (
+                        <span
+                          key={alias}
+                          className="text-[10px] text-amber-300 bg-amber-950/50 border border-amber-800/40 px-1.5 py-0.5 rounded"
+                        >
+                          aka {alias}
+                        </span>
+                      ))}
+                    </div>
                   )}
                   {activeChar.tags && (
                     <div className="flex flex-wrap gap-1 mt-2">
@@ -429,7 +496,28 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                     </div>
                   )}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => {
+                      setCharModalMode('edit');
+                      setNewCharId(activeChar.id);
+                      setNewCharName(activeChar.name);
+                      setNewCharDescription(activeChar.description || '');
+                      setNewCharAliases((activeChar.aliases || []).join(', '));
+                      setNewCharRole(activeChar.role || '');
+                      setNewCharAge(activeChar.age || '');
+                      setNewCharAppearance(activeChar.appearance || '');
+                      setNewCharIsShared(activeChar.isShared !== false && !activeChar.bookId);
+                      setNewCharTags((activeChar.tags || []).join(', '));
+                      setNewCharDefaultPos(activeChar.defaultPosition || 'center');
+                      setNewCharScale(activeChar.defaultScale || 1.0);
+                      setIsCharModalOpen(true);
+                    }}
+                    className="p-1.5 text-slate-400 hover:text-amber-400 rounded-lg hover:bg-slate-800 transition-colors"
+                    title="Edit character profile and aliases"
+                  >
+                    <Edit3 className="w-4 h-4" />
+                  </button>
                   <button
                     onClick={() => handleDeleteCharacter(activeChar.id)}
                     className="p-1.5 text-slate-400 hover:text-red-400 rounded-lg hover:bg-red-950/30 transition-colors"
@@ -662,14 +750,14 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
         </div>
       </div>
 
-      {/* Register New Character Modal */}
+      {/* Register / Edit Character Modal */}
       {isCharModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 my-8">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-base font-semibold text-slate-100 flex items-center gap-2">
                 <User className="w-5 h-5 text-amber-400" />
-                Register New Character
+                {charModalMode === 'create' ? 'Register New Character' : `Edit Profile: ${newCharName}`}
               </h3>
               <button
                 onClick={() => setIsCharModalOpen(false)}
@@ -679,34 +767,86 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSaveCharacter} className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Character ID (Slug referenced by AI)
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={newCharId}
-                  onChange={(e) => setNewCharId(e.target.value)}
-                  placeholder="e.g. draco, hermione, snape"
-                  className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono"
-                />
-                <p className="text-[10px] text-slate-400 mt-0.5">
-                  Must be unique. DeepSeek returns this exact ID.
-                </p>
+            <form onSubmit={handleSaveCharacter} className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Character ID (Slug)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    disabled={charModalMode === 'edit'}
+                    value={newCharId}
+                    onChange={(e) => setNewCharId(e.target.value)}
+                    placeholder="e.g. draco, luna_lovegood"
+                    className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono disabled:opacity-60"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Full Display Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newCharName}
+                    onChange={(e) => setNewCharName(e.target.value)}
+                    placeholder="e.g. Draco Malfoy"
+                    className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
+                  />
+                </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Full Display Name
+                  Name Aliases (Comma-separated)
                 </label>
                 <input
                   type="text"
-                  required
-                  value={newCharName}
-                  onChange={(e) => setNewCharName(e.target.value)}
-                  placeholder="e.g. Draco Malfoy"
+                  value={newCharAliases}
+                  onChange={(e) => setNewCharAliases(e.target.value)}
+                  placeholder="e.g. Draco, Malfoy, Draco Malfoy"
+                  className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Role (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={newCharRole}
+                    onChange={(e) => setNewCharRole(e.target.value)}
+                    placeholder="e.g. Ravenclaw student"
+                    className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Age (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={newCharAge}
+                    onChange={(e) => setNewCharAge(e.target.value)}
+                    placeholder="Leave blank if unknown"
+                    className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Physical Appearance
+                </label>
+                <input
+                  type="text"
+                  value={newCharAppearance}
+                  onChange={(e) => setNewCharAppearance(e.target.value)}
+                  placeholder="e.g. Silver hair, pale features, dark robes"
                   className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
                 />
               </div>
@@ -722,6 +862,36 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                   placeholder="e.g. Sharp-tongued Slytherin heir with hidden doubts"
                   className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
                 />
+              </div>
+
+              <div className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                <span className="text-xs text-slate-300 font-medium">Sharing Scope</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setNewCharIsShared(false)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium border flex items-center gap-1 cursor-pointer ${
+                      !newCharIsShared
+                        ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    <Lock className="w-3 h-3" />
+                    Book-Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewCharIsShared(true)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium border flex items-center gap-1 cursor-pointer ${
+                      newCharIsShared
+                        ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    <Globe className="w-3 h-3" />
+                    Shared
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -768,7 +938,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                   className="px-5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-medium text-xs rounded-lg transition-colors flex items-center gap-1.5 shadow-md cursor-pointer"
                 >
                   <Check className="w-3.5 h-3.5" />
-                  Save Character
+                  {charModalMode === 'create' ? 'Save Character' : 'Save Profile'}
                 </button>
               </div>
             </form>

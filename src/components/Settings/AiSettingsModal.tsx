@@ -4,6 +4,8 @@ import {
   BackgroundAsset,
   CharacterAsset,
   ImportedStoryRecord,
+  BookRecord,
+  NarrativeMode,
 } from '../../types/vn';
 import {
   Sliders,
@@ -19,10 +21,14 @@ import {
   CheckCircle2,
   AlertCircle,
   Activity,
+  BrainCircuit,
+  ScrollText,
+  Info,
 } from 'lucide-react';
 
 interface AiSettingsModalProps {
   config: AiProviderConfig;
+  activeBook?: BookRecord | null;
   backgrounds: BackgroundAsset[];
   characters: CharacterAsset[];
   activeStory?: ImportedStoryRecord | null;
@@ -32,42 +38,44 @@ interface AiSettingsModalProps {
 
 export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   config,
+  activeBook,
   backgrounds,
   characters,
   activeStory,
   onSave,
   onClose,
 }) => {
-  const [provider, setProvider] = useState<'gemini' | 'deepseek'>(config.provider || 'gemini');
+  const [provider, setProvider] = useState<'gemini' | 'deepseek'>(config.provider || 'deepseek');
   const [deepseekApiKey, setDeepseekApiKey] = useState(config.deepseekApiKey || '');
   const [deepseekBaseUrl, setDeepseekBaseUrl] = useState(
     config.deepseekBaseUrl || 'https://api.deepseek.com'
   );
   const [deepseekModel, setDeepseekModel] = useState(config.deepseekModel || 'deepseek-chat');
-  const [storyPremise, setStoryPremise] = useState(
-    config.storyPremise || 'An interactive Hogwarts fantasy drama with romance and mystery.'
+  const [storyPremise, setStoryPremise] = useState(config.storyPremise || '');
+
+  // Narrative Mode & Thinking Mode state
+  const [narrativeMode, setNarrativeMode] = useState<NarrativeMode>(
+    config.narrativeMode || 'novel_roleplay'
   );
+  const [thinkingMode, setThinkingMode] = useState<boolean>(config.thinkingMode ?? false);
+  const [reasoningEffort, setReasoningEffort] = useState<'high' | 'max'>(
+    config.reasoningEffort || 'high'
+  );
+  const [maxOutputTokens, setMaxOutputTokens] = useState<number>(config.maxOutputTokens || 4096);
 
   const [activeTab, setActiveTab] = useState<'config' | 'schema' | 'context'>('config');
   const [copied, setCopied] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
-  // Generate the exact live schema JSON sent to DeepSeek/AI
-  const samplePayloadSchema = {
-    backgroundId: `Must be one of: [${backgrounds.map((b) => `"${b.id}"`).join(', ')}]`,
-    characters: characters.map((c) => ({
-      characterId: c.id,
-      expression: `Must be one of: [${Object.keys(c.expressions).map((e) => `"${e}"`).join(', ')}]`,
-      position: 'left | center | right',
-      isSpeaking: 'boolean',
-    })),
-    speaker: 'Speaker name string',
-    dialogue: 'Dialogue line string',
-    narration: 'Atmospheric descriptive line',
-    choices: [
-      { text: 'Choice text', promptHint: 'Next prompt hint' },
-    ],
-  };
+  // Effective model calculation
+  const effectiveModel =
+    provider === 'deepseek'
+      ? thinkingMode
+        ? deepseekModel === 'deepseek-chat'
+          ? 'deepseek-reasoner'
+          : deepseekModel
+        : deepseekModel
+      : 'gemini-2.5-flash';
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,6 +87,10 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
         deepseekBaseUrl: deepseekBaseUrl.trim(),
         deepseekModel: deepseekModel.trim(),
         storyPremise: storyPremise.trim(),
+        thinkingMode,
+        reasoningEffort,
+        narrativeMode,
+        maxOutputTokens,
       });
       onClose();
     } finally {
@@ -87,35 +99,100 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   };
 
   const copySchemaToClipboard = () => {
+    const samplePayloadSchema = {
+      backgroundId: `Must be one of: [${backgrounds.map((b) => `"${b.id}"`).join(', ')}]`,
+      characters: characters.map((c) => ({
+        characterId: c.id,
+        expression: `Must be one of: [${Object.keys(c.expressions).map((e) => `"${e}"`).join(', ')}]`,
+        position: 'left | center | right',
+        isSpeaking: 'boolean',
+      })),
+      speaker: 'Speaker name string',
+      dialogue: 'Dialogue line string',
+      narration: 'Atmospheric descriptive line',
+      choices: [{ text: 'Choice text', promptHint: 'Next prompt hint' }],
+    };
     navigator.clipboard.writeText(JSON.stringify(samplePayloadSchema, null, 2));
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 shadow-2xl flex flex-col max-h-[85vh]">
+    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-3xl w-full p-6 shadow-2xl flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
           <div className="flex items-center gap-2">
             <Sliders className="w-5 h-5 text-amber-400" />
-            <h3 className="text-base font-semibold text-slate-100">
-              AI Story Engine &amp; DeepSeek Integration
-            </h3>
+            <div>
+              <h3 className="text-base font-semibold text-slate-100">
+                AI Narrative Engine &amp; DeepSeek Settings
+              </h3>
+              {activeBook && (
+                <p className="text-[11px] text-slate-400">
+                  Configuring settings for book:{' '}
+                  <span className="text-amber-300 font-medium">{activeBook.title}</span>
+                </p>
+              )}
+            </div>
           </div>
           <button
             onClick={onClose}
-            className="text-slate-400 hover:text-slate-200 text-lg leading-none p-1"
+            className="text-slate-400 hover:text-slate-200 text-lg leading-none p-1 cursor-pointer"
           >
             &times;
           </button>
+        </div>
+
+        {/* Status Bar */}
+        <div className="mb-4 p-3 bg-slate-950 border border-slate-800 rounded-xl grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+          <div>
+            <span className="text-[10px] text-slate-500 uppercase tracking-wider block font-semibold">
+              Active Model
+            </span>
+            <span className="font-mono text-cyan-300 font-medium truncate block">
+              {effectiveModel}
+            </span>
+          </div>
+          <div>
+            <span className="text-[10px] text-slate-500 uppercase tracking-wider block font-semibold">
+              Narrative Mode
+            </span>
+            <span className="text-amber-300 font-medium truncate block">
+              {narrativeMode === 'novel_roleplay'
+                ? 'Novel Roleplay'
+                : narrativeMode === 'interactive_dialogue'
+                ? 'Interactive Dialogue'
+                : 'Free-flow'}
+            </span>
+          </div>
+          <div>
+            <span className="text-[10px] text-slate-500 uppercase tracking-wider block font-semibold">
+              Thinking Mode
+            </span>
+            <span
+              className={`font-medium ${
+                thinkingMode ? 'text-purple-400' : 'text-slate-400'
+              }`}
+            >
+              {thinkingMode ? `Enabled (${reasoningEffort.toUpperCase()})` : 'Disabled'}
+            </span>
+          </div>
+          <div>
+            <span className="text-[10px] text-slate-500 uppercase tracking-wider block font-semibold">
+              Story Bible
+            </span>
+            <span className="text-emerald-400 font-medium">
+              {activeStory?.hasStoryBible ? 'Authoritative ✓' : 'None Attached'}
+            </span>
+          </div>
         </div>
 
         {/* Subtabs */}
         <div className="flex items-center gap-1 p-1 bg-slate-950 rounded-lg border border-slate-800 mb-4 self-start">
           <button
             onClick={() => setActiveTab('config')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
               activeTab === 'config'
                 ? 'bg-amber-500 text-slate-950 font-semibold shadow-sm'
                 : 'text-slate-400 hover:text-slate-200'
@@ -125,17 +202,17 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
           </button>
           <button
             onClick={() => setActiveTab('schema')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
               activeTab === 'schema'
                 ? 'bg-amber-500 text-slate-950 font-semibold shadow-sm'
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            Registered Asset Contract Schema
+            Asset Contract
           </button>
           <button
             onClick={() => setActiveTab('context')}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 ${
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 cursor-pointer ${
               activeTab === 'context'
                 ? 'bg-amber-500 text-slate-950 font-semibold shadow-sm'
                 : 'text-slate-400 hover:text-slate-200'
@@ -148,16 +225,85 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
 
         {activeTab === 'config' ? (
           <form onSubmit={handleSave} className="space-y-4 overflow-y-auto pr-1">
+            {/* PART 2: Narrative Mode Selection */}
+            <div>
+              <label className="block text-xs font-semibold text-slate-200 mb-1.5 flex items-center gap-1.5">
+                <ScrollText className="w-3.5 h-3.5 text-amber-400" />
+                Narrative Generation Mode
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                {/* 1. Novel-style Roleplay (DEFAULT) */}
+                <div
+                  onClick={() => setNarrativeMode('novel_roleplay')}
+                  className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                    narrativeMode === 'novel_roleplay'
+                      ? 'border-amber-400 bg-amber-500/10 ring-1 ring-amber-400'
+                      : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-bold text-slate-100">
+                      Novel-style Roleplay
+                    </span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-semibold">
+                      DEFAULT
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-snug">
+                    Extended multi-paragraph scenes, rich narration, natural multi-character dialogue, and choices only at meaningful decision points.
+                  </p>
+                </div>
+
+                {/* 2. Interactive Dialogue */}
+                <div
+                  onClick={() => setNarrativeMode('interactive_dialogue')}
+                  className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                    narrativeMode === 'interactive_dialogue'
+                      ? 'border-amber-400 bg-amber-500/10 ring-1 ring-amber-400'
+                      : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-bold text-slate-100">
+                      Interactive Dialogue
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-snug">
+                    Shorter conversational exchanges. Prompts the player frequently for rapid, turn-by-turn control.
+                  </p>
+                </div>
+
+                {/* 3. Free-flowing Roleplay */}
+                <div
+                  onClick={() => setNarrativeMode('free_flow')}
+                  className={`p-3 rounded-xl border text-left cursor-pointer transition-all ${
+                    narrativeMode === 'free_flow'
+                      ? 'border-amber-400 bg-amber-500/10 ring-1 ring-amber-400'
+                      : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-bold text-slate-100">
+                      Free-flowing Roleplay
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-snug">
+                    Continuous long-form storytelling without forced choices. Interject whenever you want via custom action input.
+                  </p>
+                </div>
+              </div>
+            </div>
+
             {/* Provider Selection */}
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Active Story Generation Model
+              <label className="block text-xs font-semibold text-slate-200 mb-1.5">
+                AI Engine Provider
               </label>
               <div className="grid grid-cols-2 gap-3">
                 <button
                   type="button"
                   onClick={() => setProvider('gemini')}
-                  className={`p-3 rounded-xl border text-left transition-all ${
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                     provider === 'gemini'
                       ? 'border-amber-400 bg-amber-500/10 ring-1 ring-amber-400'
                       : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
@@ -166,7 +312,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
                       <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                      Gemini 2.5 Flash
+                      Gemini Flash (Built-in)
                     </span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-medium">
                       Built-in
@@ -180,7 +326,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setProvider('deepseek')}
-                  className={`p-3 rounded-xl border text-left transition-all ${
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                     provider === 'deepseek'
                       ? 'border-amber-400 bg-amber-500/10 ring-1 ring-amber-400'
                       : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
@@ -189,25 +335,30 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
                       <Cpu className="w-3.5 h-3.5 text-cyan-400" />
-                      DeepSeek API
+                      DeepSeek API (v3 / R1)
                     </span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 font-medium">
-                      v3 / R1
+                      Custom API
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    Connect directly to DeepSeek via custom API key and endpoints.
+                    Official DeepSeek Chat Completions &amp; Thinking Mode (DeepSeek-R1 / Reasoner).
                   </p>
                 </button>
               </div>
             </div>
 
-            {/* DeepSeek Specific Settings (shown when DeepSeek is chosen) */}
+            {/* PART 3: DeepSeek Thinking Mode & Credentials */}
             {provider === 'deepseek' && (
-              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
-                  <Key className="w-4 h-4" />
-                  DeepSeek Credentials
+              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
+                    <Key className="w-4 h-4" />
+                    DeepSeek Credentials &amp; API Configuration
+                  </div>
+                  <span className="text-[10px] text-slate-400 font-mono">
+                    OpenAI-compatible /v1/chat/completions
+                  </span>
                 </div>
 
                 <div>
@@ -223,6 +374,13 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   />
                 </div>
 
+                <div className="p-2.5 rounded-lg bg-cyan-950/40 border border-cyan-800/40 text-[11px] text-cyan-200/90 flex items-start gap-2">
+                  <Info className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+                  <p>
+                    Requires an active DeepSeek API key with positive account balance. If your DeepSeek credits run out (HTTP 402), you can immediately switch to the built-in Gemini Flash engine above.
+                  </p>
+                </div>
+
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">Base URL</label>
@@ -235,14 +393,133 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">Model</label>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Model Identifier
+                    </label>
                     <input
                       type="text"
                       value={deepseekModel}
                       onChange={(e) => setDeepseekModel(e.target.value)}
-                      placeholder="deepseek-chat"
+                      placeholder="deepseek-chat or deepseek-reasoner"
                       className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono"
                     />
+                  </div>
+                </div>
+
+                {/* DeepSeek Thinking Mode Section */}
+                <div className="pt-3 border-t border-slate-800/80 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <BrainCircuit className="w-4 h-4 text-purple-400" />
+                      <div>
+                        <span className="text-xs font-bold text-slate-200">
+                          DeepSeek Thinking Mode
+                        </span>
+                        <p className="text-[10px] text-slate-400">
+                          Enables internal chain-of-thought reasoning before story continuation.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setThinkingMode(false);
+                          if (deepseekModel === 'deepseek-reasoner') {
+                            setDeepseekModel('deepseek-chat');
+                          }
+                        }}
+                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                          !thinkingMode
+                            ? 'bg-slate-700 text-slate-100 font-bold'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Disabled
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setThinkingMode(true);
+                          if (deepseekModel === 'deepseek-chat') {
+                            setDeepseekModel('deepseek-reasoner');
+                          }
+                        }}
+                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                          thinkingMode
+                            ? 'bg-purple-600 text-white font-bold shadow-sm'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Enabled
+                      </button>
+                    </div>
+                  </div>
+
+                  {thinkingMode && (
+                    <div className="p-3 bg-purple-950/30 border border-purple-800/40 rounded-xl space-y-3">
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs font-semibold text-purple-200">
+                          Reasoning Effort:
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <label className="flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
+                            <input
+                              type="radio"
+                              name="reasoningEffort"
+                              value="high"
+                              checked={reasoningEffort === 'high'}
+                              onChange={() => setReasoningEffort('high')}
+                              className="text-purple-500 focus:ring-purple-400"
+                            />
+                            <span>High (Default)</span>
+                          </label>
+                          <label className="flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer">
+                            <input
+                              type="radio"
+                              name="reasoningEffort"
+                              value="max"
+                              checked={reasoningEffort === 'max'}
+                              onChange={() => setReasoningEffort('max')}
+                              className="text-purple-500 focus:ring-purple-400"
+                            />
+                            <span>Max (Deep Thorough)</span>
+                          </label>
+                        </div>
+                      </div>
+
+                      <div className="text-[11px] text-purple-300/80 flex items-start gap-1.5">
+                        <Info className="w-3.5 h-3.5 text-purple-400 shrink-0 mt-0.5" />
+                        <span>
+                          <strong>API Guarantee:</strong> Sends{' '}
+                          <code className="text-purple-200 font-mono bg-purple-950 px-1 py-0.5 rounded">
+                            thinking: &#123; type: &quot;enabled&quot; &#125;
+                          </code>{' '}
+                          and{' '}
+                          <code className="text-purple-200 font-mono bg-purple-950 px-1 py-0.5 rounded">
+                            reasoning_effort: &quot;{reasoningEffort}&quot;
+                          </code>
+                          . Internal <code className="text-purple-200 font-mono">reasoning_content</code> is cleanly separated and will NEVER leak into dialogue or narration.
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Token Limits */}
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
+                      <span>Maximum Output Tokens:</span>
+                      <span className="font-mono text-cyan-300 font-bold">{maxOutputTokens} tokens</span>
+                    </div>
+                    <select
+                      value={maxOutputTokens}
+                      onChange={(e) => setMaxOutputTokens(parseInt(e.target.value, 10))}
+                      className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100"
+                    >
+                      <option value={4096}>4,096 tokens (Standard Extended Novel)</option>
+                      <option value={8192}>8,192 tokens (Maximum Extended Roleplay)</option>
+                    </select>
                   </div>
                 </div>
               </div>
@@ -250,11 +527,11 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
 
             {/* Overarching Story Premise */}
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1">
+              <label className="block text-xs font-semibold text-slate-300 mb-1">
                 Story Premise &amp; World Lore
               </label>
               <textarea
-                rows={3}
+                rows={2}
                 value={storyPremise}
                 onChange={(e) => setStoryPremise(e.target.value)}
                 placeholder="Describe the setting, stakes, and narrative tone..."
@@ -266,7 +543,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
             <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-800/40 text-emerald-300 text-xs flex items-start gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
               <span>
-                <strong>Asset Restriction Enforced:</strong> Both models are systematically constrained to choose ONLY from registered background IDs ({backgrounds.length}) and character sprite expressions ({characters.length} characters).
+                <strong>Asset Restriction Enforced:</strong> Models are systematically constrained to choose ONLY from registered background IDs ({backgrounds.length}) and character sprite expressions ({characters.length} characters).
               </span>
             </div>
 
@@ -275,14 +552,14 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-lg cursor-pointer"
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded-xl cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={isSaving}
-                className="px-5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs rounded-lg transition-colors flex items-center gap-1.5 shadow-md cursor-pointer"
+                className="px-5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-xl transition-colors flex items-center gap-1.5 shadow-md cursor-pointer"
               >
                 <Check className="w-3.5 h-3.5" />
                 Save Settings
@@ -294,147 +571,104 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
           <div className="space-y-4 overflow-y-auto pr-1">
             <div className="flex items-center justify-between">
               <p className="text-xs text-slate-400">
-                This strict contract is automatically synthesized from your uploaded asset library and supplied in the system prompt.
+                This contract is automatically synthesized from your registered asset library and supplied in the system prompt.
               </p>
               <button
                 onClick={copySchemaToClipboard}
-                className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs rounded flex items-center gap-1.5 border border-slate-700 cursor-pointer"
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                {copied ? 'Copied' : 'Copy JSON'}
+                {copied ? 'Copied' : 'Copy JSON Contract'}
               </button>
             </div>
 
-            <pre className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-[11px] font-mono text-amber-300 overflow-x-auto max-h-[360px] leading-relaxed">
-              {JSON.stringify(samplePayloadSchema, null, 2)}
+            <pre className="p-4 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-300 font-mono overflow-x-auto leading-relaxed max-h-96">
+              {JSON.stringify(
+                {
+                  backgroundId: `Must be one of: [${backgrounds.map((b) => `"${b.id}"`).join(', ')}]`,
+                  characters: characters.map((c) => ({
+                    characterId: c.id,
+                    expression: `Must be one of: [${Object.keys(c.expressions).map((e) => `"${e}"`).join(', ')}]`,
+                    position: 'left | center | right',
+                    isSpeaking: 'boolean',
+                  })),
+                  speaker: 'Speaker name string',
+                  dialogue: 'Dialogue line string',
+                  narration: 'Atmospheric descriptive line',
+                  choices: [{ text: 'Choice text', promptHint: 'Next prompt hint' }],
+                },
+                null,
+                2
+              )}
             </pre>
           </div>
         ) : (
-          /* Active Story Context Diagnostic View */
-          <div className="space-y-4 overflow-y-auto pr-1 text-xs">
-            {!activeStory ? (
-              <div className="p-6 text-center text-slate-400 space-y-2">
-                <AlertCircle className="w-8 h-8 text-slate-500 mx-auto" />
-                <p>No active imported story is currently loaded into the session.</p>
-                <p className="text-[11px] text-slate-500">
-                  Import a story transcript + Story Bible to view live context diagnostics.
-                </p>
+          /* Active Story Context Tab */
+          <div className="space-y-4 overflow-y-auto pr-1">
+            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-200">
+                  Continuity Context Diagnostics
+                </span>
+                <span className="text-[10px] text-amber-400 font-mono">
+                  {activeStory ? `Active: ${activeStory.title}` : 'No active story'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">
+                Shows the authoritative canon, recent turns, and diagnostic continuity supplied to the AI.
+              </p>
+            </div>
+
+            {activeStory ? (
+              <div className="space-y-3">
+                <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2 text-xs">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="text-slate-400">Authoritative Story Bible</span>
+                    <span className="font-mono text-emerald-400">
+                      {activeStory.hasStoryBible
+                        ? `Attached (${(activeStory.editedStoryBibleText || activeStory.originalStoryBibleText || '').length} chars)`
+                        : 'None'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="text-slate-400">Extracted Canon Rules</span>
+                    <span className="font-mono text-cyan-300">
+                      {activeStory.extractedContinuityRules?.length || 0} rules
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="text-slate-400">Registered Character Profiles</span>
+                    <span className="font-mono text-cyan-300">
+                      {activeStory.extractedCharacterProfiles?.length || 0} profiles
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="text-slate-400">Unified Continuous Turns</span>
+                    <span className="font-mono text-amber-300">
+                      {activeStory.parsedMessages?.length || 0} turns
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400">Last Player Action</span>
+                    <span className="font-mono text-slate-200 truncate max-w-xs">
+                      {activeStory.lastPlayerAction || 'None yet'}
+                    </span>
+                  </div>
+                </div>
+
+                {activeStory.lastAiRequestDiagnostics?.promptPreview && (
+                  <div className="space-y-1">
+                    <span className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider block">
+                      Last Outgoing Prompt Preview:
+                    </span>
+                    <pre className="p-3 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-300 font-mono whitespace-pre-wrap max-h-60 overflow-y-auto">
+                      {activeStory.lastAiRequestDiagnostics.promptPreview}
+                    </pre>
+                  </div>
+                )}
               </div>
             ) : (
-              <div className="space-y-4">
-                {/* Story Overview Card */}
-                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-sm text-amber-300 flex items-center gap-2">
-                      <BookOpen className="w-4 h-4 text-amber-400" />
-                      {activeStory.title}
-                    </span>
-                    <span className="font-mono text-[10px] text-slate-400 bg-slate-900 px-2 py-0.5 rounded border border-slate-800">
-                      ID: {activeStory.id}
-                    </span>
-                  </div>
-
-                  {/* Badges Grid */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[11px]">
-                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
-                      <p className="text-slate-400 text-[10px]">Transcript Status</p>
-                      <p className="font-semibold text-emerald-400 mt-0.5">
-                        {activeStory.parsedMessages?.length || 0} messages loaded
-                      </p>
-                    </div>
-
-                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
-                      <p className="text-slate-400 text-[10px]">Story Bible</p>
-                      <p className={`font-semibold mt-0.5 ${activeStory.hasStoryBible ? 'text-emerald-400' : 'text-amber-400'}`}>
-                        {activeStory.hasStoryBible
-                          ? `${(activeStory.editedStoryBibleText || activeStory.originalStoryBibleText || '').length} chars`
-                          : 'Not Attached'}
-                      </p>
-                    </div>
-
-                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
-                      <p className="text-slate-400 text-[10px]">Canon Rules</p>
-                      <p className="font-semibold text-slate-200 mt-0.5">
-                        {activeStory.extractedContinuityRules?.length || 0} rules
-                      </p>
-                    </div>
-
-                    <div className="p-2 rounded-lg bg-slate-900 border border-slate-800">
-                      <p className="text-slate-400 text-[10px]">IndexedDB Status</p>
-                      <p className="font-semibold text-cyan-400 mt-0.5">
-                        Active &amp; Persisted
-                      </p>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Continuation Point & Player Action */}
-                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
-                  <div className="flex items-center justify-between text-xs font-semibold text-slate-200">
-                    <span>Active Continuation Point</span>
-                    <span className="text-[11px] text-amber-400 font-mono">
-                      Location: {activeStory.continuationPoint.backgroundId || 'Default'}
-                    </span>
-                  </div>
-                  <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
-                    <p className="text-[11px] font-bold text-amber-300">
-                      {activeStory.continuationPoint.lastSpeaker || 'Narrator'}:
-                    </p>
-                    <p className="text-xs text-slate-300 line-clamp-3">
-                      {activeStory.continuationPoint.lastDialogue || '...'}
-                    </p>
-                  </div>
-
-                  <div className="pt-1">
-                    <span className="text-[10px] text-slate-400 uppercase tracking-wider font-semibold">
-                      Latest Player Action in Context:
-                    </span>
-                    <p className="mt-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 font-mono text-xs text-cyan-300">
-                      {activeStory.lastPlayerAction || 'No player action recorded yet (beginning of session)'}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Last AI Request Prompt Diagnostic */}
-                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-xs text-slate-200 flex items-center gap-1.5">
-                      <Activity className="w-3.5 h-3.5 text-cyan-400" />
-                      Last AI Request Context Payload
-                    </span>
-                    <span className="text-[10px] text-slate-400">
-                      Provider: <strong className="text-amber-300">{provider.toUpperCase()}</strong> ({provider === 'deepseek' ? (config.deepseekModel || 'deepseek-chat') : 'gemini-2.5-flash'})
-                    </span>
-                  </div>
-
-                  {activeStory.lastAiRequestDiagnostics ? (
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap gap-2 text-[10px]">
-                        <span className={`px-2 py-0.5 rounded border ${activeStory.lastAiRequestDiagnostics.includedStoryBible ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300' : 'bg-slate-900 border-slate-800 text-slate-400'}`}>
-                          Story Bible: {activeStory.lastAiRequestDiagnostics.includedStoryBible ? 'Included' : 'Omitted'}
-                        </span>
-                        <span className={`px-2 py-0.5 rounded border ${activeStory.lastAiRequestDiagnostics.includedSummary ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300' : 'bg-slate-900 border-slate-800 text-slate-400'}`}>
-                          Summary: {activeStory.lastAiRequestDiagnostics.includedSummary ? 'Included' : 'Omitted'}
-                        </span>
-                        <span className="px-2 py-0.5 rounded border bg-slate-900 border-slate-800 text-slate-300">
-                          Recent Turns: {activeStory.lastAiRequestDiagnostics.includedRecentTurnsCount}
-                        </span>
-                        <span className="px-2 py-0.5 rounded border bg-slate-900 border-slate-800 text-slate-300">
-                          Profiles: {activeStory.lastAiRequestDiagnostics.includedCharacterProfilesCount}
-                        </span>
-                      </div>
-
-                      <pre className="p-3 rounded-lg bg-slate-900 border border-slate-800 font-mono text-[10px] text-slate-300 max-h-48 overflow-y-auto whitespace-pre-wrap leading-relaxed">
-                        {activeStory.lastAiRequestDiagnostics.promptPreview}
-                      </pre>
-                    </div>
-                  ) : (
-                    <p className="text-[11px] text-slate-400 italic">
-                      Context is ready. Diagnostics will record automatically on your next story turn or choice.
-                    </p>
-                  )}
-                </div>
-              </div>
+              <p className="text-xs text-slate-500 italic">No story is currently active.</p>
             )}
           </div>
         )}

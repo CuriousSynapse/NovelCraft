@@ -6,12 +6,14 @@ interface DeleteBookModalProps {
   book: BookRecord;
   onConfirm: () => void;
   onClose: () => void;
+  isDeleting?: boolean;
 }
 
 export const DeleteBookModal: React.FC<DeleteBookModalProps> = ({
   book,
   onConfirm,
   onClose,
+  isDeleting = false,
 }) => {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md">
@@ -30,31 +32,42 @@ export const DeleteBookModal: React.FC<DeleteBookModalProps> = ({
 
         <p className="text-xs text-slate-300 leading-relaxed">
           Are you sure you want to permanently delete{' '}
-          <strong className="text-slate-100 font-semibold font-serif">"{book.title}"</strong>?
-          All associated dialogue history, choices, and story continuation points will be removed.
+          <strong className="text-red-300 font-bold font-serif text-sm">"{book.title}"</strong>?
+          All associated dialogue history, choices, and isolated story context will be removed. Shared assets (characters and backgrounds) will be preserved.
         </p>
 
-        <div className="p-3 bg-slate-950/50 rounded-xl border border-slate-800 text-[11px] text-slate-400">
-          <span className="font-semibold text-slate-300">Book ID:</span> <code className="text-amber-400">{book.id}</code>
-          <br />
-          <span className="font-semibold text-slate-300">Universe:</span> {book.universe} ({book.genre})
+        <div className="p-3 bg-slate-950/50 rounded-xl border border-slate-800 text-[11px] text-slate-400 space-y-1">
+          <div>
+            <span className="font-semibold text-slate-300">Book Title:</span>{' '}
+            <span className="text-slate-100 font-semibold">{book.title}</span>
+          </div>
+          <div>
+            <span className="font-semibold text-slate-300">Universe:</span>{' '}
+            <span className="text-slate-200">{book.universe} ({book.genre})</span>
+          </div>
+          <div>
+            <span className="font-semibold text-slate-300">Status:</span>{' '}
+            <span className="capitalize text-amber-400 font-medium">{book.status.replace('_', ' ')}</span>
+          </div>
         </div>
 
         <div className="flex items-center justify-end gap-3 pt-2">
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-2 text-xs font-medium text-slate-300 hover:text-slate-100 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
+            disabled={isDeleting}
+            className="px-4 py-2 text-xs font-medium text-slate-300 hover:text-slate-100 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={onConfirm}
-            className="px-4 py-2 bg-red-600 hover:bg-red-500 text-white font-bold rounded-xl text-xs shadow-md transition-colors cursor-pointer flex items-center gap-1.5"
+            disabled={isDeleting}
+            className="px-4 py-2 bg-red-600 hover:bg-red-500 text-white font-bold rounded-xl text-xs shadow-md transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
           >
             <Trash2 className="w-4 h-4" />
-            <span>Confirm Delete</span>
+            <span>{isDeleting ? 'Deleting Book...' : 'Confirm Delete'}</span>
           </button>
         </div>
       </div>

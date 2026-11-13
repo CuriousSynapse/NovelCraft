@@ -53,6 +53,11 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
   const [povA, setPovA] = useState<'first_person' | 'second_person' | 'third_person'>('second_person');
   const [writingStyleA, setWritingStyleA] = useState('Atmospheric descriptive prose, dynamic choice-driven branching, dialogue-rich');
 
+  // Option A Optional Materials
+  const [gameBibleFileA, setGameBibleFileA] = useState<File | null>(null);
+  const [storyBibleFileA, setStoryBibleFileA] = useState<File | null>(null);
+  const [conversationFileA, setConversationFileA] = useState<File | null>(null);
+
   // Option B State
   const availableSourceBooks = existingBooks.filter((b) => b.status !== 'archived');
   const [selectedSourceBookId, setSelectedSourceBookId] = useState<string>(
@@ -61,6 +66,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
   const [titleB, setTitleB] = useState('');
   const [descriptionB, setDescriptionB] = useState('');
   const [inheritStoryBible, setInheritStoryBible] = useState(true);
+  const [inheritGameBible, setInheritGameBible] = useState(true);
   const [inheritRules, setInheritRules] = useState(true);
   const [inheritProfiles, setInheritProfiles] = useState(true);
   const [inheritAssets, setInheritAssets] = useState(true);
@@ -101,6 +107,27 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
         tone: 'Immersive',
       };
 
+      let gameBibleText: string | undefined = undefined;
+      let gameBibleFileName: string | undefined = undefined;
+      if (gameBibleFileA) {
+        gameBibleText = await gameBibleFileA.text();
+        gameBibleFileName = gameBibleFileA.name;
+      }
+
+      let storyBibleText: string | undefined = undefined;
+      let storyBibleFileName: string | undefined = undefined;
+      if (storyBibleFileA) {
+        storyBibleText = await storyBibleFileA.text();
+        storyBibleFileName = storyBibleFileA.name;
+      }
+
+      let conversationTranscriptJson: string | undefined = undefined;
+      let conversationFileName: string | undefined = undefined;
+      if (conversationFileA) {
+        conversationTranscriptJson = await conversationFileA.text();
+        conversationFileName = conversationFileA.name;
+      }
+
       const result = await BookManagerService.createOptionABook({
         title: titleA,
         universe: universeA || 'Original',
@@ -108,6 +135,12 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
         description: descriptionA,
         coverGradient: gradientA,
         narrativeSettings,
+        gameBibleText,
+        gameBibleFileName,
+        storyBibleText,
+        storyBibleFileName,
+        conversationTranscriptJson,
+        conversationFileName,
       });
 
       onBookCreated(result.book);
@@ -149,6 +182,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
         description: descriptionB || `Sequel to ${selectedSourceBook.title}.`,
         coverGradient: gradientB,
         inheritStoryBible,
+        inheritGameBible,
         inheritRules,
         selectedCharacterProfiles: inheritProfiles
           ? (sourceStory.extractedCharacterProfiles || []).map((cp) => cp.name)
@@ -447,6 +481,105 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
                 </div>
               </div>
 
+              {/* Optional Starting Materials (Game Bible, Story Bible, Previous Transcript) */}
+              <div className="pt-2 border-t border-slate-800/80 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    Optional Story Materials
+                  </span>
+                  <span className="text-[10px] text-slate-400 bg-slate-800/80 px-2 py-0.5 rounded-full">
+                    All Optional
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Provide custom lore, game mechanics, or previous conversation history. You can supply none, any, or all of these.
+                </p>
+
+                {/* 1. Game Bible / Instructions */}
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                      <FileCode className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Game Instructions / Game Bible</span>
+                    </label>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 px-1.5 py-0.5 rounded bg-slate-800/60">
+                      Optional
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mb-2 leading-tight">
+                    Rules, character creation steps (e.g. 11 attributes, random/manual), favorability, and opening scenes.
+                  </p>
+                  <input
+                    type="file"
+                    accept=".txt,.md,.json"
+                    onChange={(e) => setGameBibleFileA(e.target.files?.[0] || null)}
+                    className="block w-full text-xs text-slate-400 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 cursor-pointer"
+                  />
+                  {gameBibleFileA && (
+                    <div className="mt-1.5 flex items-center gap-1.5 text-xs text-emerald-400 font-medium">
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Loaded: {gameBibleFileA.name}</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* 2. Story Bible / Lore */}
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Story Bible / Lore Reference</span>
+                    </label>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 px-1.5 py-0.5 rounded bg-slate-800/60">
+                      Optional
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mb-2 leading-tight">
+                    Established canon, character backgrounds, universe facts, and narrative continuity rules.
+                  </p>
+                  <input
+                    type="file"
+                    accept=".txt,.md,.json"
+                    onChange={(e) => setStoryBibleFileA(e.target.files?.[0] || null)}
+                    className="block w-full text-xs text-slate-400 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 cursor-pointer"
+                  />
+                  {storyBibleFileA && (
+                    <div className="mt-1.5 flex items-center gap-1.5 text-xs text-emerald-400 font-medium">
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Loaded: {storyBibleFileA.name}</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* 3. Previous Conversation Transcript */}
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Previous Conversation Transcript</span>
+                    </label>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 px-1.5 py-0.5 rounded bg-slate-800/60">
+                      Optional
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mb-2 leading-tight">
+                    Only upload if continuing a prior conversation. If omitted, your book starts with fresh, empty dialogue history.
+                  </p>
+                  <input
+                    type="file"
+                    accept=".json"
+                    onChange={(e) => setConversationFileA(e.target.files?.[0] || null)}
+                    className="block w-full text-xs text-slate-400 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 cursor-pointer"
+                  />
+                  {conversationFileA && (
+                    <div className="mt-1.5 flex items-center gap-1.5 text-xs text-emerald-400 font-medium">
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Loaded: {conversationFileA.name}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <div className="pt-2">
                 <button
                   type="submit"
@@ -536,6 +669,19 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
                     <div>
                       <span className="font-semibold text-slate-100">Inherit Story Bible Lore &amp; Canon</span>
                       <p className="text-slate-400 text-[11px]">Copies authoritative worldbuilding notes &amp; canon text into the new book.</p>
+                    </div>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={inheritGameBible}
+                      onChange={(e) => setInheritGameBible(e.target.checked)}
+                      className="mt-0.5 rounded text-amber-500 focus:ring-0"
+                    />
+                    <div>
+                      <span className="font-semibold text-slate-100">Inherit Game Instructions / Game Bible</span>
+                      <p className="text-slate-400 text-[11px]">Copies game mechanics, favorability rules, and operational guidelines.</p>
                     </div>
                   </label>
 

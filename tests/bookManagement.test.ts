@@ -3,6 +3,7 @@ import { IAssetRepository } from '../src/services/storage/assetRepository';
 import {
   BookRecord,
   ImportedStoryRecord,
+  ImportedSourceRecord,
   BackgroundAsset,
   CharacterAsset,
   SceneConfig,
@@ -77,6 +78,19 @@ class InMemoryAssetRepository implements IAssetRepository {
     else this.settings.delete('active_story_id');
   }
   async repairPollutedStories() { return { repairedCount: 0 }; }
+
+  // Imported Sources
+  private sources: Map<string, ImportedSourceRecord> = new Map();
+  async getImportedSources(bookId?: string) {
+    let list = Array.from(this.sources.values());
+    if (bookId) list = list.filter((s) => s.bookId === bookId);
+    list.sort((a, b) => (b.importedAt || 0) - (a.importedAt || 0));
+    return list;
+  }
+  async getImportedSource(id: string) { return this.sources.get(id) || null; }
+  async saveImportedSource(source: ImportedSourceRecord) { this.sources.set(source.id, JSON.parse(JSON.stringify(source))); }
+  async deleteImportedSource(id: string) { this.sources.delete(id); }
+  async migrateToUnifiedBookSources() { return { migratedCount: 0, backupKey: 'test_backup' }; }
 
   // Books
   async getBooks() {
@@ -485,6 +499,96 @@ async function runTestSuite() {
   const allBooksFinal = await repo.getBooks();
   assert(allBooksFinal.some((b) => b.id === importResult.book.id), 'Imported book must exist in repository');
   console.log('✅ Test 7 Passed: Standalone book package exported and restored with deduplication protection.\n');
+
+  // ---------------------------------------------------------------------------
+  // Test 8: Bug 1 Fix — Mark as Completed Persistence Flow
+  // ---------------------------------------------------------------------------
+  console.log('Test 8: Bug 1 Fix — "Mark as Completed" & "Mark In Progress" Persistence');
+  const initialUpdatedAt = bookB.updatedAt || 0;
+  // Sleep 2ms to ensure timestamp difference
+  await new Promise((r) => setTimeout(r, 5));
+
+  const completedBook = await BookManagerService.updateBookStatus(bookB.id, 'completed', repo);
+  assert(completedBook.status === 'completed', 'updateBookStatus must return status "completed"');
+  assert(completedBook.updatedAt > initialUpdatedAt, 'updatedAt timestamp must be updated on status change');
+
+  // Verify storage directly (simulating page reload)
+  const reloadedFromStorage = await repo.getBook(bookB.id);
+  assert(reloadedFromStorage?.status === 'completed', 'Database must persist "completed" status across queries');
+
+  // Revert back to "in_progress"
+  const inProgressBook = await BookManagerService.updateBookStatus(bookB.id, 'in_progress', repo);
+  assert(inProgressBook.status === 'in_progress', 'updateBookStatus must return status "in_progress"');
+  const reloadedInProgress = await repo.getBook(bookB.id);
+  assert(reloadedInProgress?.status === 'in_progress', 'Database must persist "in_progress" status');
+  console.log('✅ Test 8 Passed: "Mark as Completed" persists to IndexedDB, updates timestamps, and reverts cleanly.\n');
+
+  // ---------------------------------------------------------------------------
+  // Test 9: Bug 2 Fix — Safe Deletion of Test Book "Part II"
+  // ---------------------------------------------------------------------------
+  console.log('Test 9: Bug 2 Fix — Safe Deletion of Test Book "Part II"');
+  // 1. Create a test book named "Part II"
+  const partIICreation = await BookManagerService.createOptionABook(
+    {
+      title: 'Part II',
+      universe: 'Harry Potter',
+      genre: 'Drama',
+      description: 'Test book Part II for deletion testing',
+    },
+    repo
+  );
+  const partIIBook = partIICreation.book;
+  const partIIStory = partIICreation.story;
+
+  // Verify Part II was created
+  const partIIVerify = await repo.getBook(partIIBook.id);
+  assert(partIIVerify !== null, 'Test book "Part II" must exist in storage');
+  const partIIStoryVerify = await repo.getImportedStory(partIIStory.id);
+  assert(partIIStoryVerify !== null, 'Test book "Part II" story context must exist in storage');
+
+  // 2. Set "Part II" as the currently active book
+  await repo.setActiveBookId(partIIBook.id);
+  await repo.setActiveStoryId(partIIStory.id);
+  assert((await repo.getActiveBookId()) === partIIBook.id, 'Part II must be active book prior to deletion');
+
+  // 3. Count assets before deletion to ensure non-destructive isolation
+  const backgroundsBefore = await repo.getBackgrounds();
+  const charactersBefore = await repo.getCharacters();
+  const greyLineBefore = await repo.getBook(migratedBook!.id);
+  const greyLineStoryBefore = await repo.getImportedStory(migratedBook!.activeStoryId);
+  assert(greyLineBefore !== null, 'The Grey Line must exist before deletion');
+
+  // 4. Execute deletion of "Part II"
+  const deleteResult = await BookManagerService.deleteBook(partIIBook.id, repo);
+  assert(deleteResult.success === true, 'deleteBook must return success: true');
+  assert(deleteResult.fallbackBookId === migratedBook!.id, 'Active fallback must safely revert to "The Grey Line"');
+
+  // 5. Verify "Part II" is completely deleted
+  const partIIPostDelete = await repo.getBook(partIIBook.id);
+  assert(partIIPostDelete === null, 'Test book "Part II" must be deleted from database');
+  const partIIStoryPostDelete = await repo.getImportedStory(partIIStory.id);
+  assert(partIIStoryPostDelete === null, 'Test book "Part II" story context must be safely deleted from storage');
+
+  // 6. Verify "The Grey Line" (Book 1) is 100% intact and undamaged
+  const greyLineAfter = await repo.getBook(migratedBook!.id);
+  assert(greyLineAfter !== null, '"The Grey Line" must remain intact after deleting "Part II"');
+  assert(greyLineAfter?.title === 'The Grey Line', '"The Grey Line" title must not be altered');
+  const greyLineStoryAfter = await repo.getImportedStory(migratedBook!.activeStoryId);
+  assert(greyLineStoryAfter !== null, '"The Grey Line" story context must remain intact');
+  assert(greyLineStoryAfter?.parsedMessages.length === greyLineStoryBefore?.parsedMessages.length, 'Dialogue count in The Grey Line must not change');
+
+  // 7. Verify active pointers safely switched to "The Grey Line"
+  const activeBookAfterDelete = await repo.getActiveBookId();
+  const activeStoryAfterDelete = await repo.getActiveStoryId();
+  assert(activeBookAfterDelete === migratedBook!.id, 'Active book pointer must point to "The Grey Line"');
+  assert(activeStoryAfterDelete === migratedBook!.activeStoryId, 'Active story pointer must point to "The Grey Line" story');
+
+  // 8. Verify shared assets remain completely intact
+  const backgroundsAfter = await repo.getBackgrounds();
+  const charactersAfter = await repo.getCharacters();
+  assert(backgroundsAfter.length === backgroundsBefore.length, 'Background assets must not be modified or deleted');
+  assert(charactersAfter.length === charactersBefore.length, 'Character assets must not be modified or deleted');
+  console.log('✅ Test 9 Passed: "Part II" deleted cleanly, dedicated story removed, "The Grey Line" & assets 100% preserved, active pointers switched.\n');
 
   console.log('🎉 ALL NOVELCRAFT BOOK MANAGEMENT TESTS PASSED PERFECTLY! 🎉\n');
 }

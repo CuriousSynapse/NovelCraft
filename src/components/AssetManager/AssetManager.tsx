@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { BackgroundAsset, CharacterAsset } from '../../types/vn';
+import { BackgroundAsset, CharacterAsset, BookRecord } from '../../types/vn';
 import { BackgroundLibrary } from './BackgroundLibrary';
 import { CharacterLibrary } from './CharacterLibrary';
 import { StorageManager } from './StorageManager';
@@ -8,6 +8,7 @@ import { Image as ImageIcon, Users, HardDrive } from 'lucide-react';
 interface AssetManagerProps {
   backgrounds: BackgroundAsset[];
   characters: CharacterAsset[];
+  activeBook?: BookRecord | null;
   onRefresh: () => Promise<void>;
   onSelectForScene?: (bg: BackgroundAsset) => void;
   onSelectCharacterForScene?: (char: CharacterAsset) => void;
@@ -16,6 +17,7 @@ interface AssetManagerProps {
 export const AssetManager: React.FC<AssetManagerProps> = ({
   backgrounds,
   characters,
+  activeBook,
   onRefresh,
   onSelectForScene,
   onSelectCharacterForScene,
@@ -74,6 +76,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
       {activeTab === 'backgrounds' && (
         <BackgroundLibrary
           backgrounds={backgrounds}
+          activeBook={activeBook}
           onRefresh={onRefresh}
           onSelectForScene={onSelectForScene}
         />
@@ -83,6 +86,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
         <CharacterLibrary
           characters={characters}
           backgrounds={backgrounds}
+          activeBook={activeBook}
           onRefresh={onRefresh}
           onSelectCharacterForScene={onSelectCharacterForScene}
         />

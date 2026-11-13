@@ -3,7 +3,9 @@ import { BookRecord, BookStatus, ImportedStoryRecord } from '../../types/vn';
 import { CreateBookModal } from './CreateBookModal';
 import { EditBookModal } from './EditBookModal';
 import { DeleteBookModal } from './DeleteBookModal';
+import { ManageSourcesModal } from './ManageSourcesModal';
 import { BookManagerService } from '../../services/bookManager';
+import { assetRepository } from '../../services/storage/assetRepository';
 import {
   BookOpen,
   Plus,
@@ -23,6 +25,7 @@ import {
   Bookmark,
   RefreshCw,
   FolderOpen,
+  FolderArchive,
 } from 'lucide-react';
 
 interface BookLibraryProps {
@@ -48,6 +51,9 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [editingBook, setEditingBook] = useState<BookRecord | null>(null);
   const [deletingBook, setDeletingBook] = useState<BookRecord | null>(null);
+  const [managingSourcesBook, setManagingSourcesBook] = useState<BookRecord | null>(null);
+  const [managingSourcesStory, setManagingSourcesStory] = useState<ImportedStoryRecord | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [isExporting, setIsExporting] = useState<string | null>(null);
 
   // Active book lookup
@@ -110,30 +116,36 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
     try {
       setActiveMenuBookId(null);
       const newStatus: BookStatus = book.status === 'archived' ? 'in_progress' : 'archived';
-      const updated: BookRecord = {
-        ...book,
-        status: newStatus,
-        updatedAt: Date.now(),
-      };
+      await BookManagerService.updateBookStatus(book.id, newStatus);
       await onRefreshBooks();
     } catch (err) {
       console.error('Failed to update book status:', err);
+      alert('Failed to update book archive status.');
     }
   };
 
-  // Handle Mark Completed
+  // Handle Mark Completed / In Progress
   const handleToggleCompleted = async (book: BookRecord) => {
     try {
       setActiveMenuBookId(null);
       const newStatus: BookStatus = book.status === 'completed' ? 'in_progress' : 'completed';
-      const updated: BookRecord = {
-        ...book,
-        status: newStatus,
-        updatedAt: Date.now(),
-      };
+      await BookManagerService.updateBookStatus(book.id, newStatus);
       await onRefreshBooks();
     } catch (err) {
       console.error('Failed to mark book completed:', err);
+      alert('Failed to update book completion status.');
+    }
+  };
+
+  // Handle Open Manage Sources
+  const handleOpenManageSources = async (b: BookRecord) => {
+    try {
+      setActiveMenuBookId(null);
+      const story = await assetRepository.getImportedStory(b.activeStoryId);
+      setManagingSourcesStory(story);
+      setManagingSourcesBook(b);
+    } catch (err) {
+      console.error('Failed to open manage sources:', err);
     }
   };
 
@@ -166,13 +178,18 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
   const handleDeleteConfirmed = async () => {
     if (!deletingBook) return;
     try {
-      const { assetRepository } = await import('../../services/storage/assetRepository');
-      await assetRepository.deleteBook(deletingBook.id);
+      setIsDeleting(true);
+      const res = await BookManagerService.deleteBook(deletingBook.id);
       await onRefreshBooks();
+      if (res.fallbackBookId) {
+        onSelectBook(res.fallbackBookId);
+      }
       setDeletingBook(null);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to delete book:', err);
-      alert('Failed to delete book.');
+      alert(`Failed to delete book: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -354,7 +371,9 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
             return (
               <div
                 key={book.id}
-                className={`group relative bg-slate-900 rounded-2xl border transition-all duration-200 flex flex-col overflow-hidden shadow-lg hover:shadow-2xl hover:border-amber-500/50 ${
+                className={`group relative bg-slate-900 rounded-2xl border transition-all duration-200 flex flex-col shadow-lg hover:shadow-2xl hover:border-amber-500/50 ${
+                  isMenuOpen ? 'z-30' : 'z-10'
+                } ${
                   isActive
                     ? 'border-amber-500 ring-2 ring-amber-500/20'
                     : 'border-slate-800 hover:bg-slate-900/90'
@@ -364,10 +383,10 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
                 <div
                   className={`relative h-44 bg-gradient-to-br ${
                     book.coverGradient || 'from-emerald-950 via-slate-900 to-amber-950'
-                  } p-4 flex flex-col justify-between overflow-hidden border-b border-slate-800`}
+                  } p-4 flex flex-col justify-between rounded-t-2xl border-b border-slate-800`}
                 >
                   {/* Subtle Ornamental Background Pattern */}
-                  <div className="absolute inset-0 opacity-15 pointer-events-none bg-[radial-gradient(#d4af37_1px,transparent_1px)] [background-size:16px_16px]" />
+                  <div className="absolute inset-0 rounded-t-2xl opacity-15 pointer-events-none bg-[radial-gradient(#d4af37_1px,transparent_1px)] [background-size:16px_16px]" />
 
                   {/* Top Badges & Actions Menu */}
                   <div className="relative z-10 flex items-center justify-between">
@@ -376,7 +395,7 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
                         {book.universe || 'Original'}
                       </span>
                       {isActive && (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-500 text-slate-950 shadow-sm">
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-500 text-slate-950 shadow-sm font-bold">
                           Active
                         </span>
                       )}
@@ -385,11 +404,12 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
                     {/* Actions Menu Trigger */}
                     <div className="relative">
                       <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
                           setActiveMenuBookId(isMenuOpen ? null : book.id);
                         }}
-                        className="p-1.5 rounded-lg bg-slate-950/60 hover:bg-slate-950 text-slate-300 hover:text-slate-100 border border-slate-800/80 backdrop-blur-sm transition-colors cursor-pointer"
+                        className="p-1.5 rounded-lg bg-slate-950/70 hover:bg-slate-950 text-slate-300 hover:text-slate-100 border border-slate-800/80 backdrop-blur-sm transition-colors cursor-pointer"
                         title="Book actions"
                       >
                         <MoreVertical className="w-4 h-4" />
@@ -397,66 +417,89 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
 
                       {/* Dropdown Menu */}
                       {isMenuOpen && (
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="absolute right-0 top-8 z-30 w-48 bg-slate-950 border border-slate-800 rounded-xl shadow-2xl py-1 text-xs"
-                        >
-                          <button
-                            onClick={() => {
+                        <>
+                          <div
+                            className="fixed inset-0 z-30"
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setActiveMenuBookId(null);
-                              setEditingBook(book);
                             }}
-                            className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                          />
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute right-0 top-9 z-40 w-52 bg-slate-950 border border-slate-700/90 rounded-xl shadow-2xl py-1 text-xs backdrop-blur-md"
                           >
-                            <Edit3 className="w-3.5 h-3.5 text-amber-400" />
-                            <span>Edit Details</span>
-                          </button>
-                          <button
-                            onClick={() => handleDuplicate(book)}
-                            className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
-                          >
-                            <Copy className="w-3.5 h-3.5 text-cyan-400" />
-                            <span>Duplicate Book</span>
-                          </button>
-                          <button
-                            onClick={() => handleExportBook(book)}
-                            className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
-                          >
-                            <Download className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>Export (.novelcraft)</span>
-                          </button>
-                          <button
-                            onClick={() => handleToggleCompleted(book)}
-                            className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
-                          >
-                            <CheckCircle className="w-3.5 h-3.5 text-blue-400" />
-                            <span>
-                              {book.status === 'completed'
-                                ? 'Mark In Progress'
-                                : 'Mark Completed'}
-                            </span>
-                          </button>
-                          <button
-                            onClick={() => handleToggleArchive(book)}
-                            className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
-                          >
-                            <Archive className="w-3.5 h-3.5 text-slate-400" />
-                            <span>
-                              {book.status === 'archived' ? 'Unarchive' : 'Archive'}
-                            </span>
-                          </button>
-                          <div className="h-px bg-slate-800 my-1" />
-                          <button
-                            onClick={() => {
-                              setActiveMenuBookId(null);
-                              setDeletingBook(book);
-                            }}
-                            className="w-full px-3 py-2 text-left text-red-400 hover:bg-red-950/50 flex items-center gap-2 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5 text-red-400" />
-                            <span>Delete Book</span>
-                          </button>
-                        </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveMenuBookId(null);
+                                setEditingBook(book);
+                              }}
+                              className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-2 cursor-pointer transition-colors"
+                            >
+                              <Edit3 className="w-3.5 h-3.5 text-amber-400" />
+                              <span>Edit Details</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenManageSources(book)}
+                              className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-2 cursor-pointer transition-colors"
+                            >
+                              <FolderArchive className="w-3.5 h-3.5 text-amber-400" />
+                              <span>Manage Sources</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDuplicate(book)}
+                              className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-2 cursor-pointer transition-colors"
+                            >
+                              <Copy className="w-3.5 h-3.5 text-cyan-400" />
+                              <span>Duplicate Book</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleExportBook(book)}
+                              className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-2 cursor-pointer transition-colors"
+                            >
+                              <Download className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Export (.novelcraft)</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCompleted(book)}
+                              className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-2 cursor-pointer transition-colors"
+                            >
+                              <CheckCircle className="w-3.5 h-3.5 text-blue-400" />
+                              <span>
+                                {book.status === 'completed'
+                                  ? 'Mark In Progress'
+                                  : 'Mark as Completed'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleArchive(book)}
+                              className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-2 cursor-pointer transition-colors"
+                            >
+                              <Archive className="w-3.5 h-3.5 text-slate-400" />
+                              <span>
+                                {book.status === 'archived' ? 'Unarchive' : 'Archive'}
+                              </span>
+                            </button>
+                            <div className="h-px bg-slate-800 my-1" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveMenuBookId(null);
+                                setDeletingBook(book);
+                              }}
+                              className="w-full px-3 py-2 text-left text-red-400 hover:bg-red-950/60 flex items-center gap-2 cursor-pointer transition-colors font-medium"
+                            >
+                              <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                              <span>Delete Book</span>
+                            </button>
+                          </div>
+                        </>
                       )}
                     </div>
                   </div>
@@ -471,21 +514,28 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
                     </p>
                   </div>
 
-                  {/* Status Indicator pill */}
+                  {/* Status Indicator pill (Clickable quick status toggle) */}
                   <div className="relative z-10 flex items-center justify-between text-[11px]">
-                    <span
-                      className={`px-2 py-0.5 rounded-md font-medium capitalize backdrop-blur-sm border ${
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleCompleted(book);
+                      }}
+                      title={book.status === 'completed' ? 'Click to mark as In Progress' : 'Click to mark as Completed'}
+                      className={`px-2 py-0.5 rounded-md font-medium capitalize backdrop-blur-sm border transition-all cursor-pointer hover:scale-105 flex items-center gap-1 ${
                         book.status === 'completed'
-                          ? 'bg-blue-950/80 text-blue-300 border-blue-800/60'
+                          ? 'bg-blue-950/80 text-blue-300 border-blue-800/60 hover:bg-blue-900/90'
                           : book.status === 'archived'
-                          ? 'bg-slate-950/80 text-slate-400 border-slate-800'
+                          ? 'bg-slate-950/80 text-slate-400 border-slate-800 hover:bg-slate-900/90'
                           : book.status === 'draft'
-                          ? 'bg-stone-900/80 text-stone-300 border-stone-700'
-                          : 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60'
+                          ? 'bg-stone-900/80 text-stone-300 border-stone-700 hover:bg-stone-800/90'
+                          : 'bg-emerald-950/80 text-emerald-300 border-emerald-800/60 hover:bg-emerald-900/90'
                       }`}
                     >
-                      {book.status === 'in_progress' ? 'In Progress' : book.status}
-                    </span>
+                      {book.status === 'completed' && <CheckCircle className="w-3 h-3 text-blue-400" />}
+                      <span>{book.status === 'in_progress' ? 'In Progress' : book.status}</span>
+                    </button>
                     <span className="text-slate-300/80 text-[10px] drop-shadow">
                       {formatDate(book.lastPlayedAt || book.updatedAt)}
                     </span>
@@ -508,12 +558,26 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
 
                   {/* Footer Actions */}
                   <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2">
-                    <div className="text-[11px] text-slate-400 flex items-center gap-1">
-                      <Calendar className="w-3 h-3 text-slate-500" />
-                      <span>{formatDate(book.lastPlayedAt)}</span>
+                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                      <div className="flex items-center gap-1">
+                        <Calendar className="w-3 h-3 text-slate-500" />
+                        <span>{formatDate(book.lastPlayedAt)}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveMenuBookId(null);
+                          setDeletingBook(book);
+                        }}
+                        className="p-1 rounded-md text-slate-500 hover:text-red-400 hover:bg-red-950/40 transition-colors cursor-pointer"
+                        title={`Delete "${book.title}"`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
 
                     <button
+                      type="button"
                       onClick={() => handleOpenBook(book.id)}
                       className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer ${
                         isActive
@@ -561,8 +625,24 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
       {deletingBook && (
         <DeleteBookModal
           book={deletingBook}
+          isDeleting={isDeleting}
           onConfirm={handleDeleteConfirmed}
           onClose={() => setDeletingBook(null)}
+        />
+      )}
+
+      {managingSourcesBook && (
+        <ManageSourcesModal
+          book={managingSourcesBook}
+          story={managingSourcesStory}
+          onStoryUpdated={async (updated) => {
+            setManagingSourcesStory(updated);
+            await onRefreshBooks();
+          }}
+          onClose={() => {
+            setManagingSourcesBook(null);
+            setManagingSourcesStory(null);
+          }}
         />
       )}
     </div>

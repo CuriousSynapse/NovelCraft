@@ -11,74 +11,7 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Procedural fallback beat generator if external model API experiences temporary outages (e.g. 503 high demand)
-function generateProceduralStoryBeat(
-  registeredBackgrounds: any[],
-  registeredCharacters: any[],
-  currentScene: any,
-  playerAction?: string
-) {
-  const bg = registeredBackgrounds.find((b: any) => b.id === currentScene?.backgroundId) || registeredBackgrounds[0];
-  const char = registeredCharacters[0] || { id: 'draco', name: 'Draco Malfoy', expressions: { neutral: {}, uncertain: {} } };
-  const char2 = registeredCharacters[1];
 
-  const expressions = Object.keys(char.expressions || {});
-  const actionLower = (playerAction || '').toLowerCase();
-
-  let chosenExpr = 'neutral';
-  let dialogue = '';
-  let narration = '';
-
-  if (actionLower.includes('wand') || actionLower.includes('alohomora') || actionLower.includes('spell') || actionLower.includes('fight')) {
-    chosenExpr = expressions.includes('angry') ? 'angry' : expressions.includes('surprised') ? 'surprised' : expressions[0] || 'neutral';
-    dialogue = `Put that wand away! Do you want to alert the prefects and have us both expelled before midnight?`;
-    narration = `The ambient torchlight shivers against the stone walls as magic crackles in the air.`;
-  } else if (actionLower.includes('look') || actionLower.includes('search') || actionLower.includes('approach') || actionLower.includes('step')) {
-    chosenExpr = expressions.includes('uncertain') ? 'uncertain' : expressions.includes('neutral') ? 'neutral' : expressions[0] || 'neutral';
-    dialogue = `Be careful where you tread. The floorboards here are older than the castle's foundation.`;
-    narration = `Shadows lengthen along the gothic masonry as you inspect your surroundings.`;
-  } else if (actionLower.includes('draco') || actionLower.includes('talk') || actionLower.includes('why') || actionLower.includes('explain')) {
-    chosenExpr = expressions.includes('uncertain') ? 'uncertain' : expressions.includes('neutral') ? 'neutral' : expressions[0] || 'neutral';
-    dialogue = `I told you before—some secrets aren't meant to be dragged into the light. But since you're already here...`;
-    narration = `A brief hesitation passes over his guarded expression before he lowers his gaze.`;
-  } else {
-    chosenExpr = expressions.includes('surprised') ? 'surprised' : expressions[0] || 'neutral';
-    dialogue = `You never cease to surprise me with your recklessness. What exactly is your plan now?`;
-    narration = `The silence of the castle returns, heavy with anticipation.`;
-  }
-
-  const stagedChars: any[] = [
-    {
-      characterId: char.id,
-      expression: chosenExpr,
-      position: 'right',
-      isSpeaking: true,
-    },
-  ];
-
-  if (char2) {
-    const char2Exprs = Object.keys(char2.expressions || {});
-    stagedChars.push({
-      characterId: char2.id,
-      expression: char2Exprs.includes('neutral') ? 'neutral' : char2Exprs[0] || 'neutral',
-      position: 'left',
-      isSpeaking: false,
-    });
-  }
-
-  return {
-    backgroundId: bg?.id || 'bedroom_night',
-    characters: stagedChars,
-    speaker: char.name || 'Character',
-    dialogue,
-    narration,
-    choices: [
-      { text: 'Press forward with your inquiry', promptHint: 'Ask for the truth directly' },
-      { text: 'Lower your guard and listen', promptHint: 'Adopt a sympathetic tone' },
-    ],
-    fallbackNotice: 'Generated via local narrative director while AI service experiences high demand.',
-  };
-}
 
 async function startServer() {
   const app = express();
@@ -102,6 +35,9 @@ async function startServer() {
       characterProfiles,
       storySoFarSummary,
       continuityRules,
+      gameBibleText,
+      playerCharacterProfile,
+      narrativeMode = 'novel_roleplay',
     } = req.body;
 
     if (!registeredBackgrounds || !registeredCharacters) {
@@ -109,6 +45,13 @@ async function startServer() {
     }
 
     const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(400).json({
+        error: 'Gemini API key is not configured on the server (GEMINI_API_KEY is missing). Please set GEMINI_API_KEY or configure DeepSeek in AI Settings.',
+        realApiCalled: false,
+        isMock: false,
+      });
+    }
 
     // Format strict asset registry constraints for the AI
     const backgroundsList = registeredBackgrounds.map((bg: any) => 
@@ -120,9 +63,21 @@ async function startServer() {
       return `- ID: "${char.id}" (Name: ${char.name}, Available Expressions: [${expressions}])`;
     }).join('\n');
 
+    // Section 0: Game Bible & Operational Instructions (Mechanics, Character Rules, Starting Scene)
+    const gameBibleSection = gameBibleText ? `=== GAME BIBLE & OPERATIONAL INSTRUCTIONS ===
+${gameBibleText.slice(0, 6000)}` : '';
+
+    // Section 0B: Player Character Profile
+    const playerProfileSection = playerCharacterProfile ? `=== PROTAGONIST / PLAYER CHARACTER PROFILE ===
+Name: ${playerCharacterProfile.name}
+Creation Mode: ${playerCharacterProfile.creationMethod || 'Custom'}
+Starting Scene: ${playerCharacterProfile.startingScene || 'Default'}
+Attributes:
+${Object.entries(playerCharacterProfile.attributes || {}).map(([k, v]) => `• ${k}: ${v}`).join('\n')}` : '';
+
     // Section 1: Story Bible & Canon
     const storyBibleSection = storyBibleText ? `=== STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ===
-${storyBibleText.slice(0, 4000)}
+${storyBibleText.slice(0, 6000)}
 ${(continuityRules && continuityRules.length > 0) ? `\nExplicit Continuity Rules:\n${continuityRules.map((r: string) => `- ${r}`).join('\n')}` : ''}` : '';
 
     // Section 2: Character Profiles
@@ -134,7 +89,7 @@ ${characterProfiles.map((cp: any) => `• ${cp.name}: ${cp.personality || ''} ${
 ${storySoFarSummary}` : '';
 
     // Section 4: Recent Conversation
-    const recentConvo = (history || []).slice(-8).map((h: any) => `${h.speaker || 'Narrator'}: ${h.dialogue}${h.narration ? ` *${h.narration}*` : ''}`).join('\n');
+    const recentConvo = (history || []).slice(-10).map((h: any) => `${h.speaker || 'Narrator'}: ${h.dialogue}${h.narration ? ` *${h.narration}*` : ''}`).join('\n');
 
     // Section 5: Current Scene
     const currentSceneDesc = `=== CURRENT SCENE ===
@@ -145,6 +100,34 @@ Characters on stage: ${JSON.stringify(currentScene?.characters || [])}`;
     const playerActionSection = `=== PLAYER ACTION ===
 "${playerAction || 'Continue the scene directly'}"`;
 
+    let narrativeStyleInstruction = '';
+    if (narrativeMode === 'interactive_dialogue') {
+      narrativeStyleInstruction = `MODE: Interactive Dialogue
+- Generate short, reactive dialogue exchanges.
+- Present prompt opportunities frequently to keep the player tightly involved in conversation pacing.`;
+    } else if (narrativeMode === 'free_flow') {
+      narrativeStyleInstruction = `MODE: Free-flowing Roleplay
+- Provide continuous, uninterrupted novel prose.
+- Do NOT generate forced choices; allow the scene to flow continuously until the player chooses to intervene. Choices array should be empty [].`;
+    } else {
+      // Default: novel_roleplay
+      narrativeStyleInstruction = `MODE: Novel-style Roleplay (DEFAULT)
+- You are the narrative engine of an immersive, long-running interactive novel.
+- Continue the existing story with rich, immersive prose across multiple paragraphs.
+- Do NOT treat every character sentence as the end of a turn.
+- When the player makes a decision, develop its consequences naturally. Write multiple paragraphs of narration, dialogue, character reactions, and interactions where appropriate.
+- Allow characters to interact with one another independently of the player. Do not make every character wait for the player to initiate every conversation.
+- Preserve established character personalities, motivations, relationships, memories, and previous events.
+- Avoid rushing through emotional moments. Do not artificially shorten responses to one or two sentences.
+- The player should feel as though they are participating in a real novel rather than clicking through isolated dialogue exchanges.
+
+DECISION POINTS & CHOICES:
+- Do NOT automatically generate choices after every single response.
+- Only present choices when the scene reaches a meaningful decision point (e.g. a direct dilemma, pivotal question asked of the player, or critical fork in the narrative).
+- If the scene has reached a meaningful decision point, generate 3 to 5 contextually relevant choices.
+- If the scene is in natural flow or ongoing conversation without an immediate forced decision, return an empty choices list: [].`;
+    }
+
     const systemInstruction = `You are the lead narrative director and scenographer of a cinematic visual novel engine.
 Your task is to advance the story dynamically by generating the next story beat.
 
@@ -154,13 +137,16 @@ PRIORITY ORDER & CANON ENFORCEMENT:
 3. The current scene and latest player action define where the story directly continues.
 4. Maintain authentic character voices, nuanced relationships, and atmospheric visual novel pacing.
 
-CRITICAL ASSET RESTRICTION RULES:
-1. You may ONLY select "backgroundId" from the registered background IDs list below. NEVER invent or hallucinate new background IDs.
-2. You may ONLY select "characterId" from the registered character IDs list below. NEVER invent character IDs.
-3. For each placed character, "expression" MUST be one of the explicitly registered available expressions for that character.
-4. "position" must be strictly one of: "left", "center", "right".
-5. 1 to 3 characters can be placed on stage.
-6. The AI must never invent image file paths, URLs, or attempt to generate images. Only return the registered asset IDs.
+${narrativeStyleInstruction}
+
+CRITICAL ASSET & LOCATION RULES:
+1. Prefer "backgroundId" from the registered backgrounds list when the scene takes place in one of those exact locations.
+2. When the narrative naturally transitions to a NEW location NOT in the registered backgrounds list (e.g., King's Cross Station, Diagon Alley, Hogsmeade, a new building or planet), create a clean snake_case "backgroundId" (e.g. "kings_cross_station"), set "locationName" to its proper display title (e.g. "King's Cross Station"), and provide a concise factual "locationDescription" derived strictly from the scene context. NEVER substitute an unrelated registered location ID.
+3. For characters, prefer exact "characterId" from the registered characters list when matching an existing character. If a NEW named NPC appears on stage who is not registered yet, use a clean snake_case "characterId" (e.g. "luna_lovegood") and include their "characterName" (e.g. "Luna Lovegood").
+4. For each placed character, "expression" MUST be a valid mood label (preferring registered expressions for registered characters, or standard moods like "neutral", "happy", "sad", "angry", "surprised", "uncertain", "affectionate").
+5. "position" must be strictly one of: "left", "center", "right".
+6. 1 to 3 characters can be placed on stage.
+7. The AI must never invent image file paths or URLs.
 
 REGISTERED BACKGROUNDS:
 ${backgroundsList}
@@ -173,36 +159,38 @@ ${storyPremise ? `OVERARCHING PREMISE:\n${storyPremise}` : ''}
 
     const prompt = `[CONTEXT SECTIONS]
 
-${storyBibleSection ? `${storyBibleSection}\n\n` : ''}${profilesSection ? `${profilesSection}\n\n` : ''}${storySoFarSection ? `${storySoFarSection}\n\n` : ''}=== RECENT CONVERSATION ===
+${gameBibleSection ? `${gameBibleSection}\n\n` : ''}${playerProfileSection ? `${playerProfileSection}\n\n` : ''}${storyBibleSection ? `${storyBibleSection}\n\n` : ''}${profilesSection ? `${profilesSection}\n\n` : ''}${storySoFarSection ? `${storySoFarSection}\n\n` : ''}=== RECENT CONVERSATION ===
 ${recentConvo || 'Story beginning.'}
 
 ${currentSceneDesc}
 
 ${playerActionSection}
 
-Generate the next dramatic beat continuing seamlessly from the current scene while strictly respecting the Story Bible. Respond ONLY with valid JSON following this exact structure:
+Generate the next dramatic beat continuing seamlessly from the current scene while strictly respecting the Story Bible.
+Respond ONLY with valid JSON following this structure:
 {
-  "backgroundId": "registered_bg_id",
+  "backgroundId": "registered_or_new_snake_case_location_id",
+  "locationName": "Proper Location Display Name",
+  "locationDescription": "Brief factual description of the location from story context",
   "characters": [
     {
-      "characterId": "registered_char_id",
-      "expression": "registered_expression_id",
+      "characterId": "registered_or_new_snake_case_char_id",
+      "characterName": "Proper Character Name",
+      "expression": "neutral",
       "position": "left" | "center" | "right",
       "isSpeaking": true | false
     }
   ],
   "speaker": "Character Name or Narrator",
-  "dialogue": "Spoken dialogue or thought",
-  "narration": "Optional atmospheric sensory description",
+  "dialogue": "Rich narrative prose with spoken dialogue or thoughts. Multiple paragraphs are strongly encouraged for novel-style roleplay.",
+  "narration": "Atmospheric sensory description",
   "choices": [
-    { "text": "Choice 1 text", "promptHint": "Action hint" },
-    { "text": "Choice 2 text", "promptHint": "Action hint" }
+    { "text": "Choice 1 text", "promptHint": "Action hint" }
   ]
 }`;
 
     if (apiKey) {
-      // Models to try in sequence if one experiences temporary capacity issues
-      const candidateModels = ['gemini-3.1-flash-lite', 'gemini-flash-latest', 'gemini-3.8-flash'];
+      const candidateModels = ['gemini-2.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-flash-latest'];
       const ai = new GoogleGenAI();
 
       for (const model of candidateModels) {
@@ -214,6 +202,7 @@ Generate the next dramatic beat continuing seamlessly from the current scene whi
               systemInstruction,
               responseMimeType: 'application/json',
               temperature: 0.75,
+              maxOutputTokens: 4096,
             },
           });
 
@@ -229,89 +218,247 @@ Generate the next dramatic beat continuing seamlessly from the current scene whi
           }
 
           if (parsed && (parsed.dialogue || parsed.speaker)) {
+            parsed._diagnostics = {
+              requestId: req.body.requestId || `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              provider: 'gemini',
+              model,
+              realApiCalled: true,
+              apiStatus: 200,
+              isMock: false,
+              isFallback: false,
+              isCached: false,
+              providerResponsePreview: responseText.slice(0, 100),
+              timestamp: Date.now(),
+            };
             return res.json(parsed);
           }
         } catch (modelErr: any) {
           console.warn(`[NovelCraft] Model ${model} unavailable: ${modelErr.message?.slice(0, 100)}`);
-          // Continue to next model in list
         }
       }
     }
 
-    // If external models are temporarily unavailable or rate-limited, provide seamless procedural beat
-    console.log('[NovelCraft] Serving dynamic fallback narrative beat with registered assets');
-    const fallbackBeat = generateProceduralStoryBeat(
-      registeredBackgrounds,
-      registeredCharacters,
-      currentScene,
-      playerAction
-    );
-    return res.json(fallbackBeat);
+    return res.status(502).json({
+      error: 'Gemini AI generation failed. The model was unable to generate narrative content for this scene.',
+      realApiCalled: true,
+      isMock: false,
+    });
   });
 
-  // DeepSeek proxy endpoint
+  // DeepSeek proxy endpoint with Thinking Mode and extended token limits
   app.post('/api/story/deepseek-proxy', async (req: Request, res: Response) => {
     try {
-      const { apiKey, baseURL, model, messages } = req.body;
+      const {
+        apiKey,
+        baseURL,
+        model,
+        messages,
+        thinkingMode = false,
+        reasoningEffort = 'high',
+        maxTokens = 4096,
+        bookId = 'active_book',
+        requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      } = req.body;
+
+      const effectiveApiKey = (apiKey && typeof apiKey === 'string' && apiKey.trim())
+        ? apiKey.trim()
+        : process.env.DEEPSEEK_API_KEY;
+
+      if (!effectiveApiKey) {
+        return res.status(400).json({
+          error: 'DeepSeek API Key is missing. Please configure your DeepSeek API Key in AI Settings (⚙️ icon) or switch to Gemini Flash (Built-in).',
+          realApiCalled: false,
+          isMock: false,
+        });
+      }
+
       const targetUrl = `${baseURL || 'https://api.deepseek.com'}/v1/chat/completions`;
+      const isThinking = Boolean(thinkingMode || model === 'deepseek-reasoner');
+      const targetModel = isThinking && (!model || model === 'deepseek-chat') ? 'deepseek-reasoner' : (model || 'deepseek-chat');
+
+      const requestPayload: any = {
+        model: targetModel,
+        messages,
+        max_tokens: Math.max(maxTokens, 4096),
+      };
+
+      if (isThinking) {
+        requestPayload.thinking = { type: 'enabled' };
+        if (reasoningEffort) {
+          requestPayload.reasoning_effort = reasoningEffort;
+        }
+        // Note: Do NOT set response_format: { type: 'json_object' } for deepseek-reasoner,
+        // as DeepSeek returns 400 Bad Request on reasoning models if response_format is passed.
+      } else {
+        requestPayload.thinking = { type: 'disabled' };
+        requestPayload.temperature = 0.75;
+      }
+
+      console.log(`[NovelCraft] Calling DeepSeek at ${targetUrl} (model: ${targetModel}, thinking: ${isThinking ? `enabled [${reasoningEffort}]` : 'disabled'}, max_tokens: ${requestPayload.max_tokens})`);
 
       const dsRes = await fetch(targetUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
+          'Authorization': `Bearer ${effectiveApiKey}`,
         },
-        body: JSON.stringify({
-          model: model || 'deepseek-chat',
-          messages,
-          response_format: { type: 'json_object' },
-          temperature: 0.7,
-        }),
+        body: JSON.stringify(requestPayload),
       });
 
       if (!dsRes.ok) {
         const errText = await dsRes.text();
-        return res.status(dsRes.status).json({ error: `DeepSeek API error: ${errText}` });
+        let parsedMessage = errText;
+        try {
+          const parsedJson = JSON.parse(errText);
+          if (parsedJson?.error?.message) {
+            parsedMessage = parsedJson.error.message;
+          }
+        } catch {
+          // ignore
+        }
+
+        console.warn(`[NovelCraft] DeepSeek API returned status ${dsRes.status}: ${parsedMessage}`);
+
+        let userFriendly = `DeepSeek API returned HTTP ${dsRes.status}: ${parsedMessage}`;
+        const isInsufficient = dsRes.status === 402 || parsedMessage.toLowerCase().includes('insufficient balance');
+
+        if (isInsufficient) {
+          userFriendly = `DeepSeek Account Balance Depleted (HTTP 402): Your DeepSeek account has ran out of credits (${parsedMessage}). You can top up your balance at platform.deepseek.com or switch to the built-in Gemini Flash engine with 1-click.`;
+        } else if (dsRes.status === 401) {
+          userFriendly = `DeepSeek Authentication Failed (HTTP 401): Invalid or expired API Key. Please verify your key in AI Settings or switch to Gemini.`;
+        } else if (dsRes.status === 429) {
+          userFriendly = `DeepSeek Rate Limit Exceeded (HTTP 429): Rate limit reached. Please wait a moment or switch to Gemini.`;
+        }
+
+        return res.status(dsRes.status).json({
+          error: userFriendly,
+          rawError: parsedMessage,
+          isInsufficientBalance: isInsufficient,
+          realApiCalled: true,
+          apiStatus: dsRes.status,
+          isMock: false,
+        });
       }
 
       const data: any = await dsRes.json();
       const choice = data.choices?.[0];
       const message = choice?.message;
+      const finishReason = choice?.finish_reason;
       
-      // Exclude reasoning_content and extract only user-visible content
+      // CRITICAL: Extract reasoning_content separately; it must NEVER leak into visible content
+      const reasoningContent = message?.reasoning_content || '';
       let content = message?.content;
+
       if (typeof content !== 'string') {
         return res.status(502).json({ error: 'DeepSeek API response did not contain narrative text content.' });
       }
 
-      // Strip <think> tags if present in content
+      // Strip any internal <think>...</think> tags if present in content
       content = content.replace(/<think[\s\S]*?>[\s\S]*?<\/think>/gi, '').trim();
 
       // Check if wrapped in markdown code fence
       const fenceMatch = content.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+      let unwrappedContent = content;
       if (fenceMatch && fenceMatch[1]) {
-        content = fenceMatch[1].trim();
+        unwrappedContent = fenceMatch[1].trim();
       }
 
       let parsed: any;
       try {
-        parsed = JSON.parse(content);
+        parsed = JSON.parse(unwrappedContent);
       } catch {
-        const jsonMatch = content.match(/\{[\s\S]*\}/);
+        const jsonMatch = unwrappedContent.match(/\{[\s\S]*\}/);
         if (jsonMatch) {
           try {
             parsed = JSON.parse(jsonMatch[0]);
           } catch {
-            parsed = { dialogue: content, speaker: 'Narrator' };
+            parsed = { dialogue: content, speaker: 'Narrator', rawContent: content };
           }
         } else {
-          parsed = { dialogue: content, speaker: 'Narrator' };
+          parsed = { dialogue: content, speaker: 'Narrator', rawContent: content };
         }
       }
 
+      // Attach metadata for diagnostics without exposing reasoning content into visible prose
+      parsed.finishReason = finishReason;
+      parsed.modelUsed = data.model || targetModel;
+      parsed.hasReasoning = Boolean(reasoningContent && reasoningContent.length > 0);
+      parsed.reasoningLength = reasoningContent.length;
+
+      // Section 6: Real Generation Diagnostics
+      parsed._diagnostics = {
+        requestId,
+        bookId,
+        provider: 'deepseek',
+        model: data.model || targetModel,
+        realApiCalled: true,
+        apiStatus: dsRes.status,
+        isMock: false,
+        isFallback: false,
+        isCached: false,
+        providerResponsePreview: content.slice(0, 100),
+        timestamp: Date.now(),
+      };
+
       return res.json(parsed);
     } catch (err: any) {
+      console.error('[NovelCraft] DeepSeek proxy exception:', err);
       return res.status(500).json({ error: err.message || 'DeepSeek proxy failed' });
+    }
+  });
+
+  // Optional Image Generation endpoint for Scene / Character Initialization
+  app.post('/api/assets/generate-image', async (req: Request, res: Response) => {
+    const { prompt, kind = 'background', aspectRatio } = req.body || {};
+    if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+      return res.status(400).json({ error: 'A descriptive prompt is required to generate an image.' });
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(400).json({
+        error: 'Server image generation is not configured (GEMINI_API_KEY is missing). You can still upload an image or pick one from the Asset Library.',
+        unavailable: true,
+      });
+    }
+
+    try {
+      const ai = new GoogleGenAI();
+      const targetAspectRatio = aspectRatio || (kind === 'character' ? '3:4' : '16:9');
+      const fullPrompt =
+        kind === 'character'
+          ? `Visual novel character bust/three-quarter sprite portrait, clean studio framing centered upper body, expressive face, rich painterly illustration style: ${prompt.trim()}`
+          : `Cinematic visual novel scene background illustration, atmospheric lighting, no text or UI overlays, detailed environment: ${prompt.trim()}`;
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite-image',
+        contents: {
+          parts: [{ text: fullPrompt }],
+        },
+        config: {
+          imageConfig: {
+            aspectRatio: targetAspectRatio,
+          },
+        },
+      });
+
+      for (const part of response.candidates?.[0]?.content?.parts ?? []) {
+        if (part.inlineData?.data) {
+          const mimeType = part.inlineData.mimeType || 'image/png';
+          const dataUrl = `data:${mimeType};base64,${part.inlineData.data}`;
+          return res.json({ dataUrl, mimeType });
+        }
+      }
+
+      return res.status(502).json({
+        error: 'Image model returned no image data. Please upload an image or choose one from the library.',
+      });
+    } catch (err: any) {
+      console.warn('[NovelCraft] Asset image generation unavailable:', err?.message || err);
+      return res.status(err?.status || 502).json({
+        error: `AI image generation unavailable (${err?.message?.slice(0, 140) || 'API error'}). Upload an image file or select an existing library asset instead.`,
+        unavailable: true,
+      });
     }
   });
 

@@ -6,8 +6,16 @@ import {
   SceneConfig,
   StoryChoice,
   AiRequestDiagnostics,
+  NarrativeMode,
 } from '../types/vn';
 import { DeepSeekParser } from './deepseekParser';
+import {
+  normalizeAssetSlug,
+  prettifyAssetName,
+  resolveBackgroundAsset,
+  resolveCharacterAsset,
+  isNonSpriteSpeaker,
+} from './assetMatcher';
 
 export interface GenerateStoryBeatParams {
   backgrounds: BackgroundAsset[];
@@ -20,6 +28,10 @@ export interface GenerateStoryBeatParams {
   characterProfiles?: any[];
   storySoFarSummary?: string;
   continuityRules?: string[];
+  gameBibleText?: string;
+  playerCharacterProfile?: any;
+  requestId?: string;
+  bookId?: string;
 }
 
 export class AiOrchestrator {
@@ -38,6 +50,8 @@ export class AiOrchestrator {
       characterProfiles,
       storySoFarSummary,
       continuityRules,
+      gameBibleText,
+      playerCharacterProfile,
     } = params;
 
     const availableBgIds = backgrounds.map((b) => b.id);
@@ -49,12 +63,15 @@ export class AiOrchestrator {
     let rawTurn: any;
 
     const provider = aiConfig?.provider || 'gemini';
+    const isDeepSeekThinking = Boolean(aiConfig?.thinkingMode || aiConfig?.deepseekModel === 'deepseek-reasoner');
     const modelName = provider === 'deepseek'
-      ? (aiConfig?.deepseekModel || 'deepseek-chat')
+      ? (isDeepSeekThinking && (!aiConfig?.deepseekModel || aiConfig?.deepseekModel === 'deepseek-chat') ? 'deepseek-reasoner' : (aiConfig?.deepseekModel || 'deepseek-chat'))
       : 'gemini-2.5-flash';
 
+    const narrativeMode = aiConfig?.narrativeMode || 'novel_roleplay';
+
     const safeStoryBibleExcerpt = storyBibleText
-      ? storyBibleText.slice(0, 300).trim() + (storyBibleText.length > 300 ? '...' : '')
+      ? storyBibleText.slice(0, 400).trim() + (storyBibleText.length > 400 ? '...' : '')
       : 'None attached';
 
     const safeRecentHistoryExcerpt = (history || [])
@@ -64,6 +81,8 @@ export class AiOrchestrator {
 
     const promptPreview = [
       `[AI Provider]: ${provider.toUpperCase()} (${modelName})`,
+      `[Narrative Mode]: ${narrativeMode === 'novel_roleplay' ? 'Novel-style Roleplay (Extended Scene Beats)' : narrativeMode === 'interactive_dialogue' ? 'Interactive Dialogue (Fast Turns)' : 'Free-flowing Roleplay'}`,
+      provider === 'deepseek' ? `[Thinking Mode]: ${isDeepSeekThinking ? `Enabled (Reasoning Effort: ${aiConfig?.reasoningEffort || 'high'})` : 'Disabled'}` : '',
       `[Authoritative Story Bible Attached]: ${storyBibleText ? `Yes (${storyBibleText.length} chars, ${continuityRules?.length || 0} explicit rules)` : 'No'}`,
       storyBibleText ? `[Story Bible Excerpt]:\n${safeStoryBibleExcerpt}` : '',
       storySoFarSummary ? `[Story Summary]: ${storySoFarSummary.slice(0, 200)}...` : '',
@@ -75,10 +94,19 @@ export class AiOrchestrator {
       `[Instruction]: Continue directly from continuation point respecting canon without plot restart.`
     ].filter(Boolean).join('\n\n');
 
+    const requestId = params.requestId || `req_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const bookId = currentScene?.id || 'active_book';
+
     const diagnostics: AiRequestDiagnostics = {
+      requestId,
+      bookId,
       timestamp: Date.now(),
       provider,
       model: modelName,
+      realApiCalled: false,
+      isMock: false,
+      isFallback: false,
+      isCached: false,
       includedStoryBible: Boolean(storyBibleText && storyBibleText.trim().length > 0),
       storyBibleLength: storyBibleText ? storyBibleText.length : 0,
       includedSummary: Boolean(storySoFarSummary && storySoFarSummary.trim().length > 0),
@@ -89,98 +117,66 @@ export class AiOrchestrator {
       promptPreview,
     };
 
-    try {
-      if (provider === 'deepseek' && aiConfig?.deepseekApiKey) {
-        // Call DeepSeek via proxy or direct API
-        rawTurn = await this.callDeepSeekApi({
-          apiKey: aiConfig.deepseekApiKey,
-          baseURL: aiConfig.deepseekBaseUrl || 'https://api.deepseek.com',
-          model: aiConfig.deepseekModel || 'deepseek-chat',
-          backgrounds,
-          characters,
-          currentScene,
-          history,
-          playerAction,
-          premise: aiConfig.storyPremise,
-          storyBibleText,
-          characterProfiles,
-          storySoFarSummary,
-          continuityRules,
-        });
-      } else {
-        // Call Built-in Server Gemini route
-        rawTurn = await this.callServerGeminiApi({
-          backgrounds,
-          characters,
-          currentScene,
-          history,
-          playerAction,
-          premise: aiConfig?.storyPremise,
-          storyBibleText,
-          characterProfiles,
-          storySoFarSummary,
-          continuityRules,
-        });
-      }
-    } catch (err: any) {
-      console.warn('[NovelCraft] Story API returned error, applying dynamic registered asset fallback beat:', err);
-      rawTurn = this.generateLocalFallbackBeat(backgrounds, characters, currentScene, playerAction);
+    let apiResult: { rawTurn: any; diagnostics?: Partial<AiRequestDiagnostics> };
+
+    if (provider === 'deepseek') {
+      apiResult = await this.callDeepSeekApi({
+        apiKey: aiConfig?.deepseekApiKey || '',
+        baseURL: aiConfig?.deepseekBaseUrl || 'https://api.deepseek.com',
+        model: modelName,
+        thinkingMode: aiConfig?.thinkingMode,
+        reasoningEffort: aiConfig?.reasoningEffort || 'high',
+        narrativeMode,
+        maxTokens: aiConfig?.maxOutputTokens || 4096,
+        backgrounds,
+        characters,
+        currentScene,
+        history,
+        playerAction,
+        premise: aiConfig?.storyPremise,
+        storyBibleText,
+        characterProfiles,
+        storySoFarSummary,
+        continuityRules,
+        gameBibleText,
+        playerCharacterProfile,
+        requestId,
+        bookId,
+      });
+    } else if (provider === 'gemini') {
+      apiResult = await this.callServerGeminiApi({
+        backgrounds,
+        characters,
+        currentScene,
+        history,
+        playerAction,
+        premise: aiConfig?.storyPremise,
+        storyBibleText,
+        characterProfiles,
+        storySoFarSummary,
+        continuityRules,
+        gameBibleText,
+        playerCharacterProfile,
+        narrativeMode,
+        requestId,
+        bookId,
+      });
+    } else {
+      throw new Error(`Unsupported AI provider: "${provider}". Please choose DeepSeek or Gemini in AI Settings.`);
     }
 
     // Resolve IDs against asset library with sensible fallbacks and attach diagnostics
-    const sanitizedTurn = this.resolveAndSanitizeTurn(rawTurn, backgrounds, characters, currentScene);
-    sanitizedTurn.diagnostics = diagnostics;
-    return sanitizedTurn;
-  }
-
-  private static generateLocalFallbackBeat(
-    backgrounds: BackgroundAsset[],
-    characters: CharacterAsset[],
-    currentScene?: SceneConfig | null,
-    playerAction?: string
-  ) {
-    const bg = backgrounds.find((b) => b.id === currentScene?.backgroundId) || backgrounds[0];
-    const char = characters[0] || { id: 'draco', name: 'Draco Malfoy', expressions: { neutral: {}, uncertain: {} } };
-    const char2 = characters[1];
-    const expressions = Object.keys(char.expressions || {});
-
-    let chosenExpr = expressions.includes('uncertain') ? 'uncertain' : expressions[0] || 'neutral';
-    let dialogue = "Keep your voice down. The castle whispers have a way of reaching ears that shouldn't hear them.";
-    const actionLower = (playerAction || '').toLowerCase();
-
-    if (actionLower.includes('wand') || actionLower.includes('spell') || actionLower.includes('alohomora')) {
-      chosenExpr = expressions.includes('angry') ? 'angry' : chosenExpr;
-      dialogue = "Lower your wand before you trigger the protective wards!";
-    } else if (actionLower.includes('look') || actionLower.includes('search') || actionLower.includes('step')) {
-      chosenExpr = expressions.includes('surprised') ? 'surprised' : chosenExpr;
-      dialogue = "Look closely at the stonework there—notice the subtle runes etched along the archway?";
-    }
-
-    return {
-      backgroundId: bg?.id || 'bedroom_night',
-      characters: [
-        {
-          characterId: char.id,
-          expression: chosenExpr,
-          position: 'right',
-          isSpeaking: true,
-        },
-        ...(char2 ? [{
-          characterId: char2.id,
-          expression: Object.keys(char2.expressions || {})[0] || 'neutral',
-          position: 'left',
-          isSpeaking: false,
-        }] : []),
-      ],
-      speaker: char.name || 'Draco',
-      dialogue,
-      narration: 'A cool draft sweeps through the corridor as the shadows shift subtly.',
-      choices: [
-        { text: 'Inquire further into what they are guarding', promptHint: 'Ask about the secrets' },
-        { text: 'Suggest stepping back to safety', promptHint: 'Take a cautious approach' },
-      ],
-      fallbackNotice: 'Story advanced using local narrative continuity.',
+    const sanitizedTurn = this.resolveAndSanitizeTurn(apiResult.rawTurn, backgrounds, characters, currentScene);
+    sanitizedTurn.diagnostics = {
+      ...diagnostics,
+      ...(apiResult.diagnostics || {}),
+      realApiCalled: true,
+      isMock: false,
+      isFallback: false,
+      isCached: false,
     };
+    sanitizedTurn.narrativeMode = narrativeMode;
+    return sanitizedTurn;
   }
 
   private static async callServerGeminiApi(params: {
@@ -194,7 +190,12 @@ export class AiOrchestrator {
     characterProfiles?: any[];
     storySoFarSummary?: string;
     continuityRules?: string[];
-  }): Promise<any> {
+    gameBibleText?: string;
+    playerCharacterProfile?: any;
+    narrativeMode?: NarrativeMode;
+    requestId?: string;
+    bookId?: string;
+  }): Promise<{ rawTurn: any; diagnostics?: Partial<AiRequestDiagnostics> }> {
     const res = await fetch('/api/story/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -217,15 +218,34 @@ export class AiOrchestrator {
         characterProfiles: params.characterProfiles,
         storySoFarSummary: params.storySoFarSummary,
         continuityRules: params.continuityRules,
+        gameBibleText: params.gameBibleText,
+        playerCharacterProfile: params.playerCharacterProfile,
+        narrativeMode: params.narrativeMode || 'novel_roleplay',
+        requestId: params.requestId,
       }),
     });
 
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || `Server returned status ${res.status}`);
+      throw new Error(err.error || `Gemini generation returned status ${res.status}`);
     }
 
-    return await res.json();
+    const rawData = await res.json();
+    return {
+      rawTurn: rawData,
+      diagnostics: rawData._diagnostics || {
+        requestId: params.requestId,
+        bookId: params.bookId,
+        provider: 'gemini',
+        model: 'gemini-2.5-flash',
+        realApiCalled: true,
+        apiStatus: res.status,
+        isMock: false,
+        isFallback: false,
+        isCached: false,
+        providerResponsePreview: (rawData.dialogue || rawData.content || '').slice(0, 100),
+      },
+    };
   }
 
   private static async callDeepSeekApi(params: {
@@ -242,27 +262,72 @@ export class AiOrchestrator {
     characterProfiles?: any[];
     storySoFarSummary?: string;
     continuityRules?: string[];
-  }): Promise<any> {
+    gameBibleText?: string;
+    playerCharacterProfile?: any;
+    thinkingMode?: boolean;
+    reasoningEffort?: 'high' | 'max';
+    narrativeMode?: NarrativeMode;
+    maxTokens?: number;
+    requestId?: string;
+    bookId?: string;
+  }): Promise<{ rawTurn: any; diagnostics?: Partial<AiRequestDiagnostics> }> {
     const bgList = params.backgrounds.map((b) => `"${b.id}" (${b.name})`).join(', ');
     const charList = params.characters
       .map((c) => `"${c.id}" (${c.name}): [${Object.keys(c.expressions).join(', ')}]`)
       .join('; ');
 
-    const systemPrompt = `You are a visual novel writer and scenographer.
+    const narrativeMode = params.narrativeMode || 'novel_roleplay';
+
+    let narrativeStylePrompt = '';
+    if (narrativeMode === 'interactive_dialogue') {
+      narrativeStylePrompt = `MODE: Interactive Dialogue
+- Generate concise exchanges with frequent response opportunities for the player.`;
+    } else if (narrativeMode === 'free_flow') {
+      narrativeStylePrompt = `MODE: Free-flowing Roleplay
+- Provide extended continuous storytelling.
+- Minimize interruptions and do not force multiple-choice menus. Let the scene unfold smoothly until the player chooses to intervene.`;
+    } else {
+      // Default: Novel-style Roleplay
+      narrativeStylePrompt = `MODE: Novel-style Roleplay (DEFAULT)
+- You are the narrative engine of an immersive, long-running interactive novel.
+- Continue the existing story with rich, immersive prose across multiple paragraphs.
+- Do NOT treat every character sentence as the end of a turn.
+- When the player makes a decision, develop its consequences naturally. Write multiple paragraphs of narration, dialogue, character reactions, and interactions where appropriate.
+- Allow characters to interact with one another independently of the player. Do not make every character wait for the player to initiate every conversation.
+- Preserve established character personalities, motivations, relationships, memories, and previous events.
+- Avoid rushing through emotional moments.
+- Do not artificially shorten responses to one or two sentences.
+- The player should feel as though they are participating in a real novel rather than clicking through isolated dialogue exchanges.
+
+DECISION POINTS & CHOICES:
+- Do NOT automatically generate choices after every single response.
+- Only present choices when the scene reaches a meaningful decision point (e.g. a pivotal dilemma, a direct question asked of the player that requires a decision, or a major fork in the narrative).
+- When a decision point is reached, generate 3 to 5 contextually relevant choices.
+- If the scene is developing naturally or in ongoing dialogue without requiring a forced decision, return an empty choices list: [].`;
+    }
+
+    const systemPrompt = `You are the lead visual novel narrative engine and director.
 PRIORITY ORDER:
 1. The imported STORY BIBLE and CANON have absolute top priority. Do not contradict established facts, relationship statuses, or world rules.
-2. The RECENT CONVERSATION and CURRENT SCENE establish where the story currently is. Continue directly from the current moment.
+2. The RECENT CONVERSATION and CURRENT SCENE establish where the story currently is. Continue directly from the current moment without restarting the plot.
 3. Maintain authentic character voices, established relationship dynamics, and visual novel pacing.
 
-CRITICAL ASSET RESTRICTION: You MUST only choose backgroundId from: [${bgList}].
-You MUST only choose characterId from registered characters and expression from their specific available expressions:
-${charList}.
-Position must be "left", "center", or "right".
-Never invent file names or URLs. Respond with valid JSON only:
+${narrativeStylePrompt}
+
+SCENE & CHARACTER ASSET RULES:
+- Existing Registered Backgrounds: [${bgList || 'none registered yet'}].
+- Existing Registered Characters: ${charList || 'none registered yet'}.
+- If the scene takes place in one of the Registered Backgrounds above, set "backgroundId" to that exact ID.
+- HOWEVER, NEVER restrict or alter the narrative to fit existing assets! If characters travel to or are in a NEW location not in Registered Backgrounds (e.g. King's Cross Station, a train compartment, a street cafe, etc.), output a descriptive snake_case "backgroundId" (e.g. "kings_cross_station"), plus "locationName" (e.g. "King's Cross Station") and a brief "locationDescription".
+- If a speaking or present character matches one of the Registered Characters above, use their exact "characterId" and one of their listed expressions.
+- If a NEW character appears or speaks who is NOT yet in Registered Characters, STILL include them in "characters" using a descriptive snake_case "characterId" (e.g. "luna_lovegood"), their display "characterName" (e.g. "Luna Lovegood"), "expression" (e.g. "neutral"), "position", and "isSpeaking".
+- Position must be "left", "center", or "right". Never invent image file paths or URLs. Respond with valid JSON only:
 {
   "backgroundId": "...",
+  "locationName": "Human-readable Location Name",
+  "locationDescription": "Brief visual summary of this location",
   "characters": [
-    { "characterId": "...", "expression": "...", "position": "left" | "center" | "right", "isSpeaking": true }
+    { "characterId": "...", "characterName": "...", "expression": "...", "position": "left" | "center" | "right", "isSpeaking": true }
   ],
   "speaker": "...",
   "dialogue": "...",
@@ -270,8 +335,16 @@ Never invent file names or URLs. Respond with valid JSON only:
   "choices": [ { "text": "...", "promptHint": "..." } ]
 }`;
 
+    const gameBibleSection = params.gameBibleText
+      ? `=== 0. GAME BIBLE & OPERATIONAL INSTRUCTIONS ===\n${params.gameBibleText.slice(0, 6000)}\n\n`
+      : '';
+
+    const playerProfileSection = params.playerCharacterProfile
+      ? `=== 0B. PROTAGONIST / PLAYER CHARACTER PROFILE ===\nName: ${params.playerCharacterProfile.name}\nCreation Mode: ${params.playerCharacterProfile.creationMethod || 'Custom'}\nStarting Scene: ${params.playerCharacterProfile.startingScene || 'Default'}\nAttributes:\n${Object.entries(params.playerCharacterProfile.attributes || {}).map(([k, v]) => `• ${k}: ${v}`).join('\n')}\n\n`
+      : '';
+
     const storyBibleSection = params.storyBibleText
-      ? `=== 1. STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ===\n${params.storyBibleText.slice(0, 3500)}\n${(params.continuityRules || []).map((r) => `- ${r}`).join('\n')}\n\n`
+      ? `=== 1. STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ===\n${params.storyBibleText.slice(0, 6000)}\n${(params.continuityRules || []).map((r) => `- ${r}`).join('\n')}\n\n`
       : '';
 
     const profilesSection = (params.characterProfiles && params.characterProfiles.length > 0)
@@ -282,13 +355,13 @@ Never invent file names or URLs. Respond with valid JSON only:
       ? `=== 3. STORY SO FAR ===\n${params.storySoFarSummary}\n\n`
       : '';
 
-    const recentConversationSection = `=== 4. RECENT CONVERSATION ===\n${params.history.slice(-8).map((h) => `${h.speaker}: ${h.dialogue}${h.narration ? ` *${h.narration}*` : ''}`).join('\n') || 'Starting conversation.'}\n\n`;
+    const recentConversationSection = `=== 4. RECENT CONVERSATION ===\n${params.history.slice(-10).map((h) => `${h.speaker}: ${h.dialogue}${h.narration ? ` *${h.narration}*` : ''}`).join('\n') || 'Starting conversation.'}\n\n`;
 
     const currentSceneSection = `=== 5. CURRENT SCENE ===\nLocation: "${params.currentScene?.backgroundId || 'none'}"\nCharacters: ${JSON.stringify(params.currentScene?.characters || [])}\n\n`;
 
     const playerActionSection = `=== 6. PLAYER ACTION ===\n"${params.playerAction || 'Continue the scene'}"`;
 
-    const userPrompt = `${storyBibleSection}${profilesSection}${storySoFarSection}${recentConversationSection}${currentSceneSection}${playerActionSection}`;
+    const userPrompt = `${gameBibleSection}${playerProfileSection}${storyBibleSection}${profilesSection}${storySoFarSection}${recentConversationSection}${currentSceneSection}${playerActionSection}`;
 
     const res = await fetch('/api/story/deepseek-proxy', {
       method: 'POST',
@@ -301,21 +374,47 @@ Never invent file names or URLs. Respond with valid JSON only:
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
         ],
+        thinkingMode: params.thinkingMode,
+        reasoningEffort: params.reasoningEffort,
+        narrativeMode,
+        maxTokens: params.maxTokens || 4096,
+        requestId: params.requestId,
+        bookId: params.bookId,
       }),
     });
 
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || `DeepSeek API returned error ${res.status}`);
+      const errorMsg = err.error || `DeepSeek API returned error ${res.status}`;
+      const apiErr = new Error(errorMsg);
+      (apiErr as any).status = res.status;
+      (apiErr as any).isInsufficientBalance = Boolean(err.isInsufficientBalance || res.status === 402);
+      throw apiErr;
     }
 
     const rawData = await res.json();
-    return DeepSeekParser.sanitizeLiveResponse(rawData);
+    const sanitizedTurn = DeepSeekParser.sanitizeLiveResponse(rawData, params.characters);
+    return {
+      rawTurn: sanitizedTurn,
+      diagnostics: rawData._diagnostics || {
+        requestId: params.requestId,
+        bookId: params.bookId,
+        provider: 'deepseek',
+        model: params.model,
+        realApiCalled: true,
+        apiStatus: res.status,
+        isMock: false,
+        isFallback: false,
+        isCached: false,
+        providerResponsePreview: (sanitizedTurn.dialogue || sanitizedTurn.narration || '').slice(0, 100),
+      },
+    };
   }
 
   /**
-   * Strictly validates returned asset IDs and applies sensible fallbacks
-   * so the visual novel game never breaks if an AI hallucinated or typo'd an asset.
+   * Resolves AI-returned scene & character IDs against the accessible library via canonical ID + aliases.
+   * CRITICAL: Never substitutes an unrelated background (e.g. Great Hall) for an uninitialized location,
+   * and never drops or replaces a missing character with another character's sprite.
    */
   public static resolveAndSanitizeTurn(
     rawTurn: any,
@@ -325,64 +424,111 @@ Never invent file names or URLs. Respond with valid JSON only:
   ): StoryTurn {
     const fallbackWarnings: string[] = [];
 
-    // 1. Resolve Background
-    let targetBgId = rawTurn?.backgroundId;
-    const bgExists = backgrounds.some((b) => b.id === targetBgId);
+    // 1. Resolve Background without unrelated substitution
+    const rawBgId = typeof rawTurn?.backgroundId === 'string' ? rawTurn.backgroundId.trim() : '';
+    const rawLocationName =
+      typeof rawTurn?.locationName === 'string'
+        ? rawTurn.locationName.trim()
+        : typeof rawTurn?.backgroundName === 'string'
+        ? rawTurn.backgroundName.trim()
+        : '';
+    const rawLocationDescription =
+      typeof rawTurn?.locationDescription === 'string'
+        ? rawTurn.locationDescription.trim()
+        : undefined;
 
-    if (!bgExists) {
-      const fallbackBgId = currentScene?.backgroundId || backgrounds[0]?.id || 'default_bg';
-      fallbackWarnings.push(
-        `AI requested backgroundId "${targetBgId || 'undefined'}" which is not in the library. Fallback used: "${fallbackBgId}".`
-      );
-      targetBgId = fallbackBgId;
+    let targetBgId = rawBgId;
+    let resolvedLocationName = rawLocationName;
+
+    if (!rawBgId && !rawLocationName) {
+      // Only continue in currentScene if AI did not specify any backgroundId or locationName
+      targetBgId = currentScene?.backgroundId || backgrounds[0]?.id || 'default_bg';
+      const curMatch = resolveBackgroundAsset(targetBgId, undefined, backgrounds);
+      if (curMatch) {
+        targetBgId = curMatch.id;
+        resolvedLocationName = curMatch.name;
+      }
+    } else {
+      const matchedBg = resolveBackgroundAsset(rawBgId, rawLocationName, backgrounds);
+      if (matchedBg) {
+        targetBgId = matchedBg.id;
+        resolvedLocationName = matchedBg.name;
+      } else {
+        // Keep the canonical missing scene slug & display name so the placeholder and prompt appear cleanly
+        const canonicalId = normalizeAssetSlug(rawBgId || rawLocationName);
+        targetBgId = canonicalId || rawBgId || 'unknown_location';
+        resolvedLocationName = rawLocationName || prettifyAssetName(targetBgId);
+      }
     }
 
-    // 2. Resolve Characters & Expressions
+    // 2. Resolve Characters & Expressions without dropping missing characters
     const sanitizedCharacters: {
       characterId: string;
+      characterName?: string;
       expression: string;
       position: 'left' | 'center' | 'right';
       isSpeaking?: boolean;
     }[] = [];
 
     const rawChars = Array.isArray(rawTurn?.characters) ? rawTurn.characters : [];
+    const seenCharKeys = new Set<string>();
 
     for (const charItem of rawChars) {
-      const targetCharId = charItem.characterId;
-      const matchedChar = characters.find((c) => c.id === targetCharId);
+      const rawCharId = typeof charItem?.characterId === 'string' ? charItem.characterId.trim() : '';
+      const rawCharName = typeof charItem?.characterName === 'string' ? charItem.characterName.trim() : '';
+      if (!rawCharId && !rawCharName) continue;
 
-      if (!matchedChar) {
-        fallbackWarnings.push(
-          `AI requested characterId "${targetCharId}" not found in registered characters. Omitted from stage.`
-        );
+      if (isNonSpriteSpeaker(rawCharId || rawCharName)) {
         continue;
       }
 
-      const availableExpressions = Object.keys(matchedChar.expressions);
-      let targetExpression = charItem.expression;
-
-      if (!availableExpressions.includes(targetExpression)) {
-        const fallbackExpr =
-          matchedChar.defaultExpression || availableExpressions[0] || 'neutral';
-        fallbackWarnings.push(
-          `AI requested expression "${targetExpression}" for character "${targetCharId}" (available: ${availableExpressions.join(', ')}). Fallback used: "${fallbackExpr}".`
-        );
-        targetExpression = fallbackExpr;
-      }
+      const matchedChar = resolveCharacterAsset(rawCharId, rawCharName, characters);
 
       let position: 'left' | 'center' | 'right' = 'center';
-      if (['left', 'center', 'right'].includes(charItem.position)) {
+      if (['left', 'center', 'right'].includes(charItem?.position)) {
         position = charItem.position;
-      } else {
-        position = matchedChar.defaultPosition || 'center';
+      } else if (matchedChar?.defaultPosition) {
+        position = matchedChar.defaultPosition;
       }
 
-      sanitizedCharacters.push({
-        characterId: targetCharId,
-        expression: targetExpression,
-        position,
-        isSpeaking: Boolean(charItem.isSpeaking ?? (rawTurn?.speaker === matchedChar.name)),
-      });
+      if (matchedChar) {
+        if (seenCharKeys.has(matchedChar.id)) continue;
+        seenCharKeys.add(matchedChar.id);
+
+        const availableExpressions = Object.keys(matchedChar.expressions);
+        let targetExpression = charItem.expression || matchedChar.defaultExpression || 'neutral';
+
+        if (availableExpressions.length > 0 && !availableExpressions.includes(targetExpression)) {
+          const fallbackExpr =
+            matchedChar.defaultExpression || availableExpressions[0] || 'neutral';
+          fallbackWarnings.push(
+            `Expression "${targetExpression}" not yet uploaded for "${matchedChar.name}". Showing "${fallbackExpr}".`
+          );
+          targetExpression = fallbackExpr;
+        }
+
+        sanitizedCharacters.push({
+          characterId: matchedChar.id,
+          characterName: matchedChar.name,
+          expression: targetExpression,
+          position,
+          isSpeaking: Boolean(charItem.isSpeaking ?? (rawTurn?.speaker === matchedChar.name)),
+        });
+      } else {
+        // Missing/uninitialized character: preserve on stage with silhouette & display name!
+        const canonicalCharId = normalizeAssetSlug(rawCharId || rawCharName);
+        if (!canonicalCharId || seenCharKeys.has(canonicalCharId)) continue;
+        seenCharKeys.add(canonicalCharId);
+
+        const displayName = rawCharName || prettifyAssetName(rawCharId);
+        sanitizedCharacters.push({
+          characterId: canonicalCharId,
+          characterName: displayName,
+          expression: charItem.expression || 'neutral',
+          position,
+          isSpeaking: Boolean(charItem.isSpeaking ?? (rawTurn?.speaker === displayName)),
+        });
+      }
     }
 
     // Ensure speaker name has a default and is free from metadata like ASSISTANT
@@ -391,7 +537,36 @@ Never invent file names or URLs. Respond with valid JSON only:
     if (invalidSpeakers.includes(rawSpeaker.toLowerCase())) {
       rawSpeaker = '';
     }
-    const speaker = rawSpeaker || (sanitizedCharacters[0] ? characters.find(c => c.id === sanitizedCharacters[0].characterId)?.name : 'Narrator') || 'Narrator';
+    const speaker =
+      rawSpeaker ||
+      sanitizedCharacters[0]?.characterName ||
+      (sanitizedCharacters[0]
+        ? characters.find((c) => c.id === sanitizedCharacters[0].characterId)?.name
+        : 'Narrator') ||
+      'Narrator';
+
+    // If an NPC speaker is named in speaker field and wasn't added in rawChars, add them to stage
+    if (speaker && !isNonSpriteSpeaker(speaker)) {
+      const matchedSpeakerChar = resolveCharacterAsset(speaker, speaker, characters);
+      const speakerSlug = matchedSpeakerChar?.id || normalizeAssetSlug(speaker);
+      if (speakerSlug && !seenCharKeys.has(speakerSlug)) {
+        seenCharKeys.add(speakerSlug);
+        const usedPositions = new Set(sanitizedCharacters.map((c) => c.position));
+        const chosenPos: 'left' | 'center' | 'right' = !usedPositions.has('center')
+          ? 'center'
+          : !usedPositions.has('right')
+          ? 'right'
+          : 'left';
+
+        sanitizedCharacters.push({
+          characterId: speakerSlug,
+          characterName: matchedSpeakerChar?.name || speaker,
+          expression: matchedSpeakerChar?.defaultExpression || 'neutral',
+          position: matchedSpeakerChar?.defaultPosition || chosenPos,
+          isSpeaking: true,
+        });
+      }
+    }
 
     // Extract and sanitize dialogue, ensuring no raw JSON or THINK blocks
     const cleanedText = DeepSeekParser.cleanProse(rawTurn?.dialogue || rawTurn?.content || '');
@@ -400,7 +575,7 @@ Never invent file names or URLs. Respond with valid JSON only:
     const dialogue = cleanDialogue.trim() || 'The corridor falls quiet as the tension lingers.';
     const narration = rawTurn?.narration ? DeepSeekParser.cleanProse(rawTurn.narration) : undefined;
 
-    // Sanitize choices
+    // Sanitize choices: only present when a meaningful decision point is reached
     let choices: StoryChoice[] = [];
     if (Array.isArray(rawTurn?.choices) && rawTurn.choices.length > 0) {
       choices = rawTurn.choices.map((c: any, index: number) => ({
@@ -410,20 +585,21 @@ Never invent file names or URLs. Respond with valid JSON only:
       }));
     } else if (extractedChoices.length > 0) {
       choices = extractedChoices;
-    } else {
-      choices = [
-        { id: 'choice_1', text: 'Respond cautiously' },
-        { id: 'choice_2', text: 'Press for answers' },
-      ];
     }
+
+    const isDecisionPoint = choices.length > 0;
 
     return {
       backgroundId: targetBgId,
+      locationName: resolvedLocationName || undefined,
+      locationDescription: rawLocationDescription,
       characters: sanitizedCharacters,
       speaker,
       dialogue,
       narration,
       choices,
+      segments: rawTurn?.segments,
+      isDecisionPoint,
       soundCue: rawTurn?.soundCue,
       fallbackWarnings: fallbackWarnings.length > 0 ? fallbackWarnings : undefined,
     };
