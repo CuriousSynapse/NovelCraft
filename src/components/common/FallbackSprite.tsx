@@ -5,6 +5,10 @@ interface FallbackSpriteProps {
   characterId: string;
   characterName?: string;
   expression: string;
+  subtitle?: string;
+  actionLabel?: string;
+  currentAge?: number | null;
+  appearanceAge?: number | null;
   onInitializeClick?: () => void;
 }
 
@@ -12,9 +16,18 @@ export const FallbackSprite: React.FC<FallbackSpriteProps> = ({
   characterId,
   characterName,
   expression,
+  subtitle,
+  actionLabel,
+  currentAge,
+  appearanceAge,
   onInitializeClick,
 }) => {
   const displayName = characterName || prettifyAssetName(characterId);
+  const statusText =
+    subtitle ||
+    (currentAge !== undefined && currentAge !== null
+      ? `Aged to ${currentAge} · Appearance not initialized`
+      : 'Sprite not initialized');
 
   return (
     <div className="w-48 sm:w-56 h-72 sm:h-80 relative flex flex-col items-center justify-end select-none">
@@ -35,14 +48,24 @@ export const FallbackSprite: React.FC<FallbackSpriteProps> = ({
           <p className="text-xs font-semibold text-slate-100 truncate" title={displayName}>
             {displayName}
           </p>
-          <div className="mt-1 flex items-center justify-center gap-1.5 text-[10px] text-slate-300">
+          <div className="mt-1 flex items-center justify-center gap-1.5 text-[10px] text-slate-300 flex-wrap">
             <span className="px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700 font-mono text-amber-300">
               {expression || 'neutral'}
             </span>
+            {currentAge !== undefined && currentAge !== null && (
+              <span className="px-1.5 py-0.5 rounded bg-indigo-950/90 border border-indigo-700/60 font-mono text-indigo-300">
+                Age {currentAge}
+              </span>
+            )}
           </div>
-          <p className="text-[10px] text-slate-400 mt-1.5">
-            Sprite not initialized
+          <p className="text-[10px] text-slate-400 mt-1.5 leading-snug">
+            {statusText}
           </p>
+          {appearanceAge !== undefined && appearanceAge !== null && currentAge !== appearanceAge && (
+            <p className="text-[9px] text-slate-500 mt-0.5">
+              Previous sprite: Age {appearanceAge}
+            </p>
+          )}
 
           {onInitializeClick && (
             <button
@@ -53,7 +76,7 @@ export const FallbackSprite: React.FC<FallbackSpriteProps> = ({
               }}
               className="mt-2.5 w-full px-2.5 py-1 rounded-md bg-indigo-500/85 hover:bg-indigo-400 text-white font-semibold text-[11px] shadow transition-colors cursor-pointer"
             >
-              Initialize Character
+              {actionLabel || 'Initialize Character'}
             </button>
           )}
         </div>

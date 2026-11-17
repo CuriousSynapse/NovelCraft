@@ -10,6 +10,7 @@ import {
   SceneConfig,
   GameBibleConfig,
   BookInitializationWorkflow,
+  SerializedCharacterExport,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
 import { StoryImporterService } from './storyImporter';
@@ -20,6 +21,11 @@ import {
   resolveCharacterAsset,
   normalizeAssetSlug,
 } from './assetMatcher';
+import {
+  serializeCharacterForExport,
+  deserializeCharacterFromImport,
+} from './characterAgeService';
+import { filterScenesForBook } from './scenePersistenceService';
 
 export interface CreateOptionAParams {
   title: string;
@@ -469,6 +475,9 @@ export class BookManagerService {
       characterIds: [...(sourceBook.characterIds || [])],
       backgroundIds: [...(sourceBook.backgroundIds || [])],
       sceneIds: [...(sourceBook.sceneIds || [])],
+      characterStagingDefaults: sourceBook.characterStagingDefaults
+        ? JSON.parse(JSON.stringify(sourceBook.characterStagingDefaults))
+        : undefined,
     };
 
     await repo.saveImportedStory(newStory);
@@ -519,29 +528,19 @@ export class BookManagerService {
       if (book.characterIds?.length) return book.characterIds.includes(c.id);
       return isCharacterAccessibleToBook(c, book);
     });
-    const packagedChars: (Omit<CharacterAsset, 'expressions'> & {
-      expressions: Record<string, any>;
-    })[] = [];
-
+    const packagedChars: SerializedCharacterExport[] = [];
     for (const char of relevantChars) {
-      const expressionsMap: Record<string, any> = {};
-      for (const [exprKey, exprData] of Object.entries(char.expressions)) {
-        const blob = await repo.getBlob(exprData.blobId);
-        if (blob) {
-          const base64Data = await blobToBase64Universal(blob);
-          const { blobId: _, ...exprMeta } = exprData;
-          expressionsMap[exprKey] = { ...exprMeta, base64Data };
-        }
-      }
-      const { expressions: _, ...charMeta } = char;
-      packagedChars.push({ ...charMeta, expressions: expressionsMap });
+      const serialized = await serializeCharacterForExport(
+        char,
+        repo,
+        blobToBase64Universal
+      );
+      packagedChars.push(serialized);
     }
 
-    // Gather scenes
+    // Gather scenes scoped to this book (preserving all customX/customY placements)
     const allScenes = await repo.getScenes();
-    const relevantScenes = allScenes.filter((s) =>
-      book.sceneIds?.length ? book.sceneIds.includes(s.id) : true
-    );
+    const relevantScenes = filterScenesForBook(allScenes, book);
 
     return {
       version: 1,
@@ -633,11 +632,10 @@ export class BookManagerService {
       }
     }
 
-    // Restore characters with deduplication & book scoping
+    // Restore characters with deduplication & book scoping (preserving ageAppearances & history)
     if (pkg.characters?.length) {
       for (const char of pkg.characters) {
         const matchedExisting = resolveCharacterAsset(char.id, char.name, existingChars);
-        const { expressions: _, ...charMeta } = char;
 
         if (
           matchedExisting &&
@@ -666,37 +664,59 @@ export class BookManagerService {
           : char.id;
         charIdMap[char.id] = targetCharId;
 
-        const expressions: Record<string, any> = {};
-        for (const [exprKey, exprData] of Object.entries(char.expressions)) {
-          const blobId = `char_${targetCharId}_${exprKey}_${timestamp}`;
-          const blob = base64ToBlobUniversal((exprData as any).base64Data);
-          await repo.saveBlob(blobId, blob);
-          const { base64Data: _, ...exprMeta } = exprData as any;
-          expressions[exprKey] = { ...exprMeta, blobId, updatedAt: timestamp };
-        }
-        await repo.saveCharacter({
-          ...charMeta,
-          id: targetCharId,
-          expressions,
-          bookId: charMeta.isShared ? undefined : bookId,
-          isShared: Boolean(charMeta.isShared),
-          initializationStatus: charMeta.initializationStatus || 'initialized',
-          createdAt: charMeta.createdAt || timestamp,
-          updatedAt: timestamp,
-        });
+        const restoredChar = await deserializeCharacterFromImport(
+          char,
+          targetCharId,
+          timestamp,
+          repo,
+          base64ToBlobUniversal,
+          {
+            bookId: char.isShared ? undefined : bookId,
+            isShared: Boolean(char.isShared),
+            initializationStatus: char.initializationStatus || 'initialized',
+            createdAt: char.createdAt || timestamp,
+          }
+        );
+        await repo.saveCharacter(restoredChar);
       }
     }
 
-    // Restore scenes if provided
+    // Restore scenes with book scoping & collision protection while preserving customX/customY
+    const sceneIdMap: Record<string, string> = {};
+    const existingScenes = await repo.getScenes();
     if (pkg.scenes?.length) {
       for (const scene of pkg.scenes) {
+        const existingScene = existingScenes.find((s) => s.id === scene.id);
+        const collidesWithOtherBook =
+          Boolean(existingScene) &&
+          ((existingScene?.bookId && existingScene.bookId !== bookId) || shouldRename);
+        const baseSceneSlug = normalizeAssetSlug(scene.sourceSceneId || scene.id) || scene.id;
+        const targetSceneId = collidesWithOtherBook
+          ? `${baseSceneSlug}_${normalizeAssetSlug(bookId).slice(-12)}`
+          : scene.id;
+        sceneIdMap[scene.id] = targetSceneId;
+
+        const remappedSceneOverrides = scene.characterOverrides
+          ? Object.fromEntries(
+              Object.entries(scene.characterOverrides).map(([k, v]) => {
+                const targetKey = normalizeAssetSlug(charIdMap[k] || k) || charIdMap[k] || k;
+                return [targetKey, { ...v }];
+              })
+            )
+          : undefined;
+
         await repo.saveScene({
           ...scene,
+          id: targetSceneId,
+          bookId,
           backgroundId: bgIdMap[scene.backgroundId] || scene.backgroundId,
           characters: (scene.characters || []).map((c) => ({
             ...c,
             characterId: charIdMap[c.characterId] || c.characterId,
           })),
+          ...(remappedSceneOverrides !== undefined
+            ? { characterOverrides: remappedSceneOverrides }
+            : {}),
           updatedAt: timestamp,
         });
       }
@@ -736,6 +756,24 @@ export class BookManagerService {
         (pkg.book.characterIds || []).map((id) => charIdMap[id] || id)
       )
     );
+    const nextSceneIds = Array.from(
+      new Set([
+        ...(pkg.book.sceneIds || []).map((id) => sceneIdMap[id] || id),
+        ...Object.values(sceneIdMap),
+      ])
+    );
+    const nextLastEditedSceneId = pkg.book.lastEditedSceneId
+      ? sceneIdMap[pkg.book.lastEditedSceneId] || pkg.book.lastEditedSceneId
+      : nextSceneIds[0];
+
+    const remappedStagingDefaults = pkg.book.characterStagingDefaults
+      ? Object.fromEntries(
+          Object.entries(pkg.book.characterStagingDefaults).map(([k, v]) => {
+            const targetKey = normalizeAssetSlug(charIdMap[k] || k) || charIdMap[k] || k;
+            return [targetKey, { ...v }];
+          })
+        )
+      : undefined;
 
     // Prepare restored book
     const restoredBook: BookRecord = {
@@ -745,6 +783,11 @@ export class BookManagerService {
       activeStoryId: storyId,
       backgroundIds: nextBackgroundIds,
       characterIds: nextCharacterIds,
+      sceneIds: nextSceneIds,
+      lastEditedSceneId: nextLastEditedSceneId,
+      ...(remappedStagingDefaults !== undefined
+        ? { characterStagingDefaults: remappedStagingDefaults }
+        : {}),
       createdAt: shouldRename ? timestamp : pkg.book.createdAt || timestamp,
       updatedAt: timestamp,
       lastPlayedAt: timestamp,

@@ -89,7 +89,18 @@ ${characterProfiles.map((cp: any) => `• ${cp.name}: ${cp.personality || ''} ${
 ${storySoFarSummary}` : '';
 
     // Section 4: Recent Conversation
-    const recentConvo = (history || []).slice(-10).map((h: any) => `${h.speaker || 'Narrator'}: ${h.dialogue}${h.narration ? ` *${h.narration}*` : ''}`).join('\n');
+    const recentConvo = (history || [])
+      .slice(-10)
+      .map((h: any) => {
+        const lines: string[] = [];
+        if (h.narration) lines.push(`[Narrative]: ${h.narration}`);
+        if (h.dialogue) {
+          lines.push(h.speaker && h.speaker !== 'Narrator' ? `${h.speaker}: "${h.dialogue}"` : h.dialogue);
+        }
+        return lines.join('\n');
+      })
+      .filter(Boolean)
+      .join('\n');
 
     // Section 5: Current Scene
     const currentSceneDesc = `=== CURRENT SCENE ===
@@ -167,6 +178,16 @@ ${currentSceneDesc}
 ${playerActionSection}
 
 Generate the next dramatic beat continuing seamlessly from the current scene while strictly respecting the Story Bible.
+
+NARRATIVE VS. SPOKEN DIALOGUE SEPARATION RULES (STRICT):
+- Put ALL environmental descriptions, character movements, actions, facial expressions, body language, internal thoughts, atmosphere, and scene transitions inside "narrative" (or per-line "narrative" if narration intervenes between two speakers).
+- NEVER include spoken character dialogue inside "narrative".
+- Put ONLY words spoken aloud by characters inside the "dialogue" array in chronological order. NEVER include action descriptions, narrative prose, or speaker prefixes ("Draco:") inside "text".
+- Do NOT repeat or duplicate narrative content inside "dialogue".
+- If NO character speaks aloud in this beat (pure narration or silent character action), set "dialogue": [] and set "isSpeaking": false for all characters in "characters".
+- If multiple characters speak in one response, include separate entries in "dialogue" in exact chronological order, and set "isSpeaking": true only for characters who actually speak.
+- Generate "choices" (when a decision point is reached) from the full context of both narrative and dialogue combined.
+
 Respond ONLY with valid JSON following this structure:
 {
   "backgroundId": "registered_or_new_snake_case_location_id",
@@ -181,9 +202,14 @@ Respond ONLY with valid JSON following this structure:
       "isSpeaking": true | false
     }
   ],
-  "speaker": "Character Name or Narrator",
-  "dialogue": "Rich narrative prose with spoken dialogue or thoughts. Multiple paragraphs are strongly encouraged for novel-style roleplay.",
-  "narration": "Atmospheric sensory description",
+  "narrative": "Third-person narration ONLY (empty string \"\" if none).",
+  "dialogue": [
+    {
+      "speaker": "Character Display Name",
+      "text": "Spoken words ONLY",
+      "narrative": "Optional narrative prose occurring immediately before this line (for interleaved narration between speakers)."
+    }
+  ],
   "choices": [
     { "text": "Choice 1 text", "promptHint": "Action hint" }
   ]
@@ -217,7 +243,14 @@ Respond ONLY with valid JSON following this structure:
             }
           }
 
-          if (parsed && (parsed.dialogue || parsed.speaker)) {
+          if (
+            parsed &&
+            (parsed.narrative !== undefined ||
+              parsed.narration !== undefined ||
+              parsed.dialogue !== undefined ||
+              parsed.blocks !== undefined ||
+              parsed.speaker)
+          ) {
             parsed._diagnostics = {
               requestId: req.body.requestId || `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
               provider: 'gemini',
@@ -458,6 +491,94 @@ Respond ONLY with valid JSON following this structure:
       return res.status(err?.status || 502).json({
         error: `AI image generation unavailable (${err?.message?.slice(0, 140) || 'API error'}). Upload an image file or select an existing library asset instead.`,
         unavailable: true,
+      });
+    }
+  });
+
+  // Fish Audio TTS Configuration Status
+  app.get('/api/tts/status', (_req: Request, res: Response) => {
+    const envKeyConfigured = Boolean(
+      process.env.FISH_AUDIO_API_KEY && process.env.FISH_AUDIO_API_KEY.trim().length > 0
+    );
+    return res.json({ envKeyConfigured });
+  });
+
+  // Fish Audio Text-to-Speech Proxy (avoids browser CORS issues and reads server FISH_AUDIO_API_KEY)
+  app.post('/api/tts/fish-audio', async (req: Request, res: Response) => {
+    try {
+      const { text, reference_id, format = 'mp3', apiKey, model } = req.body || {};
+
+      if (!text || typeof text !== 'string' || !text.trim()) {
+        return res.status(400).json({ error: 'Dialogue text is required for TTS generation.' });
+      }
+
+      const envKey = process.env.FISH_AUDIO_API_KEY?.trim();
+      const userKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+      const effectiveApiKey = userKey || envKey || '';
+
+      if (!effectiveApiKey) {
+        return res.status(401).json({
+          error:
+            'Not enough Fish Audio API credits (or invalid API key). Please check your Fish Audio balance or update your API key.',
+          isAuthOrCreditError: true,
+        });
+      }
+
+      const allowedModels = new Set(['s2-pro', 's2.1-pro-free']);
+      const effectiveModel =
+        typeof model === 'string' && allowedModels.has(model.trim())
+          ? model.trim()
+          : 's2-pro';
+
+      const upstreamRes = await fetch('https://api.fish.audio/v1/tts', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${effectiveApiKey}`,
+          'Content-Type': 'application/json',
+          model: effectiveModel,
+        },
+        body: JSON.stringify({
+          text: text.trim(),
+          reference_id: reference_id || '',
+          format: format || 'mp3',
+        }),
+      });
+
+      if (!upstreamRes.ok) {
+        const errText = await upstreamRes.text();
+        let parsedMessage = errText;
+        try {
+          const parsedJson = JSON.parse(errText);
+          parsedMessage = parsedJson?.message || parsedJson?.detail || parsedJson?.error || errText;
+        } catch {
+          // ignore non-JSON upstream error body
+        }
+
+        const isAuthOrCreditError =
+          upstreamRes.status === 401 ||
+          upstreamRes.status === 402 ||
+          upstreamRes.status === 429;
+
+        return res.status(upstreamRes.status).json({
+          error: isAuthOrCreditError
+            ? 'Not enough Fish Audio API credits (or invalid API key). Please check your Fish Audio balance or update your API key.'
+            : parsedMessage || `Fish Audio TTS request failed (HTTP ${upstreamRes.status}).`,
+          rawError: parsedMessage,
+          status: upstreamRes.status,
+          isAuthOrCreditError,
+        });
+      }
+
+      const audioBuffer = Buffer.from(await upstreamRes.arrayBuffer());
+      res.setHeader('Content-Type', upstreamRes.headers.get('content-type') || 'audio/mpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(audioBuffer);
+    } catch (err: any) {
+      console.error('[NovelCraft] Fish Audio TTS proxy exception:', err);
+      return res.status(502).json({
+        error:
+          'Unable to reach Fish Audio TTS service due to a network or CORS error. Please try again.',
+        rawError: err?.message || 'Upstream fetch failed',
       });
     }
   });

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   BackgroundAsset,
   CharacterAsset,
@@ -7,8 +7,20 @@ import {
 } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
 import { resolveCharacterAsset } from '../../services/assetMatcher';
+import {
+  resolveCharacterSpriteForStage,
+  ResolvedCharacterSprite,
+} from '../../services/characterAgeService';
 import { FallbackBackground } from '../common/FallbackBackground';
 import { FallbackSprite } from '../common/FallbackSprite';
+import {
+  getCharacterStageLayout,
+  resolveCanvasCoordinates,
+  clampStageCoordinate,
+  clampStageScale,
+} from '../../services/stagePositioning';
+
+export { getCharacterStageLayout };
 
 interface StageRendererProps {
   background?: BackgroundAsset | null;
@@ -22,9 +34,38 @@ interface StageRendererProps {
   selectedCharIndex?: number | null;
   aspectRatioClass?: string;
   showGrid?: boolean;
+  editable?: boolean;
+  onUpdateCharacterPlacement?: (
+    charIndex: number,
+    updates: Partial<SceneCharacterPlacement>
+  ) => void;
+  onInteractionEnd?: () => void;
+  onDeselect?: () => void;
   onInitializeBackground?: () => void;
   onInitializeCharacter?: (placement: SceneCharacterPlacement) => void;
 }
+
+type ActiveInteraction =
+  | {
+      mode: 'move';
+      charIndex: number;
+      startClientX: number;
+      startClientY: number;
+      startX: number;
+      startY: number;
+      stageWidth: number;
+      stageHeight: number;
+      didMove: boolean;
+    }
+  | {
+      mode: 'resize';
+      charIndex: number;
+      centerX: number;
+      centerY: number;
+      startDist: number;
+      startScale: number;
+      didResize: boolean;
+    };
 
 export const StageRenderer: React.FC<StageRendererProps> = ({
   background,
@@ -38,11 +79,27 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
   selectedCharIndex,
   aspectRatioClass = 'aspect-[16/9]',
   showGrid = false,
+  editable = false,
+  onUpdateCharacterPlacement,
+  onInteractionEnd,
+  onDeselect,
   onInitializeBackground,
   onInitializeCharacter,
 }) => {
   const [bgUrl, setBgUrl] = useState<string | null>(null);
   const [spriteUrls, setSpriteUrls] = useState<Record<string, string>>({});
+  const [activeInteractionIndex, setActiveInteractionIndex] = useState<number | null>(null);
+  const [liveHudText, setLiveHudText] = useState<string | null>(null);
+
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
+  const slotRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const interactionRef = useRef<ActiveInteraction | null>(null);
+  const suppressNextBackgroundClickRef = useRef(false);
+
+  const onUpdateRef = useRef(onUpdateCharacterPlacement);
+  onUpdateRef.current = onUpdateCharacterPlacement;
+  const onInteractionEndRef = useRef(onInteractionEnd);
+  onInteractionEndRef.current = onInteractionEnd;
 
   // Load background image URL
   useEffect(() => {
@@ -63,10 +120,10 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
 
   // Stable string key of character placements to avoid re-running on new array reference
   const characterKey = (characters || [])
-    .map((c) => `${c.characterId}_${c.characterName || ''}_${c.expression}`)
+    .map((c) => `${c.characterId}_${c.characterName || ''}_${c.expression}_${c.outfitId || ''}`)
     .join('|');
 
-  // Load character sprite URLs using canonical ID + alias matching
+  // Load character sprite URLs using age-based appearance resolution + alias matching
   useEffect(() => {
     let isMounted = true;
     const loadSprites = async () => {
@@ -79,15 +136,17 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
         );
         if (!charDef) continue;
 
-        const expr =
-          charDef.expressions[charPlacement.expression] ||
-          charDef.expressions[charDef.defaultExpression] ||
-          Object.values(charDef.expressions)[0];
+        const resolved: ResolvedCharacterSprite = resolveCharacterSpriteForStage(
+          charDef,
+          charPlacement.expression,
+          charPlacement.outfitId
+        );
 
-        if (expr?.blobId) {
-          const url = await assetRepository.getBlobUrl(expr.blobId);
+        if (resolved.status === 'resolved' && resolved.imageBlobId) {
+          const url = await assetRepository.getBlobUrl(resolved.imageBlobId);
           if (url) {
-            urls[`${charPlacement.characterId}_${charPlacement.expression}`] = url;
+            const key = `${charPlacement.characterId}_${charPlacement.expression}_${charPlacement.outfitId || ''}`;
+            urls[key] = url;
           }
         }
       }
@@ -109,7 +168,140 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     };
   }, [characterKey, allCharacters]);
 
-  // Determine lighting tint overlay
+  // Window-level pointer move/up listeners:
+  // - Move ONLY updates { x, y } canvas coordinates (scale is untouched)
+  // - Resize ONLY updates { scale } uniformly around sprite center (x, y are untouched)
+  useEffect(() => {
+    if (!editable) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const active = interactionRef.current;
+      if (!active) return;
+
+      if (active.mode === 'move') {
+        const dx = e.clientX - active.startClientX;
+        const dy = e.clientY - active.startClientY;
+        if (!active.didMove && Math.hypot(dx, dy) < 2) {
+          return;
+        }
+        active.didMove = true;
+        suppressNextBackgroundClickRef.current = true;
+
+        const nextX = clampStageCoordinate(active.startX + (dx / active.stageWidth) * 100);
+        const nextY = clampStageCoordinate(active.startY + (dy / active.stageHeight) * 100);
+
+        onUpdateRef.current?.(active.charIndex, {
+          position: 'custom',
+          coordinateVersion: 2,
+          x: nextX,
+          y: nextY,
+        });
+        setLiveHudText(`X: ${nextX.toFixed(0)}% · Y: ${nextY.toFixed(0)}%`);
+      } else if (active.mode === 'resize') {
+        const currentDist = Math.hypot(e.clientX - active.centerX, e.clientY - active.centerY);
+        const ratio = currentDist / active.startDist;
+        const nextScale = clampStageScale(active.startScale * ratio);
+        active.didResize = true;
+        suppressNextBackgroundClickRef.current = true;
+
+        onUpdateRef.current?.(active.charIndex, {
+          scale: nextScale,
+        });
+        setLiveHudText(`Scale: ${Math.round(nextScale * 100)}%`);
+      }
+    };
+
+    const finishInteraction = () => {
+      const active = interactionRef.current;
+      if (!active) return;
+      const shouldCommit =
+        (active.mode === 'move' && active.didMove) ||
+        (active.mode === 'resize' && active.didResize);
+
+      interactionRef.current = null;
+      setActiveInteractionIndex(null);
+      setLiveHudText(null);
+
+      if (shouldCommit) {
+        onInteractionEndRef.current?.();
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', finishInteraction);
+    window.addEventListener('pointercancel', finishInteraction);
+
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', finishInteraction);
+      window.removeEventListener('pointercancel', finishInteraction);
+    };
+  }, [editable]);
+
+  const handleSpritePointerDown = (
+    e: React.PointerEvent<HTMLDivElement>,
+    index: number,
+    placement: SceneCharacterPlacement
+  ) => {
+    if (!editable || e.button !== 0) return;
+    if ((e.target as HTMLElement)?.closest('[data-resize-handle="true"]')) {
+      return;
+    }
+
+    e.stopPropagation();
+    e.preventDefault();
+    interactiveSelect?.(index);
+
+    const stageEl = stageContainerRef.current;
+    if (!stageEl) return;
+
+    const stageRect = stageEl.getBoundingClientRect();
+    const { x: startX, y: startY } = resolveCanvasCoordinates(placement);
+
+    interactionRef.current = {
+      mode: 'move',
+      charIndex: index,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startX,
+      startY,
+      stageWidth: Math.max(100, stageRect.width),
+      stageHeight: Math.max(100, stageRect.height),
+      didMove: false,
+    };
+    setActiveInteractionIndex(index);
+  };
+
+  const handleResizePointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    index: number,
+    placement: SceneCharacterPlacement
+  ) => {
+    if (!editable || e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    interactiveSelect?.(index);
+
+    const slotEl = slotRefs.current[index];
+    if (!slotEl) return;
+
+    const rect = slotEl.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const startDist = Math.max(16, Math.hypot(e.clientX - centerX, e.clientY - centerY));
+
+    interactionRef.current = {
+      mode: 'resize',
+      charIndex: index,
+      centerX,
+      centerY,
+      startDist,
+      startScale: clampStageScale(placement.scale ?? 1.0),
+      didResize: false,
+    };
+    setActiveInteractionIndex(index);
+  };
+
   const getLightingOverlay = () => {
     switch (lighting) {
       case 'night':
@@ -126,30 +318,23 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     }
   };
 
-  // Convert placement position to X percentage
-  const getPositionX = (placement: SceneCharacterPlacement): number => {
-    if (placement.position === 'custom' && placement.customX !== undefined) {
-      return placement.customX;
-    }
-    switch (placement.position) {
-      case 'left':
-        return 22;
-      case 'right':
-        return 78;
-      case 'center':
-      default:
-        return 50;
-    }
-  };
-
   return (
     <div
-      className={`relative w-full ${aspectRatioClass} overflow-hidden rounded-xl bg-slate-950 select-none shadow-2xl border border-slate-800/80 group`}
+      ref={stageContainerRef}
+      onClick={() => {
+        if (!editable) return;
+        if (suppressNextBackgroundClickRef.current) {
+          suppressNextBackgroundClickRef.current = false;
+          return;
+        }
+        onDeselect?.();
+      }}
+      className={`relative isolate w-full ${aspectRatioClass} overflow-hidden rounded-xl bg-slate-950 select-none shadow-2xl border border-slate-800/80 group`}
     >
-      {/* 1. Background Layer (never substitutes unrelated location when missing) */}
+      {/* Layer 1 (z-0): Background Image Layer */}
       {bgUrl ? (
         <div
-          className="absolute inset-0 w-full h-full transition-transform duration-700 ease-out"
+          className="absolute inset-0 z-0 w-full h-full transition-transform duration-700 ease-out"
           style={{
             backgroundImage: `url(${bgUrl})`,
             backgroundPosition: `${background?.focalPoint?.x ?? 50}% ${background?.focalPoint?.y ?? 50}%`,
@@ -165,20 +350,24 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
           }}
         />
       ) : (
-        <FallbackBackground
-          id={backgroundId || background?.id}
-          name={locationName || background?.name}
-          description={locationDescription || background?.description}
-          onInitializeClick={onInitializeBackground}
-        />
+        <div className="absolute inset-0 z-0">
+          <FallbackBackground
+            id={backgroundId || background?.id}
+            name={locationName || background?.name}
+            description={locationDescription || background?.description}
+            onInitializeClick={onInitializeBackground}
+          />
+        </div>
       )}
 
-      {/* 2. Lighting Mood Overlay */}
-      <div className={`absolute inset-0 pointer-events-none transition-colors duration-500 ${getLightingOverlay()}`} />
+      {/* Layer 2 (z-[5]): Lighting & Atmosphere Overlay */}
+      <div
+        className={`absolute inset-0 z-[5] pointer-events-none transition-colors duration-500 ${getLightingOverlay()}`}
+      />
 
-      {/* 3. Composition Grid (when enabled in editor) */}
+      {/* Composition Grid (Editor only, behind sprites or light overlay) */}
       {showGrid && (
-        <div className="absolute inset-0 pointer-events-none border border-cyan-500/20 grid grid-cols-3 grid-rows-3 z-10">
+        <div className="absolute inset-0 z-[8] pointer-events-none border border-cyan-500/20 grid grid-cols-3 grid-rows-3">
           <div className="border-r border-b border-cyan-500/20" />
           <div className="border-r border-b border-cyan-500/20" />
           <div className="border-b border-cyan-500/20" />
@@ -191,52 +380,84 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
         </div>
       )}
 
-      {/* 4. Character Sprites Layer */}
-      <div className="absolute inset-0 pointer-events-none">
+      {/* Live drag / resize HUD badge in top-right when manipulating canvas (Editor only) */}
+      {editable && liveHudText && (
+        <div className="absolute top-3 right-3 z-30 pointer-events-none px-2.5 py-1 rounded-md bg-slate-950/90 border border-amber-400/70 text-[11px] font-mono font-semibold text-amber-300 shadow-lg">
+          {liveHudText}
+        </div>
+      )}
+
+      {/* Layer 3 (z-10 isolated layer): Character Sprites */}
+      <div className="absolute inset-0 z-10 pointer-events-none">
         {characters.map((placement, index) => {
           const charDef = resolveCharacterAsset(
             placement.characterId,
             placement.characterName,
             allCharacters
           );
-          const posX = getPositionX(placement);
-          const scale = (placement.scale ?? 1.0) * (charDef?.defaultScale ?? 1.0);
-          const yOffset = placement.yOffset ?? 0;
-          const spriteKey = `${placement.characterId}_${placement.expression}`;
+          const scale = clampStageScale(placement.scale ?? 1.0);
+          const stageLayout = getCharacterStageLayout(placement, scale);
+          const spriteKey = `${placement.characterId}_${placement.expression}_${placement.outfitId || ''}`;
           const spriteUrl = spriteUrls[spriteKey];
+          const resolvedAgeInfo = resolveCharacterSpriteForStage(
+            charDef,
+            placement.expression,
+            placement.outfitId
+          );
           const isSelected = selectedCharIndex === index;
           const isSpeaking = placement.isSpeaking;
+          const isActivelyInteracting = activeInteractionIndex === index;
+          const isFlipped = Boolean(placement.flipped);
           const displayName = charDef?.name || placement.characterName || placement.characterId;
+
+          const isMissingAgedSprite =
+            Boolean(charDef) &&
+            resolvedAgeInfo.status === 'silhouette' &&
+            resolvedAgeInfo.targetCurrentAge !== null;
+
+          const handleInverseScale = scale > 0.2 ? 1 / scale : 1;
 
           return (
             <div
               key={`${placement.characterId}-${index}`}
+              ref={(el) => {
+                slotRefs.current[index] = el;
+              }}
+              onPointerDown={(e) => handleSpritePointerDown(e, index, placement)}
               onClick={(e) => {
                 if (interactiveSelect) {
                   e.stopPropagation();
                   interactiveSelect(index);
                 }
               }}
-              className={`absolute bottom-0 h-[78%] flex items-end justify-center transition-all duration-300 ease-out origin-bottom pointer-events-auto cursor-pointer ${
-                isSelected ? 'ring-2 ring-amber-400 ring-offset-2 ring-offset-black/50 rounded-lg' : ''
+              data-char-id={placement.characterId}
+              data-char-scale={scale}
+              className={`absolute ${stageLayout.positionClasses} ${
+                isActivelyInteracting ? 'transition-none' : 'transition-all duration-300 ease-out'
+              } pointer-events-auto ${editable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} ${
+                editable && isSelected
+                  ? 'ring-2 ring-amber-400 bg-amber-400/[0.03]'
+                  : isSelected
+                  ? 'ring-2 ring-amber-400 ring-offset-2 ring-offset-black/50 rounded-lg'
+                  : editable
+                  ? 'hover:ring-1 hover:ring-amber-300/60'
+                  : ''
               }`}
               style={{
-                left: `${posX}%`,
-                transform: `translateX(-50%) translateY(${yOffset}%) scale(${scale}) ${
-                  placement.flipped ? 'scaleX(-1)' : ''
-                }`,
-                zIndex: isSpeaking ? 30 : 20 + index,
+                ...stageLayout.transformStyle,
+                zIndex: isSpeaking ? 20 + index : 10 + index,
                 filter: isSpeaking
                   ? 'drop-shadow(0 0 16px rgba(251, 191, 36, 0.4))'
                   : 'drop-shadow(0 10px 20px rgba(0, 0, 0, 0.6))',
                 opacity: isSpeaking ? 1 : 0.92,
+                touchAction: editable ? 'none' : undefined,
               }}
             >
-              {charDef && spriteUrl ? (
+              {charDef && spriteUrl && resolvedAgeInfo.status === 'resolved' ? (
                 <img
                   src={spriteUrl}
-                  alt={`${displayName} - ${placement.expression}`}
-                  className="max-h-full w-auto object-contain select-none pointer-events-none drop-shadow-xl"
+                  alt={`${displayName} - ${resolvedAgeInfo.expressionUsed || placement.expression}`}
+                  className="h-full max-h-full w-auto object-contain select-none pointer-events-none drop-shadow-xl"
                   draggable={false}
                 />
               ) : (
@@ -244,6 +465,9 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                   characterId={placement.characterId}
                   characterName={displayName}
                   expression={placement.expression}
+                  currentAge={resolvedAgeInfo.targetCurrentAge}
+                  appearanceAge={resolvedAgeInfo.displayAppearanceAge}
+                  actionLabel={isMissingAgedSprite ? 'Initialize New Appearance' : 'Initialize Character'}
                   onInitializeClick={
                     onInitializeCharacter
                       ? () => onInitializeCharacter(placement)
@@ -252,24 +476,99 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                 />
               )}
 
+              {/* Photoshop-Style Corner Resize Handles on Selected Sprite (Editor only) */}
+              {editable && isSelected && (
+                <>
+                  <button
+                    type="button"
+                    data-resize-handle="true"
+                    aria-label={`Resize ${displayName} top-left`}
+                    onPointerDown={(e) => handleResizePointerDown(e, index, placement)}
+                    onClick={(e) => e.stopPropagation()}
+                    className={`absolute -top-2 -left-2 w-4 h-4 bg-white border-2 border-amber-500 rounded-[3px] shadow-md z-30 ${
+                      isFlipped ? 'cursor-nesw-resize' : 'cursor-nwse-resize'
+                    }`}
+                    style={{
+                      transform: `scale(${handleInverseScale})`,
+                      transformOrigin: 'center',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-resize-handle="true"
+                    aria-label={`Resize ${displayName} top-right`}
+                    onPointerDown={(e) => handleResizePointerDown(e, index, placement)}
+                    onClick={(e) => e.stopPropagation()}
+                    className={`absolute -top-2 -right-2 w-4 h-4 bg-white border-2 border-amber-500 rounded-[3px] shadow-md z-30 ${
+                      isFlipped ? 'cursor-nwse-resize' : 'cursor-nesw-resize'
+                    }`}
+                    style={{
+                      transform: `scale(${handleInverseScale})`,
+                      transformOrigin: 'center',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-resize-handle="true"
+                    aria-label={`Resize ${displayName} bottom-left`}
+                    onPointerDown={(e) => handleResizePointerDown(e, index, placement)}
+                    onClick={(e) => e.stopPropagation()}
+                    className={`absolute -bottom-2 -left-2 w-4 h-4 bg-white border-2 border-amber-500 rounded-[3px] shadow-md z-30 ${
+                      isFlipped ? 'cursor-nwse-resize' : 'cursor-nesw-resize'
+                    }`}
+                    style={{
+                      transform: `scale(${handleInverseScale})`,
+                      transformOrigin: 'center',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-resize-handle="true"
+                    aria-label={`Resize ${displayName} bottom-right`}
+                    onPointerDown={(e) => handleResizePointerDown(e, index, placement)}
+                    onClick={(e) => e.stopPropagation()}
+                    className={`absolute -bottom-2 -right-2 w-4 h-4 bg-white border-2 border-amber-500 rounded-[3px] shadow-md z-30 ${
+                      isFlipped ? 'cursor-nesw-resize' : 'cursor-nwse-resize'
+                    }`}
+                    style={{
+                      transform: `scale(${handleInverseScale})`,
+                      transformOrigin: 'center',
+                    }}
+                  />
+                </>
+              )}
+
               {/* Name & Expression Tag on hover or select */}
               <div
-                className={`absolute bottom-2 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-full bg-black/80 backdrop-blur-md border border-slate-700 text-[10px] whitespace-nowrap text-slate-200 pointer-events-none transition-opacity ${
+                className={`absolute bottom-2 left-1/2 px-2.5 py-0.5 rounded-full bg-black/80 backdrop-blur-md border border-slate-700 text-[10px] whitespace-nowrap text-slate-200 pointer-events-none transition-opacity ${
                   isSelected || showGrid ? 'opacity-100' : 'opacity-0 group-hover:opacity-80'
                 }`}
-                style={{ transform: placement.flipped ? 'translateX(-50%) scaleX(-1)' : 'translateX(-50%)' }}
+                style={{
+                  transform: isFlipped
+                    ? `translateX(-50%) scaleX(-1) scale(${handleInverseScale})`
+                    : `translateX(-50%) scale(${handleInverseScale})`,
+                  transformOrigin: 'bottom center',
+                }}
               >
                 <span className="font-semibold text-amber-300">{displayName}</span>
+                {resolvedAgeInfo.displayAppearanceAge !== null && (
+                  <>
+                    <span className="mx-1 text-slate-500">·</span>
+                    <span className="text-indigo-300">Age {resolvedAgeInfo.displayAppearanceAge}</span>
+                  </>
+                )}
                 <span className="mx-1 text-slate-500">·</span>
-                <span className="text-slate-300">{placement.expression}</span>
+                <span className="text-slate-300">
+                  {resolvedAgeInfo.expressionUsed || placement.expression}
+                </span>
               </div>
             </div>
           );
         })}
       </div>
 
-      {/* 5. Subtle Vignette Border */}
-      <div className="absolute inset-0 pointer-events-none shadow-[inset_0_0_80px_rgba(0,0,0,0.6)]" />
+      {/* Layer 4 (z-[25]): Subtle Vignette Foreground Tint */}
+      <div className="absolute inset-0 z-[25] pointer-events-none shadow-[inset_0_0_80px_rgba(0,0,0,0.6)]" />
     </div>
   );
 };

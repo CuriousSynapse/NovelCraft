@@ -23,6 +23,8 @@ import {
   filterBackgroundsForBook,
   filterCharactersForBook,
 } from './services/assetMatcher';
+import { filterScenesForBook } from './services/scenePersistenceService';
+import { migrateLegacyStagingData } from './services/characterStagingService';
 
 export default function App() {
   // Navigation: My Library is the default starting screen
@@ -31,6 +33,7 @@ export default function App() {
   const [characters, setCharacters] = useState<CharacterAsset[]>([]);
   const [savedScenes, setSavedScenes] = useState<SceneConfig[]>([]);
   const [currentSceneForPlay, setCurrentSceneForPlay] = useState<SceneConfig | null>(null);
+  const [playSceneTrigger, setPlaySceneTrigger] = useState<number>(0);
   const [sceneForEditor, setSceneForEditor] = useState<SceneConfig | null>(null);
 
   // Books & Active Story
@@ -89,6 +92,19 @@ export default function App() {
       setBooks(allBooks);
       setStoragePercent(estimate.percent);
 
+      // Clear stale background references on active play/editor scene configs if deleted
+      const validBgIds = new Set(bgs.map((b) => b.id));
+      setCurrentSceneForPlay((prev) =>
+        prev && prev.backgroundId && !validBgIds.has(prev.backgroundId)
+          ? { ...prev, backgroundId: '' }
+          : prev
+      );
+      setSceneForEditor((prev) =>
+        prev && prev.backgroundId && !validBgIds.has(prev.backgroundId)
+          ? { ...prev, backgroundId: '' }
+          : prev
+      );
+
       if (aiSettings) {
         setAiConfig(aiSettings);
       }
@@ -118,6 +134,7 @@ export default function App() {
             ...prev,
             ...resolvedBook.aiConfiguration,
             deepseekApiKey: resolvedBook.aiConfiguration?.deepseekApiKey || prev.deepseekApiKey,
+            fishAudioApiKey: resolvedBook.aiConfiguration?.fishAudioApiKey || prev.fishAudioApiKey,
           }));
         }
       } else if (storedActiveStoryId) {
@@ -144,6 +161,9 @@ export default function App() {
 
         // 3. Migrate and integrate existing story transcripts into unified sources
         await assetRepository.migrateToUnifiedBookSources();
+
+        // 4. Safe idempotent migration for legacy character staging -> global defaults & sparse scene overrides
+        await migrateLegacyStagingData();
 
         if (isMounted) {
           await reloadData();
@@ -205,6 +225,8 @@ export default function App() {
 
       setActiveBook(updatedBook);
       setActiveStory(linkedStory);
+      setSceneForEditor(null);
+      setCurrentSceneForPlay(null);
 
       // 6. Sync independent AI configuration if present
       if (targetBook.aiConfiguration) {
@@ -212,6 +234,7 @@ export default function App() {
           ...prev,
           ...targetBook.aiConfiguration,
           deepseekApiKey: targetBook.aiConfiguration?.deepseekApiKey || prev.deepseekApiKey,
+          fishAudioApiKey: targetBook.aiConfiguration?.fishAudioApiKey || prev.fishAudioApiKey,
         }));
       }
 
@@ -262,10 +285,37 @@ export default function App() {
     }
   };
 
-  // Switch to Play with a specific scene
-  const handlePlayScene = (scene: SceneConfig) => {
-    setCurrentSceneForPlay(scene);
+  // Switch to Play with a specific scene (also stores scene pointer in continuationPoint for refresh persistence)
+  const handlePlayScene = async (scene: SceneConfig) => {
+    const resolvedLatest =
+      savedScenes.find((s) => s.id === scene.id) ||
+      (scene.sourceSceneId
+        ? savedScenes.find((s) => s.sourceSceneId === scene.sourceSceneId)
+        : undefined) ||
+      scene;
+
+    setCurrentSceneForPlay(resolvedLatest);
+    setPlaySceneTrigger((prev) => prev + 1);
     setActiveView('play');
+
+    if (activeStory) {
+      const updatedStory: ImportedStoryRecord = {
+        ...activeStory,
+        continuationPoint: {
+          ...activeStory.continuationPoint,
+          sceneId: resolvedLatest.id,
+          backgroundId: resolvedLatest.backgroundId || activeStory.continuationPoint.backgroundId,
+          lighting: resolvedLatest.lighting ?? activeStory.continuationPoint.lighting,
+          characters: (resolvedLatest.characters || []).map((c) => ({ ...c })),
+        },
+        updatedAt: Math.max(Date.now(), resolvedLatest.updatedAt || 0),
+      };
+      setActiveStory(updatedStory);
+      setImportedStories((prev) =>
+        prev.map((s) => (s.id === updatedStory.id ? updatedStory : s))
+      );
+      await assetRepository.saveImportedStory(updatedStory);
+    }
   };
 
   // Switch to Scene Editor with a chosen background or character
@@ -393,6 +443,63 @@ export default function App() {
     await assetRepository.saveBook(updatedBook);
   };
 
+  // Sync saved/auto-saved scene into App state immediately without forcing a full reload
+  const handleSceneSaved = useCallback(
+    (savedScene: SceneConfig, updatedBook?: BookRecord | null) => {
+      setSavedScenes((prev) => {
+        const exists = prev.some((s) => s.id === savedScene.id);
+        if (exists) {
+          return prev.map((s) => (s.id === savedScene.id ? savedScene : s));
+        }
+        return [savedScene, ...prev];
+      });
+      setSceneForEditor((prev) => {
+        if (!prev) return savedScene;
+        if (
+          prev.id === savedScene.id ||
+          (savedScene.sourceSceneId && prev.id === savedScene.sourceSceneId)
+        ) {
+          return savedScene;
+        }
+        return prev;
+      });
+      setCurrentSceneForPlay((prev) =>
+        prev &&
+        (prev.id === savedScene.id ||
+          (savedScene.sourceSceneId && prev.id === savedScene.sourceSceneId))
+          ? savedScene
+          : prev
+      );
+      if (updatedBook) {
+        setActiveBook((prev) => (prev && prev.id === updatedBook.id ? updatedBook : prev));
+        setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+      }
+    },
+    []
+  );
+
+  const handleSceneDeleted = useCallback(
+    (deletedId: string, updatedBook?: BookRecord | null) => {
+      setSavedScenes((prev) => prev.filter((s) => s.id !== deletedId));
+      setSceneForEditor((prev) => (prev?.id === deletedId ? null : prev));
+      setCurrentSceneForPlay((prev) => (prev?.id === deletedId ? null : prev));
+      if (updatedBook) {
+        setActiveBook((prev) => (prev && prev.id === updatedBook.id ? updatedBook : prev));
+        setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+      }
+    },
+    []
+  );
+
+  const handleBookUpdatedFromEditor = useCallback((updatedBook: BookRecord) => {
+    setActiveBook((prev) => (prev && prev.id === updatedBook.id ? updatedBook : prev));
+    setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+  }, []);
+
+  const handleCharacterUpdatedFromEditor = useCallback((updatedChar: CharacterAsset) => {
+    setCharacters((prev) => prev.map((c) => (c.id === updatedChar.id ? updatedChar : c)));
+  }, []);
+
   const bookScopedBackgrounds = React.useMemo(
     () => filterBackgroundsForBook(backgrounds, activeBook),
     [backgrounds, activeBook]
@@ -401,6 +508,11 @@ export default function App() {
   const bookScopedCharacters = React.useMemo(
     () => filterCharactersForBook(characters, activeBook),
     [characters, activeBook]
+  );
+
+  const bookScopedScenes = React.useMemo(
+    () => filterScenesForBook(savedScenes, activeBook),
+    [savedScenes, activeBook]
   );
 
   if (!isInitialized) {
@@ -468,7 +580,9 @@ export default function App() {
             characters={bookScopedCharacters}
             allLibraryBackgrounds={backgrounds}
             allLibraryCharacters={characters}
+            savedScenes={bookScopedScenes}
             initialScene={currentSceneForPlay}
+            playSceneTrigger={playSceneTrigger}
             activeStory={activeStory}
             activeBook={activeBook}
             onUpdateActiveStory={handleUpdateActiveStory}
@@ -491,8 +605,13 @@ export default function App() {
           <SceneEditor
             backgrounds={backgrounds}
             characters={characters}
-            savedScenes={savedScenes}
+            savedScenes={bookScopedScenes}
+            activeBook={activeBook}
             onRefreshScenes={reloadData}
+            onSceneSaved={handleSceneSaved}
+            onSceneDeleted={handleSceneDeleted}
+            onBookUpdated={handleBookUpdatedFromEditor}
+            onCharacterUpdated={handleCharacterUpdatedFromEditor}
             onPlayScene={handlePlayScene}
             initialScene={sceneForEditor}
           />

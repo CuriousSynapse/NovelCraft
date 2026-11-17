@@ -1,12 +1,14 @@
 import {
   BackgroundAsset,
   CharacterAsset,
+  CharacterPosition,
   StoryTurn,
   AiProviderConfig,
   SceneConfig,
   StoryChoice,
   AiRequestDiagnostics,
   NarrativeMode,
+  SceneCharacterPlacement,
 } from '../types/vn';
 import { DeepSeekParser } from './deepseekParser';
 import {
@@ -76,7 +78,13 @@ export class AiOrchestrator {
 
     const safeRecentHistoryExcerpt = (history || [])
       .slice(-4)
-      .map((h) => `${h.speaker}: ${h.dialogue.slice(0, 100)}`)
+      .map((h) => {
+        const parts: string[] = [];
+        if (h.narration) parts.push(`[Narrative]: ${h.narration.slice(0, 80)}`);
+        if (h.dialogue) parts.push(`${h.speaker ? `${h.speaker}: ` : ''}${h.dialogue.slice(0, 100)}`);
+        return parts.join('\n');
+      })
+      .filter(Boolean)
       .join('\n');
 
     const promptPreview = [
@@ -231,6 +239,14 @@ export class AiOrchestrator {
     }
 
     const rawData = await res.json();
+    const previewSource =
+      typeof rawData.narrative === 'string' && rawData.narrative
+        ? rawData.narrative
+        : Array.isArray(rawData.dialogue) && rawData.dialogue[0]?.text
+        ? `${rawData.dialogue[0].speaker || ''}: ${rawData.dialogue[0].text}`
+        : typeof rawData.dialogue === 'string'
+        ? rawData.dialogue
+        : rawData.content || '';
     return {
       rawTurn: rawData,
       diagnostics: rawData._diagnostics || {
@@ -243,7 +259,7 @@ export class AiOrchestrator {
         isMock: false,
         isFallback: false,
         isCached: false,
-        providerResponsePreview: (rawData.dialogue || rawData.content || '').slice(0, 100),
+        providerResponsePreview: String(previewSource).slice(0, 100),
       },
     };
   }
@@ -321,17 +337,33 @@ SCENE & CHARACTER ASSET RULES:
 - HOWEVER, NEVER restrict or alter the narrative to fit existing assets! If characters travel to or are in a NEW location not in Registered Backgrounds (e.g. King's Cross Station, a train compartment, a street cafe, etc.), output a descriptive snake_case "backgroundId" (e.g. "kings_cross_station"), plus "locationName" (e.g. "King's Cross Station") and a brief "locationDescription".
 - If a speaking or present character matches one of the Registered Characters above, use their exact "characterId" and one of their listed expressions.
 - If a NEW character appears or speaks who is NOT yet in Registered Characters, STILL include them in "characters" using a descriptive snake_case "characterId" (e.g. "luna_lovegood"), their display "characterName" (e.g. "Luna Lovegood"), "expression" (e.g. "neutral"), "position", and "isSpeaking".
-- Position must be "left", "center", or "right". Never invent image file paths or URLs. Respond with valid JSON only:
+- Position must be "left", "center", or "right". Never invent image file paths or URLs.
+
+NARRATIVE VS. SPOKEN DIALOGUE SEPARATION RULES (STRICT):
+- Put ALL environmental descriptions, character movements, actions, facial expressions, body language, internal thoughts, atmosphere, and scene transitions inside "narrative" (or per-line "narrative" if narration intervenes between two speakers).
+- NEVER include spoken character dialogue inside "narrative".
+- Put ONLY words spoken aloud by characters inside the "dialogue" array in chronological order. NEVER include action descriptions, narrative prose, or speaker prefixes ("Draco:") inside "text".
+- Do NOT repeat or duplicate narrative content inside "dialogue".
+- If NO character speaks aloud in this beat (pure narration or silent character action), set "dialogue": [] and set "isSpeaking": false for all characters in "characters".
+- If multiple characters speak in one response, include separate entries in "dialogue" in exact chronological order, and set "isSpeaking": true only for characters who actually speak.
+- Generate "choices" (when a decision point is reached) from the full context of both narrative and dialogue combined.
+
+Respond with valid JSON ONLY:
 {
   "backgroundId": "...",
   "locationName": "Human-readable Location Name",
   "locationDescription": "Brief visual summary of this location",
   "characters": [
-    { "characterId": "...", "characterName": "...", "expression": "...", "position": "left" | "center" | "right", "isSpeaking": true }
+    { "characterId": "...", "characterName": "...", "expression": "...", "position": "left" | "center" | "right", "isSpeaking": true | false }
   ],
-  "speaker": "...",
-  "dialogue": "...",
-  "narration": "...",
+  "narrative": "Third-person narration ONLY (empty string \"\" if none).",
+  "dialogue": [
+    {
+      "speaker": "Character Display Name",
+      "text": "Spoken words ONLY",
+      "narrative": "Optional narrative prose occurring immediately before this line (for interleaved narration between speakers)."
+    }
+  ],
   "choices": [ { "text": "...", "promptHint": "..." } ]
 }`;
 
@@ -355,7 +387,20 @@ SCENE & CHARACTER ASSET RULES:
       ? `=== 3. STORY SO FAR ===\n${params.storySoFarSummary}\n\n`
       : '';
 
-    const recentConversationSection = `=== 4. RECENT CONVERSATION ===\n${params.history.slice(-10).map((h) => `${h.speaker}: ${h.dialogue}${h.narration ? ` *${h.narration}*` : ''}`).join('\n') || 'Starting conversation.'}\n\n`;
+    const recentConversationSection = `=== 4. RECENT CONVERSATION ===\n${
+      params.history
+        .slice(-10)
+        .map((h) => {
+          const lines: string[] = [];
+          if (h.narration) lines.push(`[Narrative]: ${h.narration}`);
+          if (h.dialogue) {
+            lines.push(h.speaker && h.speaker !== 'Narrator' ? `${h.speaker}: "${h.dialogue}"` : h.dialogue);
+          }
+          return lines.join('\n');
+        })
+        .filter(Boolean)
+        .join('\n') || 'Starting conversation.'
+    }\n\n`;
 
     const currentSceneSection = `=== 5. CURRENT SCENE ===\nLocation: "${params.currentScene?.backgroundId || 'none'}"\nCharacters: ${JSON.stringify(params.currentScene?.characters || [])}\n\n`;
 
@@ -417,12 +462,28 @@ SCENE & CHARACTER ASSET RULES:
    * and never drops or replaces a missing character with another character's sprite.
    */
   public static resolveAndSanitizeTurn(
-    rawTurn: any,
+    rawTurnInput: any,
     backgrounds: BackgroundAsset[],
     characters: CharacterAsset[],
     currentScene?: SceneConfig | null
   ): StoryTurn {
     const fallbackWarnings: string[] = [];
+
+    // Normalize structured schema ({ narrative, dialogue: [...] }, { blocks: [...] }, etc.)
+    // when rawTurnInput has not yet gone through sanitizeLiveResponse (e.g. Gemini API or direct calls)
+    const needsStructuredNormalization =
+      rawTurnInput &&
+      typeof rawTurnInput === 'object' &&
+      (Array.isArray(rawTurnInput.dialogue) ||
+        Array.isArray(rawTurnInput.blocks) ||
+        typeof rawTurnInput.narrative === 'string');
+
+    const rawTurn = needsStructuredNormalization
+      ? {
+          ...rawTurnInput,
+          ...DeepSeekParser.sanitizeLiveResponse(rawTurnInput, characters),
+        }
+      : rawTurnInput;
 
     // 1. Resolve Background without unrelated substitution
     const rawBgId = typeof rawTurn?.backgroundId === 'string' ? rawTurn.backgroundId.trim() : '';
@@ -461,17 +522,95 @@ SCENE & CHARACTER ASSET RULES:
       }
     }
 
+    // Extract clean spoken dialogue, narration, and multi-beat segments BEFORE character speaking checks
+    const cleanedText =
+      typeof rawTurn?.dialogue === 'string'
+        ? DeepSeekParser.cleanProse(rawTurn.dialogue)
+        : DeepSeekParser.cleanProse(rawTurn?.content || '');
+    const { cleanDialogue, choices: extractedChoices } = DeepSeekParser.extractChoices(cleanedText);
+    const segments = Array.isArray(rawTurn?.segments) && rawTurn.segments.length > 0
+      ? rawTurn.segments.map((seg: any, idx: number) => ({
+          id: seg.id || `seg_${idx}_${Date.now()}`,
+          speaker: seg.speaker || '',
+          text: seg.text ? DeepSeekParser.cleanProse(seg.text) : '',
+          narration: seg.narration ? DeepSeekParser.cleanProse(seg.narration) : undefined,
+          characterId: seg.characterId,
+          expression: seg.expression,
+        }))
+      : undefined;
+
+    const rawNarrationStr = rawTurn?.narration
+      ? DeepSeekParser.cleanProse(rawTurn.narration)
+      : segments?.[0]?.narration;
+    let dialogue = cleanDialogue.trim();
+    let narration = rawNarrationStr ? rawNarrationStr.trim() : undefined;
+
+    // Never duplicate identical narrative inside dialogue
+    if (narration && dialogue && dialogue.toLowerCase() === narration.toLowerCase()) {
+      dialogue = '';
+    }
+
+    const hasAnySegmentSpeech = Boolean(
+      segments && segments.some((s: any) => s.text && s.text.trim().length > 0)
+    );
+    const hasInitialSpeech = Boolean(dialogue.length > 0);
+    const hasSpokenDialogue = hasInitialSpeech || hasAnySegmentSpeech;
+
+    // Only use fallback prose if BOTH narrative and dialogue are completely missing
+    if (!hasSpokenDialogue && !narration) {
+      narration = 'The corridor falls quiet as the tension lingers.';
+    }
+
+    // Determine primary speaker cleanly: empty string when narration-only / silent action turn
+    const invalidSpeakers = [
+      'assistant',
+      'user',
+      'system',
+      'model',
+      'deepseek',
+      'deepseek-chat',
+      'deepseek-reasoner',
+    ];
+    let rawSpeaker = typeof rawTurn?.speaker === 'string' ? rawTurn.speaker.trim() : '';
+    if (invalidSpeakers.includes(rawSpeaker.toLowerCase())) {
+      rawSpeaker = '';
+    }
+
     // 2. Resolve Characters & Expressions without dropping missing characters
+    const existingScenePlacementByCharId = new Map<string, SceneCharacterPlacement>();
+    for (const prevChar of currentScene?.characters || []) {
+      const matchedPrev = resolveCharacterAsset(prevChar.characterId, prevChar.characterName, characters);
+      const prevKey = matchedPrev?.id || normalizeAssetSlug(prevChar.characterId || prevChar.characterName || '');
+      if (prevKey) {
+        existingScenePlacementByCharId.set(prevKey, prevChar);
+      }
+    }
+
     const sanitizedCharacters: {
       characterId: string;
       characterName?: string;
       expression: string;
-      position: 'left' | 'center' | 'right';
+      outfitId?: string;
+      position: CharacterPosition;
+      customX?: number;
+      customY?: number;
+      scale?: number;
+      yOffset?: number;
+      flipped?: boolean;
       isSpeaking?: boolean;
     }[] = [];
 
     const rawChars = Array.isArray(rawTurn?.characters) ? rawTurn.characters : [];
     const seenCharKeys = new Set<string>();
+
+    const matchesInitialSpeaker = (nameA?: string, idA?: string): boolean => {
+      if (!hasInitialSpeech || !rawSpeaker) return false;
+      const target = rawSpeaker.toLowerCase();
+      return Boolean(
+        (nameA && nameA.toLowerCase() === target) ||
+          (idA && idA.toLowerCase() === target)
+      );
+    };
 
     for (const charItem of rawChars) {
       const rawCharId = typeof charItem?.characterId === 'string' ? charItem.characterId.trim() : '';
@@ -483,13 +622,38 @@ SCENE & CHARACTER ASSET RULES:
       }
 
       const matchedChar = resolveCharacterAsset(rawCharId, rawCharName, characters);
+      const canonicalCharKey = matchedChar?.id || normalizeAssetSlug(rawCharId || rawCharName);
+      const existingPlacement = canonicalCharKey
+        ? existingScenePlacementByCharId.get(canonicalCharKey)
+        : undefined;
 
-      let position: 'left' | 'center' | 'right' = 'center';
-      if (['left', 'center', 'right'].includes(charItem?.position)) {
+      let position: CharacterPosition = 'center';
+      if (existingPlacement?.position === 'custom') {
+        position = 'custom';
+      } else if (['left', 'center', 'right'].includes(charItem?.position)) {
         position = charItem.position;
       } else if (matchedChar?.defaultPosition) {
         position = matchedChar.defaultPosition;
       }
+
+      const customOverrides =
+        existingPlacement?.position === 'custom'
+          ? {
+              customX: existingPlacement.customX,
+              customY: existingPlacement.customY,
+              scale: existingPlacement.scale,
+              yOffset: existingPlacement.yOffset,
+              flipped: existingPlacement.flipped,
+              outfitId: existingPlacement.outfitId,
+            }
+          : existingPlacement
+          ? {
+              scale: existingPlacement.scale,
+              yOffset: existingPlacement.yOffset,
+              flipped: existingPlacement.flipped,
+              outfitId: existingPlacement.outfitId,
+            }
+          : {};
 
       if (matchedChar) {
         if (seenCharKeys.has(matchedChar.id)) continue;
@@ -507,12 +671,17 @@ SCENE & CHARACTER ASSET RULES:
           targetExpression = fallbackExpr;
         }
 
+        const charIsSpeaking = hasInitialSpeech
+          ? Boolean(charItem.isSpeaking ?? matchesInitialSpeaker(matchedChar.name, matchedChar.id))
+          : false;
+
         sanitizedCharacters.push({
           characterId: matchedChar.id,
           characterName: matchedChar.name,
           expression: targetExpression,
           position,
-          isSpeaking: Boolean(charItem.isSpeaking ?? (rawTurn?.speaker === matchedChar.name)),
+          ...customOverrides,
+          isSpeaking: charIsSpeaking,
         });
       } else {
         // Missing/uninitialized character: preserve on stage with silhouette & display name!
@@ -521,38 +690,49 @@ SCENE & CHARACTER ASSET RULES:
         seenCharKeys.add(canonicalCharId);
 
         const displayName = rawCharName || prettifyAssetName(rawCharId);
+        const charIsSpeaking = hasInitialSpeech
+          ? Boolean(charItem.isSpeaking ?? matchesInitialSpeaker(displayName, canonicalCharId))
+          : false;
+
         sanitizedCharacters.push({
           characterId: canonicalCharId,
           characterName: displayName,
           expression: charItem.expression || 'neutral',
           position,
-          isSpeaking: Boolean(charItem.isSpeaking ?? (rawTurn?.speaker === displayName)),
+          ...customOverrides,
+          isSpeaking: charIsSpeaking,
         });
       }
     }
 
-    // Ensure speaker name has a default and is free from metadata like ASSISTANT
-    const invalidSpeakers = ['assistant', 'user', 'system', 'model', 'deepseek', 'deepseek-chat', 'deepseek-reasoner'];
-    let rawSpeaker = rawTurn?.speaker?.trim() || '';
-    if (invalidSpeakers.includes(rawSpeaker.toLowerCase())) {
-      rawSpeaker = '';
-    }
-    const speaker =
-      rawSpeaker ||
-      sanitizedCharacters[0]?.characterName ||
-      (sanitizedCharacters[0]
-        ? characters.find((c) => c.id === sanitizedCharacters[0].characterId)?.name
-        : 'Narrator') ||
-      'Narrator';
+    const speaker = hasInitialSpeech
+      ? rawSpeaker ||
+        sanitizedCharacters.find((c) => c.isSpeaking)?.characterName ||
+        sanitizedCharacters[0]?.characterName ||
+        'Narrator'
+      : '';
 
-    // If an NPC speaker is named in speaker field and wasn't added in rawChars, add them to stage
-    if (speaker && !isNonSpriteSpeaker(speaker)) {
-      const matchedSpeakerChar = resolveCharacterAsset(speaker, speaker, characters);
-      const speakerSlug = matchedSpeakerChar?.id || normalizeAssetSlug(speaker);
+    // Ensure every speaking NPC (initial speaker + any speakers in multi-speaker segments) is staged
+    const spokenSpeakerNames = new Set<string>();
+    if (hasInitialSpeech && speaker && !isNonSpriteSpeaker(speaker)) {
+      spokenSpeakerNames.add(speaker);
+    }
+    if (segments) {
+      for (const seg of segments) {
+        if (seg.text && seg.text.trim() && seg.speaker && !isNonSpriteSpeaker(seg.speaker)) {
+          spokenSpeakerNames.add(seg.speaker);
+        }
+      }
+    }
+
+    for (const spkName of spokenSpeakerNames) {
+      const matchedSpeakerChar = resolveCharacterAsset(spkName, spkName, characters);
+      const speakerSlug = matchedSpeakerChar?.id || normalizeAssetSlug(spkName);
       if (speakerSlug && !seenCharKeys.has(speakerSlug)) {
         seenCharKeys.add(speakerSlug);
+        const existingSpeakerPlacement = existingScenePlacementByCharId.get(speakerSlug);
         const usedPositions = new Set(sanitizedCharacters.map((c) => c.position));
-        const chosenPos: 'left' | 'center' | 'right' = !usedPositions.has('center')
+        const chosenPos: CharacterPosition = !usedPositions.has('center')
           ? 'center'
           : !usedPositions.has('right')
           ? 'right'
@@ -560,20 +740,26 @@ SCENE & CHARACTER ASSET RULES:
 
         sanitizedCharacters.push({
           characterId: speakerSlug,
-          characterName: matchedSpeakerChar?.name || speaker,
+          characterName: matchedSpeakerChar?.name || spkName,
           expression: matchedSpeakerChar?.defaultExpression || 'neutral',
-          position: matchedSpeakerChar?.defaultPosition || chosenPos,
-          isSpeaking: true,
+          position:
+            existingSpeakerPlacement?.position ||
+            matchedSpeakerChar?.defaultPosition ||
+            chosenPos,
+          ...(existingSpeakerPlacement
+            ? {
+                customX: existingSpeakerPlacement.customX,
+                customY: existingSpeakerPlacement.customY,
+                scale: existingSpeakerPlacement.scale,
+                yOffset: existingSpeakerPlacement.yOffset,
+                flipped: existingSpeakerPlacement.flipped,
+                outfitId: existingSpeakerPlacement.outfitId,
+              }
+            : {}),
+          isSpeaking: spkName.toLowerCase() === speaker.toLowerCase(),
         });
       }
     }
-
-    // Extract and sanitize dialogue, ensuring no raw JSON or THINK blocks
-    const cleanedText = DeepSeekParser.cleanProse(rawTurn?.dialogue || rawTurn?.content || '');
-    const { cleanDialogue, choices: extractedChoices } = DeepSeekParser.extractChoices(cleanedText);
-
-    const dialogue = cleanDialogue.trim() || 'The corridor falls quiet as the tension lingers.';
-    const narration = rawTurn?.narration ? DeepSeekParser.cleanProse(rawTurn.narration) : undefined;
 
     // Sanitize choices: only present when a meaningful decision point is reached
     let choices: StoryChoice[] = [];
@@ -598,7 +784,7 @@ SCENE & CHARACTER ASSET RULES:
       dialogue,
       narration,
       choices,
-      segments: rawTurn?.segments,
+      segments,
       isDecisionPoint,
       soundCue: rawTurn?.soundCue,
       fallbackWarnings: fallbackWarnings.length > 0 ? fallbackWarnings : undefined,

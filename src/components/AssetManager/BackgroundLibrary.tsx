@@ -1,8 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { BackgroundAsset, BookRecord, ScaleMode } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
+import { deleteSceneBackgroundAsset } from '../../services/sceneAssetService';
 import { resolveBackgroundAsset, normalizeAssetSlug } from '../../services/assetMatcher';
-import { Upload, Trash2, Edit3, Image as ImageIcon, Sliders, Check, RefreshCw, ZoomIn, Eye, Globe, Lock } from 'lucide-react';
+import { Upload, Trash2, Edit3, Image as ImageIcon, Sliders, Check, RefreshCw, ZoomIn, Eye, Globe, Lock, AlertTriangle } from 'lucide-react';
 
 interface BackgroundLibraryProps {
   backgrounds: BackgroundAsset[];
@@ -38,6 +39,9 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
   const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null);
   const [pendingDimensions, setPendingDimensions] = useState<{ width: number; height: number } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [deletingBg, setDeletingBg] = useState<BackgroundAsset | null>(null);
+  const [isDeletingBg, setIsDeletingBg] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const replaceFileInputRef = useRef<HTMLInputElement>(null);
@@ -235,14 +239,48 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
     }
   };
 
-  const handleDeleteBackground = async (id: string) => {
-    if (!confirm(`Are you sure you want to delete background "${id}"? This cannot be undone.`)) {
-      return;
-    }
-    await assetRepository.deleteBackground(id);
-    await onRefresh();
-    if (selectedBg?.id === id) {
-      setSelectedBg(null);
+  const handleRequestDeleteBackground = (bg: BackgroundAsset, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setDeletingBg(bg);
+  };
+
+  const handleConfirmDeleteBackground = async () => {
+    if (!deletingBg || isDeletingBg) return;
+
+    const targetBg = deletingBg;
+    setIsDeletingBg(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    try {
+      const result = await deleteSceneBackgroundAsset(targetBg.id);
+      await onRefresh();
+      if (selectedBg?.id === targetBg.id) {
+        setSelectedBg(null);
+      }
+      setDeletingBg(null);
+      const cleanupParts: string[] = [];
+      if (result.affectedBooksCount > 0) {
+        cleanupParts.push(`${result.affectedBooksCount} book(s)`);
+      }
+      if (result.affectedScenesCount > 0) {
+        cleanupParts.push(`${result.affectedScenesCount} saved scene(s)`);
+      }
+      setStatusMessage(
+        cleanupParts.length > 0
+          ? `Deleted "${targetBg.name}" (${targetBg.id}) permanently and updated ${cleanupParts.join(' and ')} to use a missing-scene placeholder.`
+          : `Deleted "${targetBg.name}" (${targetBg.id}) permanently from IndexedDB.`
+      );
+    } catch (err: any) {
+      console.error('Failed to delete scene background:', err);
+      setErrorMessage(
+        `Failed to delete "${targetBg.name}": ${err?.message || 'An unexpected storage error occurred.'}`
+      );
+      setDeletingBg(null);
+    } finally {
+      setIsDeletingBg(false);
     }
   };
 
@@ -347,10 +385,27 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
         </p>
       </div>
 
+      {statusMessage && (
+        <div className="p-3 bg-emerald-950/60 border border-emerald-800/80 text-emerald-300 text-xs rounded-lg flex items-center justify-between">
+          <span>{statusMessage}</span>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            className="text-emerald-400 hover:text-emerald-200 font-bold ml-2 cursor-pointer"
+          >
+            &times;
+          </button>
+        </div>
+      )}
+
       {errorMessage && (
         <div className="p-3 bg-red-950/60 border border-red-800/80 text-red-300 text-xs rounded-lg flex items-center justify-between">
           <span>{errorMessage}</span>
-          <button onClick={() => setErrorMessage(null)} className="text-red-400 hover:text-red-200 font-bold ml-2">
+          <button
+            type="button"
+            onClick={() => setErrorMessage(null)}
+            className="text-red-400 hover:text-red-200 font-bold ml-2 cursor-pointer"
+          >
             &times;
           </button>
         </div>
@@ -481,16 +536,23 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
                   </span>
                   <div className="flex items-center gap-2">
                     <button
-                      onClick={() => openEditModal(bg)}
-                      className="text-slate-400 hover:text-amber-400 p-1"
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openEditModal(bg);
+                      }}
+                      className="text-slate-400 hover:text-amber-400 p-1 cursor-pointer"
                       title="Edit settings"
+                      aria-label={`Edit ${bg.name}`}
                     >
                       <Edit3 className="w-3.5 h-3.5" />
                     </button>
                     <button
-                      onClick={() => handleDeleteBackground(bg.id)}
-                      className="text-slate-400 hover:text-red-400 p-1"
+                      type="button"
+                      onClick={(e) => handleRequestDeleteBackground(bg, e)}
+                      className="text-slate-400 hover:text-red-400 p-1 cursor-pointer"
                       title="Delete background"
+                      aria-label={`Delete ${bg.name}`}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -732,6 +794,94 @@ export const BackgroundLibrary: React.FC<BackgroundLibraryProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Permanent Delete Confirmation Modal */}
+      {deletingBg && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md"
+          onClick={() => {
+            if (!isDeletingBg) setDeletingBg(null);
+          }}
+        >
+          <div
+            className="bg-slate-900 border border-red-900/50 rounded-2xl max-w-md w-full shadow-2xl overflow-hidden p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-3 text-red-400">
+              <div className="w-10 h-10 rounded-xl bg-red-950/80 border border-red-800/60 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-serif font-bold text-lg text-slate-100">
+                  Delete Scene Background
+                </h3>
+                <p className="text-xs text-red-300/80">This action cannot be undone</p>
+              </div>
+            </div>
+
+            {bgUrls[deletingBg.id] && (
+              <div className="aspect-[16/9] w-full rounded-xl overflow-hidden border border-slate-800 bg-slate-950">
+                <img
+                  src={bgUrls[deletingBg.id]}
+                  alt={deletingBg.name}
+                  className="w-full h-full object-cover"
+                />
+              </div>
+            )}
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Are you sure you want to permanently delete{' '}
+              <strong className="text-red-300 font-semibold">"{deletingBg.name}"</strong>{' '}
+              (<code className="px-1 py-0.5 rounded bg-slate-950 text-amber-300 font-mono text-[11px]">{deletingBg.id}</code>)?
+              Any active scenes or books currently using this background will safely display a missing-background placeholder instead of a broken image.
+            </p>
+
+            <div className="p-3 bg-slate-950/60 rounded-xl border border-slate-800 text-[11px] text-slate-400 space-y-1">
+              <div>
+                <span className="font-semibold text-slate-300">Scope:</span>{' '}
+                <span className="text-slate-200">
+                  {deletingBg.bookId && deletingBg.isShared === false
+                    ? 'Private to active book'
+                    : 'Shared across library'}
+                </span>
+              </div>
+              <div>
+                <span className="font-semibold text-slate-300">Story History:</span>{' '}
+                <span className="text-slate-200">Preserved intact</span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeletingBg(null)}
+                disabled={isDeletingBg}
+                className="px-4 py-2 text-xs font-medium text-slate-300 hover:text-slate-100 hover:bg-slate-800 rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteBackground}
+                disabled={isDeletingBg}
+                className="px-4 py-2 bg-red-600 hover:bg-red-500 text-white font-bold rounded-xl text-xs shadow-md transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {isDeletingBg ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Deleting...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Confirm Delete</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       )}

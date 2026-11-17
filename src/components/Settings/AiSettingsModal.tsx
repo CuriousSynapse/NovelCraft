@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   AiProviderConfig,
   BackgroundAsset,
@@ -7,6 +7,17 @@ import {
   BookRecord,
   NarrativeMode,
 } from '../../types/vn';
+import { fetchFishAudioEnvStatus } from '../../services/fishAudioService';
+import {
+  CHARACTER_VOICES,
+  DEFAULT_FISH_AUDIO_VOICE_ID,
+  FISH_AUDIO_MODELS,
+  FishAudioModel,
+  clearFishAudioSettings,
+  loadFishAudioSettings,
+  normalizeSpeakerKey,
+  saveFishAudioSettings,
+} from '../../config/characterVoices';
 import {
   Sliders,
   Sparkles,
@@ -24,7 +35,83 @@ import {
   BrainCircuit,
   ScrollText,
   Info,
+  Volume2,
+  Plus,
+  Trash2,
+  RotateCcw,
 } from 'lucide-react';
+
+interface VoiceMappingRow {
+  rowId: string;
+  speaker: string;
+  referenceId: string;
+  source: 'registered' | 'story' | 'default' | 'custom';
+  editableName: boolean;
+}
+
+function buildInitialVoiceRows(
+  registeredCharacters: CharacterAsset[],
+  activeStory: ImportedStoryRecord | null | undefined,
+  savedMap: Record<string, string>
+): VoiceMappingRow[] {
+  const rows: VoiceMappingRow[] = [];
+  const seenKeys = new Set<string>();
+
+  const findSavedOverride = (name: string): string => {
+    if (savedMap[name]?.trim()) return savedMap[name].trim();
+    const norm = normalizeSpeakerKey(name);
+    for (const [k, v] of Object.entries(savedMap)) {
+      if (normalizeSpeakerKey(k) === norm && v?.trim()) {
+        return v.trim();
+      }
+    }
+    return '';
+  };
+
+  const addRow = (
+    name: string,
+    source: VoiceMappingRow['source'],
+    editableName: boolean
+  ) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const norm = normalizeSpeakerKey(trimmed);
+    if (!norm || seenKeys.has(norm)) return;
+    seenKeys.add(norm);
+    rows.push({
+      rowId: `voice_row_${rows.length}_${norm.replace(/\W+/g, '_')}`,
+      speaker: trimmed,
+      referenceId: findSavedOverride(trimmed),
+      source,
+      editableName,
+    });
+  };
+
+  // 1. Registered characters from Asset Library / active book
+  for (const ch of registeredCharacters) {
+    addRow(ch.name, 'registered', false);
+  }
+
+  // 2. Story characters detected in transcript or Story Bible profiles
+  for (const chName of activeStory?.detectedCharacters || []) {
+    addRow(chName, 'story', false);
+  }
+  for (const prof of activeStory?.extractedCharacterProfiles || []) {
+    addRow(prof.name, 'story', false);
+  }
+
+  // 3. Static defaults defined in CHARACTER_VOICES
+  for (const defaultName of Object.keys(CHARACTER_VOICES)) {
+    addRow(defaultName, 'default', false);
+  }
+
+  // 4. Custom speaker names saved in localStorage
+  for (const savedName of Object.keys(savedMap)) {
+    addRow(savedName, 'custom', true);
+  }
+
+  return rows;
+}
 
 interface AiSettingsModalProps {
   config: AiProviderConfig;
@@ -51,6 +138,17 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     config.deepseekBaseUrl || 'https://api.deepseek.com'
   );
   const [deepseekModel, setDeepseekModel] = useState(config.deepseekModel || 'deepseek-chat');
+  const [fishAudioApiKey, setFishAudioApiKey] = useState(config.fishAudioApiKey || '');
+  const [fishEnvConfigured, setFishEnvConfigured] = useState<boolean | null>(null);
+  const [fishAudioModel, setFishAudioModel] = useState<FishAudioModel>(
+    () => loadFishAudioSettings().model
+  );
+  const [fishDefaultVoiceId, setFishDefaultVoiceId] = useState<string>(
+    () => loadFishAudioSettings().defaultVoiceId
+  );
+  const [voiceRows, setVoiceRows] = useState<VoiceMappingRow[]>(() =>
+    buildInitialVoiceRows(characters, activeStory, loadFishAudioSettings().characterVoices)
+  );
   const [storyPremise, setStoryPremise] = useState(config.storyPremise || '');
 
   // Narrative Mode & Thinking Mode state
@@ -67,6 +165,52 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
+  useEffect(() => {
+    let mounted = true;
+    fetchFishAudioEnvStatus().then(({ envKeyConfigured }) => {
+      if (mounted) {
+        setFishEnvConfigured(envKeyConfigured);
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const handleAddCustomVoiceRow = () => {
+    setVoiceRows((prev) => [
+      ...prev,
+      {
+        rowId: `custom_voice_${Date.now()}_${prev.length}`,
+        speaker: '',
+        referenceId: '',
+        source: 'custom',
+        editableName: true,
+      },
+    ]);
+  };
+
+  const handleUpdateVoiceRow = (
+    rowId: string,
+    field: 'speaker' | 'referenceId',
+    value: string
+  ) => {
+    setVoiceRows((prev) =>
+      prev.map((row) => (row.rowId === rowId ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleRemoveVoiceRow = (rowId: string) => {
+    setVoiceRows((prev) => prev.filter((row) => row.rowId !== rowId));
+  };
+
+  const handleResetVoiceMappings = () => {
+    clearFishAudioSettings();
+    setFishAudioModel('s2-pro');
+    setFishDefaultVoiceId('');
+    setVoiceRows(buildInitialVoiceRows(characters, activeStory, {}));
+  };
+
   // Effective model calculation
   const effectiveModel =
     provider === 'deepseek'
@@ -81,11 +225,27 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     e.preventDefault();
     setIsSaving(true);
     try {
+      const nextCharacterVoices: Record<string, string> = {};
+      for (const row of voiceRows) {
+        const cleanSpeaker = row.speaker.trim();
+        const cleanRefId = row.referenceId.trim();
+        if (cleanSpeaker && cleanRefId) {
+          nextCharacterVoices[cleanSpeaker] = cleanRefId;
+        }
+      }
+
+      saveFishAudioSettings({
+        model: fishAudioModel,
+        defaultVoiceId: fishDefaultVoiceId.trim(),
+        characterVoices: nextCharacterVoices,
+      });
+
       await onSave({
         provider,
         deepseekApiKey: deepseekApiKey.trim(),
         deepseekBaseUrl: deepseekBaseUrl.trim(),
         deepseekModel: deepseekModel.trim(),
+        fishAudioApiKey: fishAudioApiKey.trim(),
         storyPremise: storyPremise.trim(),
         thinkingMode,
         reasoningEffort,
@@ -524,6 +684,193 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Fish Audio Text-to-Speech Settings */}
+            <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300">
+                  <Volume2 className="w-4 h-4 text-amber-400" />
+                  Fish Audio Text-to-Speech (TTS)
+                </div>
+                <span className="text-[10px] font-mono text-slate-400">
+                  Model: {fishAudioModel} · MP3
+                </span>
+              </div>
+
+              {fishEnvConfigured && (
+                <div className="p-2 rounded-lg bg-emerald-950/40 border border-emerald-800/40 text-[11px] text-emerald-300 flex items-center gap-2">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>
+                    Server environment key <code className="font-mono">FISH_AUDIO_API_KEY</code> is active. Entering a key below will override it locally if needed.
+                  </span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Fish Audio API Key {fishEnvConfigured ? '(Optional Override)' : ''}
+                </label>
+                <input
+                  type="password"
+                  value={fishAudioApiKey}
+                  onChange={(e) => setFishAudioApiKey(e.target.value)}
+                  placeholder={fishEnvConfigured ? 'Using FISH_AUDIO_API_KEY from environment...' : 'Enter your Fish Audio API key...'}
+                  className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono"
+                />
+              </div>
+
+              {/* Model & Default Fallback Voice ID */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label
+                    htmlFor="fish-audio-model-select"
+                    className="block text-[11px] text-slate-400 mb-1"
+                  >
+                    Fish Audio Model
+                  </label>
+                  <select
+                    id="fish-audio-model-select"
+                    value={fishAudioModel}
+                    onChange={(e) => setFishAudioModel(e.target.value as FishAudioModel)}
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono"
+                  >
+                    {FISH_AUDIO_MODELS.map((m) => (
+                      <option key={m} value={m}>
+                        {m === 's2-pro' ? 's2-pro (Standard Pro)' : 's2.1-pro-free (Free Tier)'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="fish-audio-default-voice-input"
+                    className="block text-[11px] text-slate-400 mb-1"
+                  >
+                    Default Fallback <code className="text-slate-300 font-mono">reference_id</code>
+                  </label>
+                  <input
+                    id="fish-audio-default-voice-input"
+                    type="text"
+                    value={fishDefaultVoiceId}
+                    onChange={(e) => setFishDefaultVoiceId(e.target.value)}
+                    placeholder={`Fallback: ${DEFAULT_FISH_AUDIO_VOICE_ID}`}
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono placeholder:text-slate-500"
+                  />
+                </div>
+              </div>
+
+              {/* Character-to-Voice Reference ID Editor */}
+              <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-semibold text-slate-200 block">
+                      Character Voice Mappings
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      Paste a Fish Audio <code className="font-mono text-slate-300">reference_id</code> per character, or add custom speakers. Saved to <code className="font-mono text-slate-300">localStorage</code>.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleResetVoiceMappings}
+                      className="px-2 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg text-[11px] text-slate-300 flex items-center gap-1 cursor-pointer"
+                      title="Clear saved voice overrides and reset to characterVoices.ts defaults"
+                    >
+                      <RotateCcw className="w-3 h-3 text-slate-400" />
+                      Reset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAddCustomVoiceRow}
+                      className="px-2.5 py-1 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 rounded-lg text-[11px] text-amber-300 font-medium flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Add Speaker
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-56 overflow-y-auto pr-1 space-y-2 novelcraft-dialogue-scroll">
+                  {voiceRows.map((row) => {
+                    const staticFallback =
+                      CHARACTER_VOICES[row.speaker] ||
+                      Object.entries(CHARACTER_VOICES).find(
+                        ([k]) => normalizeSpeakerKey(k) === normalizeSpeakerKey(row.speaker)
+                      )?.[1];
+                    return (
+                      <div
+                        key={row.rowId}
+                        className="grid grid-cols-12 gap-2 items-center bg-slate-900/70 border border-slate-800 rounded-lg p-2"
+                      >
+                        <div className="col-span-5 min-w-0">
+                          {row.editableName ? (
+                            <input
+                              type="text"
+                              value={row.speaker}
+                              onChange={(e) =>
+                                handleUpdateVoiceRow(row.rowId, 'speaker', e.target.value)
+                              }
+                              placeholder="Custom speaker name..."
+                              aria-label="Custom speaker name"
+                              className="w-full px-2.5 py-1 bg-slate-950 border border-slate-700 rounded text-xs text-slate-100 placeholder:text-slate-500"
+                            />
+                          ) : (
+                            <div className="flex items-center justify-between gap-1.5 px-1">
+                              <span
+                                className="text-xs font-medium text-slate-200 truncate"
+                                title={row.speaker}
+                              >
+                                {row.speaker}
+                              </span>
+                              <span className="text-[10px] text-slate-500 shrink-0">
+                                {row.source === 'registered'
+                                  ? 'Asset'
+                                  : row.source === 'story'
+                                  ? 'Story'
+                                  : 'Default'}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className={row.editableName ? 'col-span-6' : 'col-span-7'}>
+                          <input
+                            type="text"
+                            value={row.referenceId}
+                            onChange={(e) =>
+                              handleUpdateVoiceRow(row.rowId, 'referenceId', e.target.value)
+                            }
+                            placeholder={
+                              staticFallback
+                                ? `Default: ${staticFallback}`
+                                : 'Paste Fish Audio reference_id (or leave blank for fallback)'
+                            }
+                            aria-label={`Fish Audio reference_id for ${row.speaker || 'custom speaker'}`}
+                            className="w-full px-2.5 py-1 bg-slate-950 border border-slate-700 rounded text-xs text-amber-200 font-mono placeholder:text-slate-500"
+                          />
+                        </div>
+
+                        {row.editableName && (
+                          <div className="col-span-1 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveVoiceRow(row.rowId)}
+                              title="Remove custom speaker"
+                              aria-label={`Remove ${row.speaker || 'custom speaker'}`}
+                              className="p-1 text-slate-400 hover:text-red-400 rounded cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
 
             {/* Overarching Story Premise */}
             <div>

@@ -651,14 +651,29 @@ function generateCharacterSpriteSvg(
 
 export async function checkAndSeedStarterPack(): Promise<boolean> {
   try {
-    const existingBgs = await assetRepository.getBackgrounds();
-    const existingChars = await assetRepository.getCharacters();
+    const alreadySeeded = await assetRepository.getSetting<boolean>('starter_pack_seeded_v1');
+    if (alreadySeeded) {
+      return false; // Starter pack already seeded; never resurrect deleted assets
+    }
 
-    if (existingBgs.length > 0 && existingChars.length > 0) {
+    const [existingBgs, existingChars, existingBooks, existingStories] = await Promise.all([
+      assetRepository.getBackgrounds(),
+      assetRepository.getCharacters(),
+      assetRepository.getBooks(),
+      assetRepository.getImportedStories(),
+    ]);
+
+    if (
+      (existingBgs.length > 0 && existingChars.length > 0) ||
+      existingBooks.length > 0 ||
+      existingStories.length > 0
+    ) {
+      await assetRepository.saveSetting('starter_pack_seeded_v1', true);
       return false; // Already populated
     }
 
     await forceSeedStarterPack();
+    await assetRepository.saveSetting('starter_pack_seeded_v1', true);
     return true;
   } catch (err) {
     console.error('Failed to seed starter visual novel pack:', err);

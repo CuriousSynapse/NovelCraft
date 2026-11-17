@@ -8,8 +8,14 @@ import {
   ImportedStoryRecord,
   ImportedSourceRecord,
   BookRecord,
+  SerializedCharacterExport,
 } from '../../types/vn';
 import { DeepSeekParser } from '../deepseekParser';
+import {
+  isBlobReferencedByCharacter,
+  serializeCharacterForExport,
+  deserializeCharacterFromImport,
+} from '../characterAgeService';
 
 /**
  * Storage abstraction interface.
@@ -185,17 +191,32 @@ export class IndexedDBAssetRepository implements IAssetRepository {
 
   async deleteBackground(id: string): Promise<void> {
     const bg = await this.getBackground(id);
-    if (bg?.blobId) {
-      await this.deleteBlob(bg.blobId);
+    if (!bg) {
+      throw new Error(`Scene background "${id}" does not exist in IndexedDB.`);
     }
+
+    const allBgs = await this.getBackgrounds();
+    const isBlobShared = bg.blobId
+      ? allBgs.some((other) => other.id !== id && other.blobId === bg.blobId)
+      : false;
+
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = db.transaction('backgrounds', 'readwrite');
       const store = tx.objectStore('backgrounds');
       const req = store.delete(id);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      req.onerror = () =>
+        reject(req.error || new Error(`Failed to delete background "${id}" from IndexedDB.`));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () =>
+        reject(tx.error || new Error(`IndexedDB transaction error deleting "${id}".`));
+      tx.onabort = () =>
+        reject(tx.error || new Error(`IndexedDB transaction aborted deleting "${id}".`));
     });
+
+    if (bg.blobId && !isBlobShared) {
+      await this.deleteBlob(bg.blobId);
+    }
   }
 
   // --- Characters ---
@@ -246,9 +267,16 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     const blobId = `char_${characterId}_${expressionSlug}_${Date.now()}`;
     await this.saveBlob(blobId, imageBlob);
 
-    // If an old expression had a blob, delete old blob if distinct
+    // If an old expression had a blob, delete old blob only if unused by ageAppearances/history
     const oldExpr = char.expressions[expressionSlug];
-    if (oldExpr && oldExpr.blobId && oldExpr.blobId !== blobId) {
+    if (
+      oldExpr &&
+      oldExpr.blobId &&
+      oldExpr.blobId !== blobId &&
+      !isBlobReferencedByCharacter(char, oldExpr.blobId, {
+        ignoreTopLevelExprSlug: expressionSlug,
+      })
+    ) {
       await this.deleteBlob(oldExpr.blobId);
     }
 
@@ -278,7 +306,12 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     if (!char) return;
 
     const expr = char.expressions[expressionSlug];
-    if (expr?.blobId) {
+    if (
+      expr?.blobId &&
+      !isBlobReferencedByCharacter(char, expr.blobId, {
+        ignoreTopLevelExprSlug: expressionSlug,
+      })
+    ) {
       await this.deleteBlob(expr.blobId);
     }
 
@@ -302,10 +335,32 @@ export class IndexedDBAssetRepository implements IAssetRepository {
   async deleteCharacter(id: string): Promise<void> {
     const char = await this.getCharacter(id);
     if (char) {
-      for (const expr of Object.values(char.expressions)) {
-        if (expr.blobId) {
-          await this.deleteBlob(expr.blobId);
+      const blobIds = new Set<string>();
+      for (const expr of Object.values(char.expressions || {})) {
+        if (expr?.blobId) blobIds.add(expr.blobId);
+      }
+      for (const entry of Object.values(char.ageAppearances || {})) {
+        for (const expr of Object.values(entry.expressions || {})) {
+          if (expr?.blobId) blobIds.add(expr.blobId);
         }
+        for (const outfit of Object.values(entry.outfits || {})) {
+          for (const expr of Object.values(outfit.expressions || {})) {
+            if (expr?.blobId) blobIds.add(expr.blobId);
+          }
+        }
+      }
+      for (const hist of char.appearanceHistory || []) {
+        for (const expr of Object.values(hist.expressionsSnapshot || {})) {
+          if (expr?.blobId) blobIds.add(expr.blobId);
+        }
+        for (const outfit of Object.values(hist.outfitsSnapshot || {})) {
+          for (const expr of Object.values(outfit.expressions || {})) {
+            if (expr?.blobId) blobIds.add(expr.blobId);
+          }
+        }
+      }
+      for (const blobId of blobIds) {
+        await this.deleteBlob(blobId);
       }
     }
     const db = await this.getDB();
@@ -1063,27 +1118,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       })
     );
 
-    const packagedCharacters = await Promise.all(
-      characters.map(async (char) => {
-        const expressionsWithData: Record<string, any> = {};
-        for (const [exprKey, expr] of Object.entries(char.expressions)) {
-          const blob = await this.getBlob(expr.blobId);
-          const base64Data = blob ? await this.blobToBase64(blob) : '';
-          const { blobId: _, ...exprRest } = expr;
-          expressionsWithData[exprKey] = { ...exprRest, base64Data };
-        }
-        return {
-          id: char.id,
-          name: char.name,
-          defaultExpression: char.defaultExpression,
-          description: char.description,
-          tags: char.tags,
-          defaultScale: char.defaultScale,
-          defaultPosition: char.defaultPosition,
-          updatedAt: char.updatedAt,
-          expressions: expressionsWithData,
-        };
-      })
+    const packagedCharacters: SerializedCharacterExport[] = await Promise.all(
+      characters.map((char) =>
+        serializeCharacterForExport(char, this, this.blobToBase64.bind(this))
+      )
     );
 
     return {
@@ -1121,33 +1159,16 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     }
 
     // Import Characters
+    const importTimestamp = Date.now();
     for (const char of data.characters || []) {
-      const expressions: Record<string, CharacterExpression> = {};
-      for (const [exprKey, exprData] of Object.entries(char.expressions || {})) {
-        const blobId = `char_${char.id}_${exprKey}_${Date.now()}`;
-        if (exprData.base64Data) {
-          const blob = this.base64ToBlob(exprData.base64Data);
-          await this.saveBlob(blobId, blob);
-        }
-        const { base64Data: _, ...exprMeta } = exprData;
-        expressions[exprKey] = {
-          ...exprMeta,
-          blobId,
-          updatedAt: Date.now(),
-        };
-      }
-
-      await this.saveCharacter({
-        id: char.id,
-        name: char.name,
-        expressions,
-        defaultExpression: char.defaultExpression || Object.keys(expressions)[0] || '',
-        description: char.description,
-        tags: char.tags,
-        defaultScale: char.defaultScale || 1.0,
-        defaultPosition: char.defaultPosition || 'center',
-        updatedAt: Date.now(),
-      });
+      const restored = await deserializeCharacterFromImport(
+        char,
+        char.id,
+        importTimestamp,
+        this,
+        this.base64ToBlob.bind(this)
+      );
+      await this.saveCharacter(restored);
       importedChars++;
     }
 
