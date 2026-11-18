@@ -11,6 +11,7 @@ import {
   GameBibleConfig,
   BookInitializationWorkflow,
   SerializedCharacterExport,
+  StoryBiblePolicy,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
 import { StoryImporterService } from './storyImporter';
@@ -40,6 +41,7 @@ export interface CreateOptionAParams {
   gameBibleFileName?: string;
   storyBibleText?: string;
   storyBibleFileName?: string;
+  storyBiblePolicy?: StoryBiblePolicy;
   conversationTranscriptJson?: string;
   conversationFileName?: string;
 }
@@ -223,6 +225,7 @@ export class BookManagerService {
       originalTranscriptJson,
       parsedMessages, // Completely empty if no transcript uploaded
       hasStoryBible,
+      storyBiblePolicy: params.storyBiblePolicy || 'optional',
       storyBibleFileName: params.storyBibleFileName || '',
       originalStoryBibleText: params.storyBibleText || '',
       editedStoryBibleText: params.storyBibleText || '',
@@ -254,6 +257,8 @@ export class BookManagerService {
       lastPlayedAt: timestamp,
       currentChapter: 'Prologue',
       activeStoryId: newStory.id,
+      hasStoryBible,
+      storyBiblePolicy: params.storyBiblePolicy || 'optional',
       characterIds: [],
       backgroundIds: [],
       hasGameBible,
@@ -324,6 +329,9 @@ export class BookManagerService {
       originalTranscriptJson: JSON.stringify({ messages: [] }),
       parsedMessages: [], // STRICT REQUIREMENT: Clean empty transcript, source conversation NEVER copied!
       hasStoryBible: params.inheritStoryBible && sourceStory.hasStoryBible,
+      storyBiblePolicy: params.inheritStoryBible
+        ? sourceBook.storyBiblePolicy || sourceStory.storyBiblePolicy || 'optional'
+        : 'optional',
       storyBibleFileName: params.inheritStoryBible ? sourceStory.storyBibleFileName : '',
       originalStoryBibleText: params.inheritStoryBible ? sourceStory.originalStoryBibleText : '',
       editedStoryBibleText: params.inheritStoryBible ? sourceStory.editedStoryBibleText : '',
@@ -375,6 +383,10 @@ export class BookManagerService {
       lastPlayedAt: timestamp,
       currentChapter: 'Chapter 1',
       activeStoryId: newStory.id,
+      hasStoryBible: Boolean(params.inheritStoryBible && sourceStory.hasStoryBible),
+      storyBiblePolicy: params.inheritStoryBible
+        ? sourceBook.storyBiblePolicy || sourceStory.storyBiblePolicy || 'optional'
+        : 'optional',
       characterIds: params.inheritAssets ? [...(sourceBook.characterIds || [])] : [],
       backgroundIds: params.inheritAssets ? [...(sourceBook.backgroundIds || [])] : [],
       hasGameBible,

@@ -136,10 +136,16 @@ export class SourceManagerService {
         ? bibleText
         : story.originalStoryBibleText;
 
+    const nextPolicy =
+      book.storyBiblePolicy === 'required' || story.storyBiblePolicy === 'required'
+        ? 'required'
+        : 'optional';
+
     const updatedStory: ImportedStoryRecord = {
       ...story,
       updatedAt: timestamp,
       hasStoryBible: true,
+      storyBiblePolicy: nextPolicy,
       storyBibleFileName: fileName || story.storyBibleFileName || 'Story_Bible.txt',
       storyBibleUpdatedAt: timestamp,
       originalStoryBibleText,
@@ -174,9 +180,10 @@ export class SourceManagerService {
       lastPlayedAt: timestamp,
       storyBibleId: sourceId,
       hasStoryBible: true,
+      storyBiblePolicy: nextPolicy,
       storyBibleSummary: `Authoritative Story Bible (${continuityRules.length} rules, ${characterProfiles.length} characters)`,
       storyBibleUpdatedAt: timestamp,
-    } as any;
+    };
     await repo.saveBook(updatedBook);
 
     return {
@@ -488,5 +495,122 @@ export class SourceManagerService {
 
     await repo.saveImportedSource(updatedSource);
     return { updatedSource };
+  }
+
+  /**
+   * Recovers an existing Story Bible from the story record's own stored text or
+   * from an incorporated `story_bible` record in `imported_sources` for that exact book.
+   * Never invents or synthesizes a Story Bible if none actually exists.
+   */
+  static async recoverLinkedStoryBible(
+    book: BookRecord | null,
+    story: ImportedStoryRecord | null,
+    repo: IAssetRepository = assetRepository
+  ): Promise<{ story: ImportedStoryRecord | null; book: BookRecord | null; recovered: boolean }> {
+    if (!story) {
+      return { story, book, recovered: false };
+    }
+
+    const existingText = (story.editedStoryBibleText || story.originalStoryBibleText || '').trim();
+    if (existingText.length > 0) {
+      const needsFlagSync =
+        !story.hasStoryBible ||
+        !story.editedStoryBibleText?.trim() ||
+        (book && !book.hasStoryBible);
+
+      if (!needsFlagSync) {
+        return { story, book, recovered: false };
+      }
+
+      const parsed =
+        !story.extractedContinuityRules?.length || !story.extractedCharacterProfiles?.length
+          ? StoryImporterService.parseStoryBible(existingText)
+          : null;
+
+      const timestamp = Date.now();
+      const updatedStory: ImportedStoryRecord = {
+        ...story,
+        hasStoryBible: true,
+        editedStoryBibleText: story.editedStoryBibleText?.trim()
+          ? story.editedStoryBibleText
+          : existingText,
+        originalStoryBibleText: story.originalStoryBibleText?.trim()
+          ? story.originalStoryBibleText
+          : existingText,
+        extractedContinuityRules:
+          story.extractedContinuityRules && story.extractedContinuityRules.length > 0
+            ? story.extractedContinuityRules
+            : parsed?.continuityRules || [],
+        extractedCharacterProfiles:
+          story.extractedCharacterProfiles && story.extractedCharacterProfiles.length > 0
+            ? story.extractedCharacterProfiles
+            : parsed?.characters || [],
+        storyBibleUpdatedAt: story.storyBibleUpdatedAt || timestamp,
+      };
+      await repo.saveImportedStory(updatedStory);
+
+      let updatedBook = book;
+      if (book && !book.hasStoryBible) {
+        updatedBook = {
+          ...book,
+          hasStoryBible: true,
+          storyBibleUpdatedAt: updatedStory.storyBibleUpdatedAt || timestamp,
+        };
+        await repo.saveBook(updatedBook);
+      }
+
+      return { story: updatedStory, book: updatedBook, recovered: true };
+    }
+
+    if (!book) {
+      return { story, book, recovered: false };
+    }
+
+    const sources = await repo.getImportedSources(book.id);
+    const matchingBibleSource = sources.find(
+      (s) =>
+        (s.sourceType === 'story_bible' || s.id === book.storyBibleId) &&
+        s.isIncorporated !== false &&
+        this.validateStoryBibleText(s.rawContent).isValid
+    );
+
+    if (!matchingBibleSource) {
+      return { story, book, recovered: false };
+    }
+
+    const bibleText = matchingBibleSource.rawContent;
+    const parsed = StoryImporterService.parseStoryBible(bibleText);
+    const timestamp = Date.now();
+
+    const updatedStory: ImportedStoryRecord = {
+      ...story,
+      hasStoryBible: true,
+      storyBibleFileName: matchingBibleSource.fileName || story.storyBibleFileName || 'Story_Bible.txt',
+      originalStoryBibleText: bibleText,
+      editedStoryBibleText: bibleText,
+      storyBibleUpdatedAt: matchingBibleSource.importedAt || timestamp,
+      extractedContinuityRules:
+        story.extractedContinuityRules && story.extractedContinuityRules.length > 0
+          ? story.extractedContinuityRules
+          : parsed.continuityRules,
+      extractedCharacterProfiles:
+        story.extractedCharacterProfiles && story.extractedCharacterProfiles.length > 0
+          ? story.extractedCharacterProfiles
+          : parsed.characters,
+      importedSourceIds: Array.from(
+        new Set([...(story.importedSourceIds || []), matchingBibleSource.id])
+      ),
+    };
+    await repo.saveImportedStory(updatedStory);
+
+    const updatedBook: BookRecord = {
+      ...book,
+      hasStoryBible: true,
+      storyBibleId: matchingBibleSource.id,
+      storyBibleUpdatedAt: updatedStory.storyBibleUpdatedAt,
+    };
+    await repo.saveBook(updatedBook);
+
+    return { story: updatedStory, book: updatedBook, recovered: true };
   }
 }

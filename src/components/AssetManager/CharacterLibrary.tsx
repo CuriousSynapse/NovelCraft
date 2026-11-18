@@ -22,6 +22,12 @@ import {
 import { CharacterAppearanceModal } from './CharacterAppearanceModal';
 import { FallbackSprite } from '../common/FallbackSprite';
 import {
+  DEFAULT_CHARACTER_POSITION,
+  DEFAULT_CHARACTER_SCALE,
+  DEFAULT_CHARACTER_Y,
+  getPositionPresetX,
+} from '../../services/stagePositioning';
+import {
   User,
   Plus,
   Upload,
@@ -101,8 +107,10 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
   const [newCharAppearance, setNewCharAppearance] = useState('');
   const [newCharIsShared, setNewCharIsShared] = useState(true);
   const [newCharTags, setNewCharTags] = useState('');
-  const [newCharDefaultPos, setNewCharDefaultPos] = useState<'left' | 'center' | 'right'>('center');
-  const [newCharScale, setNewCharScale] = useState(1.0);
+  const [newCharDefaultPos, setNewCharDefaultPos] = useState<'left' | 'center' | 'right'>(
+    DEFAULT_CHARACTER_POSITION
+  );
+  const [newCharScale, setNewCharScale] = useState(DEFAULT_CHARACTER_SCALE);
 
   // Age-based appearance tabs & modal state
   const [selectedViewAge, setSelectedViewAge] = useState<number | 'base'>('base');
@@ -281,6 +289,11 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
           ? Math.floor(Number(newCharBirthYear.trim()))
           : undefined;
 
+      const positionChanged =
+        Boolean(existing) && existing?.defaultPosition !== newCharDefaultPos;
+      const scaleChanged =
+        Boolean(existing) && Math.abs((existing?.defaultScale ?? 1.0) - newCharScale) > 0.005;
+
       let baseChar: CharacterAsset = {
         ...(existing || ({} as any)),
         id: cleanId,
@@ -298,6 +311,25 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
         tags: newCharTags.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean),
         defaultScale: newCharScale,
         defaultPosition: newCharDefaultPos,
+        defaultStaging: !existing
+          ? {
+              x: getPositionPresetX(newCharDefaultPos),
+              y: DEFAULT_CHARACTER_Y,
+              scale: newCharScale,
+              flipped: false,
+              expression: 'neutral',
+              updatedAt: now,
+            }
+          : existing.defaultStaging
+          ? {
+              ...existing.defaultStaging,
+              x: positionChanged
+                ? getPositionPresetX(newCharDefaultPos)
+                : existing.defaultStaging.x,
+              scale: scaleChanged ? newCharScale : existing.defaultStaging.scale,
+              updatedAt: positionChanged || scaleChanged ? now : existing.defaultStaging.updatedAt,
+            }
+          : undefined,
         bookId: newCharIsShared ? undefined : (existing?.bookId || activeBook?.id),
         isShared: newCharIsShared,
         initializationStatus: existing?.initializationStatus || 'initialized',
@@ -554,8 +586,8 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
               setNewCharAppearance('');
               setNewCharIsShared(!activeBook);
               setNewCharTags('');
-              setNewCharDefaultPos('center');
-              setNewCharScale(1.0);
+              setNewCharDefaultPos(DEFAULT_CHARACTER_POSITION);
+              setNewCharScale(DEFAULT_CHARACTER_SCALE);
               setIsCharModalOpen(true);
             }}
             className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium rounded-lg border border-slate-700 transition-colors flex items-center gap-1.5 cursor-pointer"
@@ -724,8 +756,8 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                       setNewCharAppearance(activeChar.appearance || '');
                       setNewCharIsShared(activeChar.isShared !== false && !activeChar.bookId);
                       setNewCharTags((activeChar.tags || []).join(', '));
-                      setNewCharDefaultPos(activeChar.defaultPosition || 'center');
-                      setNewCharScale(activeChar.defaultScale || 1.0);
+                      setNewCharDefaultPos(activeChar.defaultPosition || DEFAULT_CHARACTER_POSITION);
+                      setNewCharScale(activeChar.defaultScale || DEFAULT_CHARACTER_SCALE);
                       setIsCharModalOpen(true);
                     }}
                     className="p-1.5 text-slate-400 hover:text-amber-400 rounded-lg hover:bg-slate-800 transition-colors"
@@ -1536,9 +1568,9 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                     onChange={(e) => setNewCharDefaultPos(e.target.value as any)}
                     className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-200"
                   >
-                    <option value="left">Left (25%)</option>
+                    <option value="left">Left (22%)</option>
                     <option value="center">Center (50%)</option>
-                    <option value="right">Right (75%)</option>
+                    <option value="right">Right (78% - Default)</option>
                   </select>
                 </div>
                 <div>

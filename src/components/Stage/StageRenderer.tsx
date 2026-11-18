@@ -420,61 +420,74 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
           return (
             <div
               key={`${placement.characterId}-${index}`}
-              ref={(el) => {
-                slotRefs.current[index] = el;
-              }}
-              onPointerDown={(e) => handleSpritePointerDown(e, index, placement)}
-              onClick={(e) => {
-                if (interactiveSelect) {
-                  e.stopPropagation();
-                  interactiveSelect(index);
-                }
-              }}
-              data-char-id={placement.characterId}
-              data-char-scale={scale}
-              className={`absolute ${stageLayout.positionClasses} ${
-                isActivelyInteracting ? 'transition-none' : 'transition-all duration-300 ease-out'
-              } pointer-events-auto ${editable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} ${
-                editable && isSelected
-                  ? 'ring-2 ring-amber-400 bg-amber-400/[0.03]'
-                  : isSelected
-                  ? 'ring-2 ring-amber-400 ring-offset-2 ring-offset-black/50 rounded-lg'
-                  : editable
-                  ? 'hover:ring-1 hover:ring-amber-300/60'
-                  : ''
+              className={`absolute inset-0 pointer-events-none ${
+                isActivelyInteracting ? 'transition-none' : 'transition-transform duration-300 ease-out'
               }`}
               style={{
-                ...stageLayout.transformStyle,
                 zIndex: isSpeaking ? 20 + index : 10 + index,
-                filter: isSpeaking
-                  ? 'drop-shadow(0 0 16px rgba(251, 191, 36, 0.4))'
-                  : 'drop-shadow(0 10px 20px rgba(0, 0, 0, 0.6))',
-                opacity: isSpeaking ? 1 : 0.92,
-                touchAction: editable ? 'none' : undefined,
+                transform: `translate(${stageLayout.x}%, ${stageLayout.y}%)`,
               }}
             >
-              {charDef && spriteUrl && resolvedAgeInfo.status === 'resolved' ? (
-                <img
-                  src={spriteUrl}
-                  alt={`${displayName} - ${resolvedAgeInfo.expressionUsed || placement.expression}`}
-                  className="h-full max-h-full w-auto object-contain select-none pointer-events-none drop-shadow-xl"
-                  draggable={false}
-                />
-              ) : (
-                <FallbackSprite
-                  characterId={placement.characterId}
-                  characterName={displayName}
-                  expression={placement.expression}
-                  currentAge={resolvedAgeInfo.targetCurrentAge}
-                  appearanceAge={resolvedAgeInfo.displayAppearanceAge}
-                  actionLabel={isMissingAgedSprite ? 'Initialize New Appearance' : 'Initialize Character'}
-                  onInitializeClick={
-                    onInitializeCharacter
-                      ? () => onInitializeCharacter(placement)
-                      : undefined
+              <div
+                ref={(el) => {
+                  slotRefs.current[index] = el;
+                }}
+                onPointerDown={(e) => handleSpritePointerDown(e, index, placement)}
+                onClick={(e) => {
+                  if (interactiveSelect) {
+                    e.stopPropagation();
+                    interactiveSelect(index);
                   }
-                />
-              )}
+                }}
+                data-char-id={placement.characterId}
+                data-char-x={stageLayout.x}
+                data-char-y={stageLayout.y}
+                data-char-scale={scale}
+                className={`absolute top-0 left-0 h-[78%] w-auto max-w-none flex items-end justify-center ${
+                  isActivelyInteracting
+                    ? 'transition-none'
+                    : 'transition-[transform,opacity,filter] duration-300 ease-out'
+                } pointer-events-auto ${editable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} ${
+                  editable && isSelected
+                    ? 'ring-2 ring-amber-400 bg-amber-400/[0.03]'
+                    : isSelected
+                    ? 'ring-2 ring-amber-400 ring-offset-2 ring-offset-black/50 rounded-lg'
+                    : editable
+                    ? 'hover:ring-1 hover:ring-amber-300/60'
+                    : ''
+                }`}
+                style={{
+                  transformOrigin: '50% 50%',
+                  transform: `translate(-50%, -50%) scale(${scale})${isFlipped ? ' scaleX(-1)' : ''}`,
+                  filter: isSpeaking
+                    ? 'drop-shadow(0 0 16px rgba(251, 191, 36, 0.4))'
+                    : 'drop-shadow(0 10px 20px rgba(0, 0, 0, 0.6))',
+                  opacity: isSpeaking ? 1 : 0.92,
+                  touchAction: editable ? 'none' : undefined,
+                }}
+              >
+                {charDef && spriteUrl && resolvedAgeInfo.status === 'resolved' ? (
+                  <img
+                    src={spriteUrl}
+                    alt={`${displayName} - ${resolvedAgeInfo.expressionUsed || placement.expression}`}
+                    className="h-full max-h-full w-auto max-w-none shrink-0 object-contain select-none pointer-events-none drop-shadow-xl"
+                    draggable={false}
+                  />
+                ) : (
+                  <FallbackSprite
+                    characterId={placement.characterId}
+                    characterName={displayName}
+                    expression={placement.expression}
+                    currentAge={resolvedAgeInfo.targetCurrentAge}
+                    appearanceAge={resolvedAgeInfo.displayAppearanceAge}
+                    actionLabel={isMissingAgedSprite ? 'Initialize New Appearance' : 'Initialize Character'}
+                    onInitializeClick={
+                      onInitializeCharacter
+                        ? () => onInitializeCharacter(placement)
+                        : undefined
+                    }
+                  />
+                )}
 
               {/* Photoshop-Style Corner Resize Handles on Selected Sprite (Editor only) */}
               {editable && isSelected && (
@@ -561,6 +574,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                 <span className="text-slate-300">
                   {resolvedAgeInfo.expressionUsed || placement.expression}
                 </span>
+              </div>
               </div>
             </div>
           );

@@ -152,6 +152,27 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     return this.dbPromise;
   }
 
+  private waitTransaction(tx: IDBTransaction, req: IDBRequest | null, context: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const fail = (err: any) => {
+        if (settled) return;
+        settled = true;
+        reject(err || new Error(`IndexedDB ${context} failed.`));
+      };
+      if (req) {
+        req.onerror = () => fail(req.error || tx.error);
+      }
+      tx.oncomplete = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      tx.onerror = () => fail(tx.error || req?.error);
+      tx.onabort = () => fail(tx.error || req?.error || new Error(`IndexedDB ${context} transaction aborted.`));
+    });
+  }
+
   // --- Backgrounds ---
   async getBackgrounds(): Promise<BackgroundAsset[]> {
     const db = await this.getDB();
@@ -180,13 +201,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     if (imageBlob) {
       await this.saveBlob(bg.blobId, imageBlob);
     }
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('backgrounds', 'readwrite');
-      const store = tx.objectStore('backgrounds');
-      const req = store.put(bg);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('backgrounds', 'readwrite');
+    const store = tx.objectStore('backgrounds');
+    const req = store.put(bg);
+    return this.waitTransaction(tx, req, `saveBackground(${bg.id})`);
   }
 
   async deleteBackground(id: string): Promise<void> {
@@ -244,13 +262,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
 
   async saveCharacter(char: CharacterAsset): Promise<void> {
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('characters', 'readwrite');
-      const store = tx.objectStore('characters');
-      const req = store.put(char);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('characters', 'readwrite');
+    const store = tx.objectStore('characters');
+    const req = store.put(char);
+    return this.waitTransaction(tx, req, `saveCharacter(${char.id})`);
   }
 
   async saveCharacterExpression(
@@ -364,13 +379,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       }
     }
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('characters', 'readwrite');
-      const store = tx.objectStore('characters');
-      const req = store.delete(id);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('characters', 'readwrite');
+    const store = tx.objectStore('characters');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteCharacter(${id})`);
   }
 
   // --- Blobs ---
@@ -403,13 +415,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       URL.revokeObjectURL(this.urlCache.get(blobId)!);
       this.urlCache.delete(blobId);
     }
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('blobs', 'readwrite');
-      const store = tx.objectStore('blobs');
-      const req = store.put(blob, blobId);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('blobs', 'readwrite');
+    const store = tx.objectStore('blobs');
+    const req = store.put(blob, blobId);
+    return this.waitTransaction(tx, req, `saveBlob(${blobId})`);
   }
 
   async deleteBlob(blobId: string): Promise<void> {
@@ -418,13 +427,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       this.urlCache.delete(blobId);
     }
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('blobs', 'readwrite');
-      const store = tx.objectStore('blobs');
-      const req = store.delete(blobId);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('blobs', 'readwrite');
+    const store = tx.objectStore('blobs');
+    const req = store.delete(blobId);
+    return this.waitTransaction(tx, req, `deleteBlob(${blobId})`);
   }
 
   // --- Scenes ---
@@ -452,24 +458,18 @@ export class IndexedDBAssetRepository implements IAssetRepository {
 
   async saveScene(scene: SceneConfig): Promise<void> {
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('scenes', 'readwrite');
-      const store = tx.objectStore('scenes');
-      const req = store.put(scene);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('scenes', 'readwrite');
+    const store = tx.objectStore('scenes');
+    const req = store.put(scene);
+    return this.waitTransaction(tx, req, `saveScene(${scene.id})`);
   }
 
   async deleteScene(id: string): Promise<void> {
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('scenes', 'readwrite');
-      const store = tx.objectStore('scenes');
-      const req = store.delete(id);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('scenes', 'readwrite');
+    const store = tx.objectStore('scenes');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteScene(${id})`);
   }
 
   // --- Imported Stories & Story Bibles ---
@@ -543,24 +543,18 @@ export class IndexedDBAssetRepository implements IAssetRepository {
 
   async saveImportedStory(story: ImportedStoryRecord): Promise<void> {
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('imported_stories', 'readwrite');
-      const store = tx.objectStore('imported_stories');
-      const req = store.put(story);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('imported_stories', 'readwrite');
+    const store = tx.objectStore('imported_stories');
+    const req = store.put(story);
+    return this.waitTransaction(tx, req, `saveImportedStory(${story.id})`);
   }
 
   async deleteImportedStory(id: string): Promise<void> {
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('imported_stories', 'readwrite');
-      const store = tx.objectStore('imported_stories');
-      const req = store.delete(id);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('imported_stories', 'readwrite');
+    const store = tx.objectStore('imported_stories');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteImportedStory(${id})`);
   }
 
   async getActiveStoryId(): Promise<string | null> {
@@ -576,13 +570,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
 
   async setActiveStoryId(id: string | null): Promise<void> {
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('settings', 'readwrite');
-      const store = tx.objectStore('settings');
-      const req = id ? store.put(id, 'active_story_id') : store.delete('active_story_id');
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('settings', 'readwrite');
+    const store = tx.objectStore('settings');
+    const req = id ? store.put(id, 'active_story_id') : store.delete('active_story_id');
+    return this.waitTransaction(tx, req, `setActiveStoryId(${id})`);
   }
 
   // --- Imported Sources (Raw backup & provenance tracking) ---
@@ -638,13 +629,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       return;
     }
 
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('imported_sources', 'readwrite');
-      const store = tx.objectStore('imported_sources');
-      const req = store.put(source);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('imported_sources', 'readwrite');
+    const store = tx.objectStore('imported_sources');
+    const req = store.put(source);
+    return this.waitTransaction(tx, req, `saveImportedSource(${source.id})`);
   }
 
   async deleteImportedSource(id: string): Promise<void> {
@@ -656,13 +644,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       return;
     }
 
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('imported_sources', 'readwrite');
-      const store = tx.objectStore('imported_sources');
-      const req = store.delete(id);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('imported_sources', 'readwrite');
+    const store = tx.objectStore('imported_sources');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteImportedSource(${id})`);
   }
 
   async migrateToUnifiedBookSources(): Promise<{ migratedCount: number; backupKey: string }> {
@@ -782,13 +767,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
 
   async saveBook(book: BookRecord): Promise<void> {
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('books', 'readwrite');
-      const store = tx.objectStore('books');
-      const req = store.put(book);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('books', 'readwrite');
+    const store = tx.objectStore('books');
+    const req = store.put(book);
+    return this.waitTransaction(tx, req, `saveBook(${book.id})`);
   }
 
   async deleteBook(id: string): Promise<void> {
@@ -797,13 +779,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     if (activeId === id) {
       await this.setActiveBookId(null);
     }
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('books', 'readwrite');
-      const store = tx.objectStore('books');
-      const req = store.delete(id);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('books', 'readwrite');
+    const store = tx.objectStore('books');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteBook(${id})`);
   }
 
   async getActiveBookId(): Promise<string | null> {
@@ -815,13 +794,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       await this.saveSetting('active_book_id', id);
     } else {
       const db = await this.getDB();
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction('settings', 'readwrite');
-        const store = tx.objectStore('settings');
-        const req = store.delete('active_book_id');
-        req.onsuccess = () => resolve();
-        req.onerror = () => reject(req.error);
-      });
+      const tx = db.transaction('settings', 'readwrite');
+      const store = tx.objectStore('settings');
+      const req = store.delete('active_book_id');
+      await this.waitTransaction(tx, req, 'deleteActiveBookId');
     }
   }
 
@@ -839,13 +815,10 @@ export class IndexedDBAssetRepository implements IAssetRepository {
 
   async saveSetting<T = any>(key: string, value: T): Promise<void> {
     const db = await this.getDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('settings', 'readwrite');
-      const store = tx.objectStore('settings');
-      const req = store.put(value, key);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
-    });
+    const tx = db.transaction('settings', 'readwrite');
+    const store = tx.objectStore('settings');
+    const req = store.put(value, key);
+    return this.waitTransaction(tx, req, `saveSetting(${key})`);
   }
 
   // --- Safe Pre-Migration Backup & Migration ---

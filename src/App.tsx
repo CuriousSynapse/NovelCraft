@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   BackgroundAsset,
   CharacterAsset,
@@ -24,7 +24,18 @@ import {
   filterCharactersForBook,
 } from './services/assetMatcher';
 import { filterScenesForBook } from './services/scenePersistenceService';
-import { migrateLegacyStagingData } from './services/characterStagingService';
+import {
+  getCharacterGlobalDefaultStaging,
+  migrateLegacyStagingData,
+  stagingConfigToPlacement,
+} from './services/characterStagingService';
+import { SourceManagerService } from './services/sourceManager';
+import {
+  exitFullscreenSafe,
+  getActiveFullscreenElement,
+  requestFullscreenSafe,
+  resolveFocusShortcutAction,
+} from './services/focusModeUtils';
 
 export default function App() {
   // Navigation: My Library is the default starting screen
@@ -53,12 +64,99 @@ export default function App() {
     thinkingMode: false,
     reasoningEffort: 'high',
     maxOutputTokens: 4096,
+    requestTimeoutSeconds: 180,
+    streamInactivityTimeoutSeconds: 60,
   });
 
   const [storagePercent, setStoragePercent] = useState(0);
   const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
   const [isStoryImportOpen, setIsStoryImportOpen] = useState(false);
   const [isInitialized, setIsInitialized] = useState(false);
+
+  // Immersive Focus Mode state (shared single StoryEngine instance)
+  const [isFocusMode, setIsFocusMode] = useState(false);
+  const focusContainerRef = useRef<HTMLDivElement>(null);
+  const nativeFullscreenActiveRef = useRef(false);
+
+  const enterFocusMode = useCallback(() => {
+    setIsFocusMode(true);
+    requestFullscreenSafe(focusContainerRef.current).then((ok) => {
+      nativeFullscreenActiveRef.current = ok;
+    });
+  }, []);
+
+  const exitFocusMode = useCallback(() => {
+    setIsFocusMode(false);
+    if (getActiveFullscreenElement()) {
+      exitFullscreenSafe().finally(() => {
+        nativeFullscreenActiveRef.current = false;
+      });
+    } else {
+      nativeFullscreenActiveRef.current = false;
+    }
+  }, []);
+
+  const toggleFocusMode = useCallback(() => {
+    if (isFocusMode) {
+      exitFocusMode();
+    } else {
+      enterFocusMode();
+    }
+  }, [isFocusMode, enterFocusMode, exitFocusMode]);
+
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      const fsEl = getActiveFullscreenElement();
+      if (!fsEl && nativeFullscreenActiveRef.current) {
+        nativeFullscreenActiveRef.current = false;
+        setIsFocusMode(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeView !== 'play' && isFocusMode) {
+      exitFocusMode();
+    }
+  }, [activeView, isFocusMode, exitFocusMode]);
+
+  useEffect(() => {
+    const hasAppModal = isAiSettingsOpen || isStoryImportOpen || isManageSourcesOpen;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const hasAnyDomModal = Boolean(
+        hasAppModal || document.querySelector('[role="dialog"][aria-modal="true"]')
+      );
+      const action = resolveFocusShortcutAction({
+        event: e,
+        isFocusMode,
+        activeView,
+        hasOpenModal: hasAnyDomModal,
+      });
+      if (action === 'toggle') {
+        e.preventDefault();
+        toggleFocusMode();
+      } else if (action === 'exit') {
+        e.preventDefault();
+        exitFocusMode();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    isFocusMode,
+    activeView,
+    isAiSettingsOpen,
+    isStoryImportOpen,
+    isManageSourcesOpen,
+    toggleFocusMode,
+    exitFocusMode,
+  ]);
 
   // Load all data from IndexedDB
   const reloadData = useCallback(async () => {
@@ -117,17 +215,14 @@ export default function App() {
       if (!resolvedBook && allBooks.length > 0) {
         resolvedBook = allBooks[0];
       }
-      setActiveBook(resolvedBook);
-
       // Resolve Active Story linked to the active book
+      let resolvedStory: ImportedStoryRecord | null = null;
       if (resolvedBook) {
         const linkedStory = stories.find((s) => s.id === resolvedBook.activeStoryId);
         if (linkedStory) {
-          setActiveStory(linkedStory);
+          resolvedStory = linkedStory;
         } else {
-          // If story not in cached list, query directly from storage
-          const queried = await assetRepository.getImportedStory(resolvedBook.activeStoryId);
-          setActiveStory(queried);
+          resolvedStory = await assetRepository.getImportedStory(resolvedBook.activeStoryId);
         }
         if (resolvedBook.aiConfiguration) {
           setAiConfig((prev) => ({
@@ -139,9 +234,22 @@ export default function App() {
         }
       } else if (storedActiveStoryId) {
         const found = stories.find((s) => s.id === storedActiveStoryId);
-        setActiveStory(found || stories[0] || null);
+        resolvedStory = found || stories[0] || null;
       } else if (stories.length > 0) {
-        setActiveStory(stories[0]);
+        resolvedStory = stories[0];
+      }
+
+      const recovered = await SourceManagerService.recoverLinkedStoryBible(resolvedBook, resolvedStory);
+      const finalBook = recovered.book || resolvedBook;
+      const finalStory = recovered.story || resolvedStory;
+
+      setActiveBook(finalBook);
+      setActiveStory(finalStory);
+      if (finalBook && recovered.recovered) {
+        setBooks((prev) => prev.map((b) => (b.id === finalBook.id ? finalBook : b)));
+      }
+      if (finalStory && recovered.recovered) {
+        setImportedStories((prev) => prev.map((s) => (s.id === finalStory.id ? finalStory : s)));
       }
     } catch (err) {
       console.error('Failed to load data from IndexedDB:', err);
@@ -182,7 +290,7 @@ export default function App() {
   }, [reloadData]);
 
   // Handle Book Switching with Strict Isolation & Explicit Error Reporting
-  const handleSelectBook = async (bookId: string) => {
+  const handleSelectBook = async (bookId: string): Promise<boolean> => {
     try {
       setBookLoadError(null);
 
@@ -198,7 +306,7 @@ export default function App() {
       const targetBook = await assetRepository.getBook(bookId);
       if (!targetBook) {
         setBookLoadError(`Unable to load book: Book record "${bookId}" was not found in storage.`);
-        return;
+        return false;
       }
 
       // 3. Fetch the linked story record
@@ -208,44 +316,57 @@ export default function App() {
         setBookLoadError(
           `Unable to load book "${targetBook.title}": Linked story context was not found. Please verify library integrity.`
         );
-        return;
+        return false;
       }
 
+      // 3b. Recover any unlinked Story Bible stored in story text or imported_sources
+      const recovered = await SourceManagerService.recoverLinkedStoryBible(targetBook, linkedStory);
+      const effectiveBook = recovered.book || targetBook;
+      const effectiveStory = recovered.story || linkedStory;
+
       // 4. Update active references in storage and state
-      await assetRepository.setActiveBookId(targetBook.id);
-      await assetRepository.setActiveStoryId(linkedStory.id);
+      await assetRepository.setActiveBookId(effectiveBook.id);
+      await assetRepository.setActiveStoryId(effectiveStory.id);
 
       // 5. Update book lastPlayedAt
       const updatedBook: BookRecord = {
-        ...targetBook,
+        ...effectiveBook,
         lastPlayedAt: Date.now(),
         updatedAt: Date.now(),
       };
       await assetRepository.saveBook(updatedBook);
 
       setActiveBook(updatedBook);
-      setActiveStory(linkedStory);
+      setActiveStory(effectiveStory);
+      setImportedStories((prev) => {
+        const exists = prev.some((s) => s.id === effectiveStory.id);
+        return exists
+          ? prev.map((s) => (s.id === effectiveStory.id ? effectiveStory : s))
+          : [effectiveStory, ...prev];
+      });
       setSceneForEditor(null);
       setCurrentSceneForPlay(null);
 
       // 6. Sync independent AI configuration if present
-      if (targetBook.aiConfiguration) {
+      if (effectiveBook.aiConfiguration) {
         setAiConfig((prev) => ({
           ...prev,
-          ...targetBook.aiConfiguration,
-          deepseekApiKey: targetBook.aiConfiguration?.deepseekApiKey || prev.deepseekApiKey,
-          fishAudioApiKey: targetBook.aiConfiguration?.fishAudioApiKey || prev.fishAudioApiKey,
+          ...effectiveBook.aiConfiguration,
+          deepseekApiKey: effectiveBook.aiConfiguration?.deepseekApiKey || prev.deepseekApiKey,
+          fishAudioApiKey: effectiveBook.aiConfiguration?.fishAudioApiKey || prev.fishAudioApiKey,
         }));
       }
 
       // Refresh books list to reflect updated order
       const allBooks = await assetRepository.getBooks();
       setBooks(allBooks);
+      return true;
     } catch (err: any) {
       console.error('Failed to switch book:', err);
       setBookLoadError(
         `Unable to load book: ${err?.message || 'An unexpected error occurred during book activation.'}`
       );
+      return false;
     }
   };
 
@@ -326,14 +447,20 @@ export default function App() {
       backgroundId: bg.id,
       characters: characters[0]
         ? [
-            {
-              characterId: characters[0].id,
-              expression: characters[0].defaultExpression || 'neutral',
-              position: 'center',
-              scale: 1.0,
-              yOffset: 0,
-              isSpeaking: true,
-            },
+            stagingConfigToPlacement(
+              {
+                characterId: characters[0].id,
+                characterName: characters[0].name,
+                expression: characters[0].defaultExpression || 'neutral',
+                isSpeaking: true,
+              },
+              getCharacterGlobalDefaultStaging(
+                characters[0].id,
+                characters[0].name,
+                characters,
+                activeBook
+              )
+            ),
           ]
         : [],
       createdAt: Date.now(),
@@ -412,7 +539,27 @@ export default function App() {
     await reloadData();
   };
 
-  // Handle updating active story (e.g. Story Bible edits, turn generation, or continuation points)
+  // Atomic React state sync AFTER StoryEngine has already persisted once to IndexedDB
+  const handleCommitStoryProgress = useCallback(
+    (updatedStory: ImportedStoryRecord | null, updatedBook: BookRecord | null) => {
+      if (updatedStory) {
+        setActiveStory(updatedStory);
+        setImportedStories((prev) => {
+          const exists = prev.some((s) => s.id === updatedStory.id);
+          return exists
+            ? prev.map((s) => (s.id === updatedStory.id ? updatedStory : s))
+            : [updatedStory, ...prev];
+        });
+      }
+      if (updatedBook) {
+        setActiveBook(updatedBook);
+        setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+      }
+    },
+    []
+  );
+
+  // Handle updating active story (e.g. Story Bible edits or continuation points)
   const handleUpdateActiveStory = async (updated: ImportedStoryRecord) => {
     setActiveStory(updated);
     setImportedStories((prev) => {
@@ -424,15 +571,18 @@ export default function App() {
     });
     await assetRepository.saveImportedStory(updated);
 
-    // Update active book timestamp
+    // Update active book timestamp safely using latest activeBook reference
     if (activeBook && activeBook.activeStoryId === updated.id) {
       const updatedBook: BookRecord = {
         ...activeBook,
+        hasStoryBible: updated.hasStoryBible,
+        ...(updated.storyBiblePolicy ? { storyBiblePolicy: updated.storyBiblePolicy } : {}),
         lastPlayedAt: Date.now(),
         updatedAt: Date.now(),
       };
       await assetRepository.saveBook(updatedBook);
       setActiveBook(updatedBook);
+      setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
     }
   };
 
@@ -526,21 +676,28 @@ export default function App() {
     );
   }
 
-  return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col antialiased selection:bg-amber-500 selection:text-slate-950 font-sans">
-      {/* Top Navigation */}
-      <Navbar
-        activeView={activeView}
-        onSelectView={setActiveView}
-        onOpenAiSettings={() => setIsAiSettingsOpen(true)}
-        onQuickExport={handleQuickExport}
-        onOpenStoryImport={() => (activeBook ? setIsManageSourcesOpen(true) : setIsStoryImportOpen(true))}
-        storageUsagePercent={storagePercent}
-        activeBookTitle={activeBook?.title}
-      />
+  const isPlayFocusActive = isFocusMode && activeView === 'play';
 
-      {/* Book Load Error Banner (Visible when book loading fails) */}
-      {bookLoadError && (
+  return (
+    <div
+      ref={focusContainerRef}
+      className="min-h-screen bg-slate-950 text-slate-100 flex flex-col antialiased selection:bg-amber-500 selection:text-slate-950 font-sans"
+    >
+      {/* Top Navigation (hidden in immersive Focus Mode) */}
+      {!isPlayFocusActive && (
+        <Navbar
+          activeView={activeView}
+          onSelectView={setActiveView}
+          onOpenAiSettings={() => setIsAiSettingsOpen(true)}
+          onQuickExport={handleQuickExport}
+          onOpenStoryImport={() => (activeBook ? setIsManageSourcesOpen(true) : setIsStoryImportOpen(true))}
+          storageUsagePercent={storagePercent}
+          activeBookTitle={activeBook?.title}
+        />
+      )}
+
+      {/* Book Load Error Banner (Visible when book loading fails, hidden in Focus Mode) */}
+      {bookLoadError && !isPlayFocusActive && (
         <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-4">
           <div className="p-4 bg-red-950/80 border border-red-800 rounded-2xl text-red-200 text-xs sm:text-sm flex items-start justify-between gap-3 shadow-lg">
             <div className="flex items-start gap-3">
@@ -561,7 +718,13 @@ export default function App() {
       )}
 
       {/* Main Content Viewport */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-12">
+      <main
+        className={
+          isPlayFocusActive
+            ? 'fixed inset-0 z-50 w-screen h-[100dvh] overflow-hidden bg-slate-950 p-0'
+            : 'flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-12'
+        }
+      >
         {/* Top-Level Section: My Library */}
         {activeView === 'books' && (
           <BookLibrary
@@ -587,6 +750,7 @@ export default function App() {
             activeBook={activeBook}
             onUpdateActiveStory={handleUpdateActiveStory}
             onUpdateActiveBook={handleUpdateActiveBook}
+            onCommitStoryProgress={handleCommitStoryProgress}
             onRefreshAssets={reloadData}
             onOpenStoryImport={() => setIsManageSourcesOpen(true)}
             onOpenManageSources={() => setIsManageSourcesOpen(true)}
@@ -597,6 +761,9 @@ export default function App() {
               setSceneForEditor(scene);
               setActiveView('editor');
             }}
+            isFocusMode={isFocusMode}
+            onToggleFocusMode={toggleFocusMode}
+            onExitFocusMode={exitFocusMode}
           />
         )}
 

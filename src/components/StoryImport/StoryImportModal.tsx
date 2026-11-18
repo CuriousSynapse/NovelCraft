@@ -15,10 +15,6 @@ import {
 } from '../../services/storyImporter';
 import { assetRepository } from '../../services/storage/assetRepository';
 import {
-  createDemoDeepSeekStoryRecord,
-  ensureHospitalWingBackgroundExists,
-} from '../../services/seedData';
-import {
   BookOpen,
   FileText,
   MessageSquare,
@@ -309,22 +305,6 @@ export const StoryImportModal: React.FC<StoryImportModalProps> = ({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={async () => {
-                await ensureHospitalWingBackgroundExists();
-                const demo = createDemoDeepSeekStoryRecord();
-                await assetRepository.saveImportedStory(demo);
-                await assetRepository.setActiveStoryId(demo.id);
-                onImportComplete(demo);
-                onClose();
-              }}
-              className="px-3 py-1.5 bg-cyan-950/60 hover:bg-cyan-900/80 text-cyan-300 rounded-lg border border-cyan-700/60 flex items-center gap-1.5 text-xs font-medium cursor-pointer"
-              title="Instantly test with the Hospital Wing demo"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-              Load Hospital Wing Demo
-            </button>
             <button
               onClick={onClose}
               className="text-slate-400 hover:text-slate-200 text-xl leading-none p-1 cursor-pointer"

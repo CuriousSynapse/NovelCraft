@@ -1,8 +1,9 @@
 import React, { useState, useRef } from 'react';
-import { ImportedStoryRecord, BookRecord } from '../../types/vn';
+import { ImportedStoryRecord, BookRecord, StoryBiblePolicy } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
 import { SourceManagerService } from '../../services/sourceManager';
 import { StoryImporterService } from '../../services/storyImporter';
+import { resolveStoryBiblePolicy } from '../../services/storyBiblePolicy';
 import {
   BookOpen,
   FileText,
@@ -24,6 +25,7 @@ interface StoryBibleModalProps {
   story: ImportedStoryRecord;
   activeBook?: BookRecord | null;
   onUpdateStory: (updatedStory: ImportedStoryRecord) => void;
+  onUpdateBook?: (updatedBook: BookRecord) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -31,10 +33,12 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
   story,
   activeBook,
   onUpdateStory,
+  onUpdateBook,
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<'editor' | 'upload' | 'original' | 'rules'>('editor');
   const [editedText, setEditedText] = useState(story.editedStoryBibleText || story.originalStoryBibleText || '');
+  const [policy, setPolicy] = useState<StoryBiblePolicy>(resolveStoryBiblePolicy(activeBook, story));
   const [isSaving, setIsSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -86,7 +90,7 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
     setSavedSuccess(null);
 
     try {
-      const bookId = activeBook?.id || 'book_the_grey_line_1';
+      const bookId = activeBook?.id || 'book_the_grey_line';
       const result = await SourceManagerService.integrateStoryBibleIntoBook({
         bookId,
         fileName: uploadFile.name,
@@ -97,6 +101,17 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
       // Update story context
       onUpdateStory(result.updatedStory);
       setEditedText(result.updatedStory.editedStoryBibleText);
+      setPolicy(resolveStoryBiblePolicy(activeBook, result.updatedStory));
+      if (activeBook && onUpdateBook) {
+        await onUpdateBook({
+          ...activeBook,
+          hasStoryBible: true,
+          storyBiblePolicy: result.updatedStory.storyBiblePolicy,
+          storyBibleId: result.newSource.id,
+          storyBibleUpdatedAt: result.updatedStory.storyBibleUpdatedAt,
+          updatedAt: Date.now(),
+        });
+      }
 
       setSavedSuccess(
         `✓ Story Bible "${uploadFile.name}" successfully integrated into ${activeBook?.title || 'active book'}! Extracted ${result.extractedRulesCount} canon rules and ${result.extractedProfilesCount} character profiles.`
@@ -115,6 +130,38 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
     }
   };
 
+  // Persist Policy selection directly to Book & Story
+  const handlePolicyChange = async (nextPolicy: StoryBiblePolicy) => {
+    setPolicy(nextPolicy);
+    setErrorMessage(null);
+    const timestamp = Date.now();
+    const updatedStory: ImportedStoryRecord = {
+      ...story,
+      storyBiblePolicy: nextPolicy,
+      updatedAt: timestamp,
+    };
+    await assetRepository.saveImportedStory(updatedStory);
+    onUpdateStory(updatedStory);
+
+    if (activeBook) {
+      const updatedBook: BookRecord = {
+        ...activeBook,
+        storyBiblePolicy: nextPolicy,
+        updatedAt: timestamp,
+      };
+      await assetRepository.saveBook(updatedBook);
+      await onUpdateBook?.(updatedBook);
+    }
+    setSavedSuccess(
+      nextPolicy === 'required'
+        ? '✓ Story Bible policy set to Required.'
+        : nextPolicy === 'none'
+        ? '✓ Story Bible policy set to No Story Bible Needed.'
+        : '✓ Story Bible policy set to Optional.'
+    );
+    setTimeout(() => setSavedSuccess(null), 2500);
+  };
+
   // Save changes from manual text editor & re-extract canon
   const handleSaveEditor = async (reExtractRules: boolean = false) => {
     setIsSaving(true);
@@ -122,6 +169,41 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
     setSavedSuccess(null);
 
     try {
+      const trimmedEdited = editedText.trim();
+      const timestamp = Date.now();
+
+      if (!trimmedEdited) {
+        if (policy === 'required') {
+          setErrorMessage('Story Bible policy is set to Required. Please enter Story Bible text or switch the policy to Optional / Not Needed.');
+          return;
+        }
+        const clearedStory: ImportedStoryRecord = {
+          ...story,
+          editedStoryBibleText: '',
+          originalStoryBibleText: '',
+          hasStoryBible: false,
+          storyBiblePolicy: policy,
+          extractedContinuityRules: [],
+          extractedCharacterProfiles: [],
+          updatedAt: timestamp,
+        };
+        await assetRepository.saveImportedStory(clearedStory);
+        onUpdateStory(clearedStory);
+        if (activeBook) {
+          const updatedBook: BookRecord = {
+            ...activeBook,
+            hasStoryBible: false,
+            storyBiblePolicy: policy,
+            updatedAt: timestamp,
+          };
+          await assetRepository.saveBook(updatedBook);
+          await onUpdateBook?.(updatedBook);
+        }
+        setSavedSuccess('✓ Optional Story Bible cleared.');
+        setTimeout(() => setSavedSuccess(null), 3000);
+        return;
+      }
+
       const validation = SourceManagerService.validateStoryBibleText(editedText);
       if (!validation.isValid) {
         setErrorMessage(validation.error || 'Story Bible text must contain readable words.');
@@ -137,11 +219,14 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
         characterProfiles = parsed.characters;
       }
 
-      const timestamp = Date.now();
+      const nextPolicy: StoryBiblePolicy = policy === 'none' ? 'optional' : policy;
+      setPolicy(nextPolicy);
+
       const updated: ImportedStoryRecord = {
         ...story,
         editedStoryBibleText: editedText,
         hasStoryBible: true,
+        storyBiblePolicy: nextPolicy,
         storyBibleUpdatedAt: timestamp,
         updatedAt: timestamp,
         extractedContinuityRules: continuityRules,
@@ -150,6 +235,17 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
 
       await assetRepository.saveImportedStory(updated);
       onUpdateStory(updated);
+      if (activeBook) {
+        const updatedBook: BookRecord = {
+          ...activeBook,
+          hasStoryBible: true,
+          storyBiblePolicy: nextPolicy,
+          storyBibleUpdatedAt: timestamp,
+          updatedAt: timestamp,
+        };
+        await assetRepository.saveBook(updatedBook);
+        await onUpdateBook?.(updatedBook);
+      }
 
       setSavedSuccess(
         reExtractRules
@@ -182,7 +278,7 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
               </span>
               <span>•</span>
               <span>
-                Source File: <span className="text-slate-200 font-mono">{story.storyBibleFileName || 'Story_Bible.txt'}</span>
+                Source File: <span className="text-slate-200 font-mono">{story.storyBibleFileName || 'None attached'}</span>
               </span>
               <span>•</span>
               <span className="flex items-center gap-1 text-slate-300">
@@ -197,6 +293,25 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
           >
             &times;
           </button>
+        </div>
+
+        {/* Context Policy Bar */}
+        <div className="p-3 bg-slate-950/70 border border-slate-800 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div>
+            <p className="font-semibold text-slate-200">Story Bible Context Policy</p>
+            <p className="text-[11px] text-slate-400">
+              Choose whether this book requires a canon Story Bible or runs independently without warnings.
+            </p>
+          </div>
+          <select
+            value={policy}
+            onChange={(e) => handlePolicyChange(e.target.value as StoryBiblePolicy)}
+            className="px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-amber-300 font-medium focus:outline-none focus:border-amber-400 cursor-pointer shrink-0"
+          >
+            <option value="optional">Story Bible Optional</option>
+            <option value="required">Story Bible Required</option>
+            <option value="none">No Story Bible Needed</option>
+          </select>
         </div>
 
         {/* Subtabs */}

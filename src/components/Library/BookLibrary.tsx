@@ -31,7 +31,7 @@ import {
 interface BookLibraryProps {
   books: BookRecord[];
   activeBookId: string | null;
-  onSelectBook: (bookId: string) => void;
+  onSelectBook: (bookId: string) => Promise<boolean | void> | void;
   onRefreshBooks: () => Promise<void>;
   onNavigateToPlay: () => void;
 }
@@ -94,9 +94,11 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
   }, [books, filterTab, searchQuery]);
 
   // Handle Open / Play
-  const handleOpenBook = (bookId: string) => {
-    onSelectBook(bookId);
-    onNavigateToPlay();
+  const handleOpenBook = async (bookId: string) => {
+    const ok = await onSelectBook(bookId);
+    if (ok !== false) {
+      onNavigateToPlay();
+    }
   };
 
   // Handle Duplicate
@@ -602,8 +604,10 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
           existingBooks={books}
           onBookCreated={async (newBook) => {
             await onRefreshBooks();
-            onSelectBook(newBook.id);
-            onNavigateToPlay();
+            const ok = await onSelectBook(newBook.id);
+            if (ok !== false) {
+              onNavigateToPlay();
+            }
           }}
           onClose={() => setIsCreateModalOpen(false)}
         />
@@ -615,6 +619,16 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
           onSave={async (updated) => {
             const { assetRepository } = await import('../../services/storage/assetRepository');
             await assetRepository.saveBook(updated);
+            if (updated.activeStoryId) {
+              const linkedStory = await assetRepository.getImportedStory(updated.activeStoryId);
+              if (linkedStory && linkedStory.storyBiblePolicy !== updated.storyBiblePolicy) {
+                await assetRepository.saveImportedStory({
+                  ...linkedStory,
+                  storyBiblePolicy: updated.storyBiblePolicy,
+                  updatedAt: Date.now(),
+                });
+              }
+            }
             await onRefreshBooks();
             setEditingBook(null);
           }}

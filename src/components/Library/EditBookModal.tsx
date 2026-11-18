@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { BookRecord, BookStatus } from '../../types/vn';
-import { X, Edit3, Save, Palette } from 'lucide-react';
+import { BookRecord, BookStatus, StoryBiblePolicy } from '../../types/vn';
+import { resolveStoryBiblePolicy } from '../../services/storyBiblePolicy';
+import { X, Edit3, Save } from 'lucide-react';
 
 interface EditBookModalProps {
   book: BookRecord;
@@ -33,6 +34,9 @@ export const EditBookModal: React.FC<EditBookModalProps> = ({
   const [writingStyle, setWritingStyle] = useState(
     book.narrativeSettings?.writingStyle || 'Gothic fantasy, atmospheric prose, character-driven'
   );
+  const [storyBiblePolicy, setStoryBiblePolicy] = useState<StoryBiblePolicy>(
+    resolveStoryBiblePolicy(book, null)
+  );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -45,6 +49,7 @@ export const EditBookModal: React.FC<EditBookModalProps> = ({
       status,
       currentChapter: currentChapter.trim(),
       coverGradient: gradient,
+      storyBiblePolicy,
       updatedAt: Date.now(),
       narrativeSettings: {
         ...(book.narrativeSettings || {}),
@@ -215,6 +220,21 @@ export const EditBookModal: React.FC<EditBookModalProps> = ({
                 className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-slate-100 text-sm focus:outline-none focus:border-amber-500"
               />
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-slate-300 mb-1.5">
+              Story Bible Context Policy
+            </label>
+            <select
+              value={storyBiblePolicy}
+              onChange={(e) => setStoryBiblePolicy(e.target.value as StoryBiblePolicy)}
+              className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-slate-100 text-sm focus:outline-none focus:border-amber-500"
+            >
+              <option value="optional">Story Bible Optional (Recommended — uses canon if attached, no warning if omitted)</option>
+              <option value="required">Story Bible Required (Warn if canon document is missing or empty)</option>
+              <option value="none">No Story Bible Needed (Independent story without canon Bible)</option>
+            </select>
           </div>
 
           <div className="pt-3 flex items-center justify-end gap-3 border-t border-slate-800">

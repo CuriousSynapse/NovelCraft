@@ -11,7 +11,10 @@ import { normalizeAssetSlug, resolveCharacterAsset } from './assetMatcher';
 import {
   clampStageCoordinate,
   clampStageScale,
+  DEFAULT_CHARACTER_SCALE,
+  DEFAULT_CHARACTER_X,
   DEFAULT_CHARACTER_Y,
+  getPositionPresetX,
   resolveCanvasCoordinates,
 } from './stagePositioning';
 import {
@@ -68,14 +71,12 @@ export function getCharacterBaselineStaging(
     };
   }
 
-  let baseX = 50;
-  if (charDef?.defaultPosition === 'left') baseX = 22;
-  else if (charDef?.defaultPosition === 'right') baseX = 78;
+  const baseX = getPositionPresetX(charDef?.defaultPosition);
 
   return {
     x: baseX,
     y: DEFAULT_CHARACTER_Y,
-    scale: clampStageScale(charDef?.defaultScale ?? 1.0),
+    scale: clampStageScale(charDef?.defaultScale ?? DEFAULT_CHARACTER_SCALE),
     flipped: false,
     expression: charDef?.defaultExpression || 'neutral',
     updatedAt: charDef?.updatedAt,
@@ -514,8 +515,8 @@ export async function persistGlobalCharacterStagingDefault(
 }
 
 /**
- * Resets a character's Global Default Staging back to the engine's neutral starting defaults
- * (center X=50%, Y=61%, scale=1.0, unflipped). Leaves scene overrides intact.
+ * Resets a character's Global Default Staging back to the engine's canonical right-side
+ * baseline (right X=78%, Y=61%, scale=1.0, unflipped). Leaves scene overrides intact.
  */
 export async function resetGlobalCharacterStagingDefault(
   characterId: string,
@@ -527,9 +528,9 @@ export async function resetGlobalCharacterStagingDefault(
   return persistGlobalCharacterStagingDefault(
     characterId,
     {
-      x: 50,
+      x: DEFAULT_CHARACTER_X,
       y: DEFAULT_CHARACTER_Y,
-      scale: 1.0,
+      scale: DEFAULT_CHARACTER_SCALE,
       flipped: false,
       expression: charDef?.defaultExpression || 'neutral',
       outfitId: undefined,

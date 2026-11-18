@@ -4,6 +4,7 @@ import {
   ImportedStoryRecord,
   NarrativeSettings,
   BookExportPackage,
+  StoryBiblePolicy,
 } from '../../types/vn';
 import { BookManagerService } from '../../services/bookManager';
 import { StoryImporterService } from '../../services/storyImporter';
@@ -54,6 +55,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
   const [writingStyleA, setWritingStyleA] = useState('Atmospheric descriptive prose, dynamic choice-driven branching, dialogue-rich');
 
   // Option A Optional Materials
+  const [storyBiblePolicyA, setStoryBiblePolicyA] = useState<StoryBiblePolicy>('optional');
   const [gameBibleFileA, setGameBibleFileA] = useState<File | null>(null);
   const [storyBibleFileA, setStoryBibleFileA] = useState<File | null>(null);
   const [conversationFileA, setConversationFileA] = useState<File | null>(null);
@@ -139,6 +141,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
         gameBibleFileName,
         storyBibleText,
         storyBibleFileName,
+        storyBiblePolicy: storyBiblePolicyA,
         conversationTranscriptJson,
         conversationFileName,
       });
@@ -251,6 +254,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
           originalTranscriptJson: transcriptText,
           parsedMessages: parsedTranscript.messages,
           hasStoryBible: !!storyBibleText,
+          storyBiblePolicy: 'optional',
           storyBibleFileName: bibleFile?.name,
           originalStoryBibleText: storyBibleText,
           editedStoryBibleText: storyBibleText,
@@ -275,6 +279,8 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
           lastPlayedAt: timestamp,
           currentChapter: 'Chapter 1',
           activeStoryId: parsedStory.id,
+          hasStoryBible: !!storyBibleText,
+          storyBiblePolicy: 'optional',
           characterIds: parsedStory.detectedCharacters || [],
           backgroundIds: ['hospital_wing'],
           narrativeSettings: {
@@ -524,7 +530,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
                 </div>
 
                 {/* 2. Story Bible / Lore */}
-                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80">
+                <div className="bg-slate-950/60 p-3 rounded-xl border border-slate-800/80 space-y-2.5">
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
                       <Layers className="w-3.5 h-3.5 text-amber-400" />
@@ -534,9 +540,23 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
                       Optional
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mb-2 leading-tight">
-                    Established canon, character backgrounds, universe facts, and narrative continuity rules.
+                  <p className="text-[11px] text-slate-400 leading-tight">
+                    Established canon, character backgrounds, universe facts, and narrative continuity rules. Independent stories do not require one.
                   </p>
+                  <div>
+                    <label className="block text-[11px] text-slate-300 font-medium mb-1">
+                      Story Bible Context Policy
+                    </label>
+                    <select
+                      value={storyBiblePolicyA}
+                      onChange={(e) => setStoryBiblePolicyA(e.target.value as StoryBiblePolicy)}
+                      className="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-amber-500"
+                    >
+                      <option value="optional">Story Bible Optional (Default — no warning if empty)</option>
+                      <option value="none">No Story Bible Needed (Standalone original story)</option>
+                      <option value="required">Story Bible Required (Show notice if missing)</option>
+                    </select>
+                  </div>
                   <input
                     type="file"
                     accept=".txt,.md,.json"

@@ -225,7 +225,7 @@ const generatedNextTurn = {
   diagnostics: {
     timestamp: Date.now(),
     provider: 'gemini',
-    model: 'gemini-2.5-flash',
+    model: 'gemini-4-hydrogen',
     includedStoryBible: true,
     storyBibleLength: storyRecord.editedStoryBibleText.length,
     includedSummary: true,

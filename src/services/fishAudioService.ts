@@ -162,6 +162,8 @@ export class FishAudioService {
     playingMessageId: null,
   };
   private listeners = new Set<(state: FishAudioPlaybackState) => void>();
+  private muted = false;
+  private muteListeners = new Set<(muted: boolean) => void>();
   private requestCounter = 0;
 
   private fetchFn: typeof fetch;
@@ -198,6 +200,31 @@ export class FishAudioService {
 
   getState(): FishAudioPlaybackState {
     return { ...this.state };
+  }
+
+  getMuted(): boolean {
+    return this.muted;
+  }
+
+  setMuted(muted: boolean) {
+    this.muted = muted;
+    if (muted) {
+      this.stop();
+    }
+    this.muteListeners.forEach((fn) => fn(this.muted));
+  }
+
+  toggleMute(): boolean {
+    this.setMuted(!this.muted);
+    return this.muted;
+  }
+
+  subscribeMute(listener: (muted: boolean) => void): () => void {
+    this.muteListeners.add(listener);
+    listener(this.muted);
+    return () => {
+      this.muteListeners.delete(listener);
+    };
   }
 
   subscribe(listener: (state: FishAudioPlaybackState) => void): () => void {
@@ -327,6 +354,11 @@ export class FishAudioService {
     ) {
       this.stop();
       return { action: 'stopped' };
+    }
+
+    // Explicit click on Play unmutes audio so dialogue plays as requested
+    if (this.muted) {
+      this.setMuted(false);
     }
 
     const spokenText = stripStageDirectionsForTts(text);

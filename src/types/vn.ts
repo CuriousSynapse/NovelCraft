@@ -331,6 +331,7 @@ export interface ExportPackage {
 export interface AiProviderConfig {
   provider: 'gemini' | 'deepseek';
   model?: string;
+  geminiModel?: 'auto' | 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
   deepseekApiKey?: string;
   deepseekBaseUrl?: string;
   deepseekModel?: string;
@@ -341,6 +342,9 @@ export interface AiProviderConfig {
   reasoningEffort?: 'high' | 'max'; // Reasoning Effort: High / Max
   narrativeMode?: NarrativeMode; // Novel-style Roleplay (default), Interactive Dialogue, Free-flowing Roleplay
   maxOutputTokens?: number; // Configurable max output tokens for long narrative responses
+  requestTimeoutSeconds?: number; // Configurable total timeout ceiling for long-form generation (default: 180s)
+  streamInactivityTimeoutSeconds?: number; // Configurable stream stall/inactivity timeout (default: 60s)
+  preferNonStreamingFallback?: boolean; // Controlled opt-out to buffered non-streaming requests if streaming stalls
 }
 
 export type MessageClassification =
@@ -414,6 +418,95 @@ export interface StoryContinuationPoint {
   choices?: StoryChoice[];
 }
 
+export type AiFailureCategory =
+  | 'connection_timeout'
+  | 'response_timeout'
+  | 'processing_timeout'
+  | 'network_error'
+  | 'provider_error'
+  | 'persistence_error';
+
+/**
+ * Explicit 5-state lifecycle failure classification:
+ * A: not_submitted       — Request never submitted (config/network/pre-flight)
+ * B: no_first_chunk      — Request submitted, 0 model chunks received (no-first-token timeout / upstream reject)
+ * C: stream_stalled      — Response started (>0 chunks received), stream stalled or disconnected mid-stream
+ * D: parsing_failed      — Stream/response completed, JSON or narrative/dialogue parsing failed
+ * E: persistence_failed  — Valid response parsed, local persistence (IndexedDB) failed
+ */
+export type AiFailureState =
+  | 'not_submitted'
+  | 'no_first_chunk'
+  | 'stream_stalled'
+  | 'parsing_failed'
+  | 'persistence_failed';
+
+export interface PromptSizeBreakdown {
+  systemChars: number;
+  gameBibleChars: number;
+  storyBibleChars: number;
+  playerProfileChars: number;
+  characterProfilesChars: number;
+  summaryChars: number;
+  historyChars: number;
+  sceneChars: number;
+  playerActionChars: number;
+  totalPromptChars: number;
+}
+
+export interface ChunkTimingMetrics {
+  minGapMs: number;
+  maxGapMs: number;
+  avgGapMs: number;
+  lastGapMs: number;
+  sampleCount: number;
+}
+
+export interface MinimalDiagnosticResult {
+  success: boolean;
+  provider: 'gemini' | 'deepseek';
+  model: string;
+  requestedModel?: string;
+  streamingActive: boolean;
+  fallbackUsed?: boolean;
+  samplePrompt: string;
+  sampleResponseText?: string;
+  requestPrepDurationMs?: number;
+  submittedAt?: number;
+  responseEstablishedMs?: number;
+  timeToFirstChunkMs?: number;
+  chunksReceived: number;
+  thoughtChunksReceived?: number;
+  chunkTimings?: ChunkTimingMetrics;
+  totalDurationMs: number;
+  failureState?: AiFailureState;
+  failureCategory?: AiFailureCategory;
+  error?: string;
+}
+
+export interface LiveGenerationTelemetry {
+  requestId: string;
+  provider: 'gemini' | 'deepseek';
+  model: string;
+  startedAt: number;
+  elapsedMs: number;
+  timeoutLimitMs: number;
+  inactivityLimitMs: number;
+  streamingActive: boolean;
+  chunksReceived: number;
+  thoughtChunksReceived?: number;
+  charsReceived: number;
+  phase: 'connecting' | 'generating' | 'thinking' | 'streaming' | 'parsing' | 'saving';
+  lastActivityAt: number;
+  promptChars?: number;
+  requestPrepDurationMs?: number;
+  submittedAt?: number;
+  responseEstablishedMs?: number;
+  timeToFirstChunkMs?: number;
+  chunkTimings?: ChunkTimingMetrics;
+  statusNote?: string;
+}
+
 export interface AiRequestDiagnostics {
   timestamp: number;
   provider: string;
@@ -427,7 +520,7 @@ export interface AiRequestDiagnostics {
   lastPlayerAction: string;
   promptPreview: string; // Safe preview without secret keys or raw internal thinking
 
-  // Real Generation Diagnostics (Section 6)
+  // Real Generation, First-Token & Stream Performance Diagnostics (Section 3, 5 & 6)
   requestId?: string;
   bookId?: string;
   realApiCalled?: boolean;
@@ -436,6 +529,35 @@ export interface AiRequestDiagnostics {
   isFallback?: boolean;
   isCached?: boolean;
   providerResponsePreview?: string; // First 100 characters of the actual provider response
+  startedAt?: number;
+  submittedAt?: number;
+  completedAt?: number;
+  elapsedMs?: number;
+  totalGenerationDurationMs?: number;
+  requestPrepDurationMs?: number;
+  responseEstablishedMs?: number;
+  timeToFirstChunkMs?: number;
+  timeoutLimitMs?: number;
+  inactivityLimitMs?: number;
+  streamingActive?: boolean;
+  chunksReceived?: number;
+  thoughtChunksReceived?: number;
+  charsReceived?: number;
+  chunkTimings?: ChunkTimingMetrics;
+  promptChars?: number;
+  promptBreakdown?: PromptSizeBreakdown;
+  failureCategory?: AiFailureCategory;
+  failureState?: AiFailureState;
+  errorDetails?: string; // Safe, key-redacted error explanation
+}
+
+export interface GenerationFailureInfo {
+  message: string;
+  category: AiFailureCategory;
+  failureState: AiFailureState;
+  diagnostics: AiRequestDiagnostics;
+  isInsufficientBalance?: boolean;
+  pendingAction: string;
 }
 
 export interface PendingAssetsRegistry {
@@ -456,6 +578,7 @@ export interface ImportedStoryRecord {
 
   // Story Bible
   hasStoryBible: boolean;
+  storyBiblePolicy?: StoryBiblePolicy;
   storyBibleFileName?: string;
   originalStoryBibleText: string;
   editedStoryBibleText: string;
@@ -519,8 +642,10 @@ export type BookInitializationState =
 
 export interface PlayerCharacterProfile {
   name: string;
-  creationMethod?: 'random' | 'manual';
+  creationMethod?: 'random' | 'manual' | 'text_file';
   attributes: Record<string, string>;
+  rawProfileText?: string;
+  sourceFileName?: string;
   personality?: string;
   background?: string;
   startingScene?: string;
@@ -553,6 +678,8 @@ export interface BookInitializationWorkflow {
   };
 }
 
+export type StoryBiblePolicy = 'required' | 'optional' | 'none';
+
 export type BookStatus = 'draft' | 'in_progress' | 'completed' | 'archived';
 
 export interface NarrativeSettings {
@@ -581,6 +708,7 @@ export interface BookRecord {
   storyId?: string;
   storyBibleId?: string;
   hasStoryBible?: boolean;
+  storyBiblePolicy?: StoryBiblePolicy;
   storyBibleSummary?: string;
   storyBibleUpdatedAt?: number;
 

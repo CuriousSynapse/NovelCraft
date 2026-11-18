@@ -706,16 +706,21 @@ async function runTests() {
     path.resolve(process.cwd(), 'src/components/SceneEditor/SceneEditor.tsx'),
     'utf-8'
   );
+  const dialogueBoxSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/Stage/StageDialogueBox.tsx'),
+    'utf-8'
+  );
 
   assert(
     stageSource.includes('isolate') &&
       stageSource.includes('zIndex: isSpeaking ? 20 + index : 10 + index') &&
       !stageSource.includes('charDef?.defaultScale') &&
       storyEngineSource.includes('relative z-0 isolate') &&
-      storyEngineSource.includes('sm:right-4 z-50') &&
+      storyEngineSource.includes('<StageDialogueBox') &&
       sceneEditorSource.includes('relative z-0 isolate') &&
-      sceneEditorSource.includes('right-6 z-50 pointer-events-none'),
-    'TEST F1: Verified strict isolated stage (z-0 isolate), sprites (<30), dialogue box (z-50), and zero defaultScale double-multiplication'
+      sceneEditorSource.includes('<StageDialogueBox') &&
+      dialogueBoxSource.includes('md:right-4 z-50'),
+    'TEST F1: Verified strict isolated stage (z-0 isolate), sprites (<30), shared StageDialogueBox (z-50), and zero defaultScale double-multiplication'
   );
 
   // Safe idempotent migration test for legacy pre-v2 book

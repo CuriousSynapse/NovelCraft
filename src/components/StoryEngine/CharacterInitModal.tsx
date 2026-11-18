@@ -12,6 +12,12 @@ import {
   prettifyAssetName,
 } from '../../services/assetMatcher';
 import {
+  DEFAULT_CHARACTER_POSITION,
+  DEFAULT_CHARACTER_SCALE,
+  DEFAULT_CHARACTER_X,
+  DEFAULT_CHARACTER_Y,
+} from '../../services/stagePositioning';
+import {
   X,
   Upload,
   Sparkles,
@@ -260,8 +266,16 @@ export const CharacterInitModal: React.FC<CharacterInitModalProps> = ({
         description: description.trim() || undefined,
         expressions: expressionsRecord,
         defaultExpression: defaultExpr,
-        defaultScale: 1.0,
-        defaultPosition: 'center',
+        defaultScale: existingWithSlug?.defaultScale ?? DEFAULT_CHARACTER_SCALE,
+        defaultPosition: existingWithSlug?.defaultPosition ?? DEFAULT_CHARACTER_POSITION,
+        defaultStaging: existingWithSlug?.defaultStaging ?? {
+          x: DEFAULT_CHARACTER_X,
+          y: DEFAULT_CHARACTER_Y,
+          scale: DEFAULT_CHARACTER_SCALE,
+          flipped: false,
+          expression: defaultExpr,
+          updatedAt: now,
+        },
         bookId: isShared ? undefined : activeBook?.id,
         isShared,
         initializationStatus: 'initialized',

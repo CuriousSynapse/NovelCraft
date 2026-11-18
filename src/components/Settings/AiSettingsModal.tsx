@@ -6,8 +6,11 @@ import {
   ImportedStoryRecord,
   BookRecord,
   NarrativeMode,
+  MinimalDiagnosticResult,
 } from '../../types/vn';
 import { fetchFishAudioEnvStatus } from '../../services/fishAudioService';
+import { AiOrchestrator } from '../../services/aiOrchestrator';
+import { formatFailureStateLabel } from '../../services/streamReliability';
 import {
   CHARACTER_VOICES,
   DEFAULT_FISH_AUDIO_VOICE_ID,
@@ -160,6 +163,20 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     config.reasoningEffort || 'high'
   );
   const [maxOutputTokens, setMaxOutputTokens] = useState<number>(config.maxOutputTokens || 4096);
+  const [requestTimeoutSeconds, setRequestTimeoutSeconds] = useState<number>(
+    config.requestTimeoutSeconds || 180
+  );
+  const [streamInactivityTimeoutSeconds, setStreamInactivityTimeoutSeconds] = useState<number>(
+    config.streamInactivityTimeoutSeconds || 60
+  );
+  const [geminiModel, setGeminiModel] = useState<'auto' | 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite'>(
+    config.geminiModel || 'auto'
+  );
+  const [preferNonStreamingFallback, setPreferNonStreamingFallback] = useState<boolean>(
+    Boolean(config.preferNonStreamingFallback)
+  );
+  const [diagRunning, setDiagRunning] = useState(false);
+  const [diagResult, setDiagResult] = useState<MinimalDiagnosticResult | null>(null);
 
   const [activeTab, setActiveTab] = useState<'config' | 'schema' | 'context'>('config');
   const [copied, setCopied] = useState(false);
@@ -219,7 +236,25 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
           ? 'deepseek-reasoner'
           : deepseekModel
         : deepseekModel
-      : 'gemini-2.5-flash';
+      : geminiModel === 'gemini-3.1-flash-lite'
+      ? 'gemini-3.1-flash-lite'
+      : geminiModel === 'gemini-4-hydrogen'
+      ? 'gemini-4-hydrogen'
+      : 'gemini-4-hydrogen (auto)';
+
+  const handleRunMinimalDiagnostic = async () => {
+    setDiagRunning(true);
+    setDiagResult(null);
+    try {
+      const result = await AiOrchestrator.runMinimalDiagnostic({
+        model: geminiModel,
+        stream: !preferNonStreamingFallback,
+      });
+      setDiagResult(result);
+    } finally {
+      setDiagRunning(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -242,6 +277,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
 
       await onSave({
         provider,
+        geminiModel,
         deepseekApiKey: deepseekApiKey.trim(),
         deepseekBaseUrl: deepseekBaseUrl.trim(),
         deepseekModel: deepseekModel.trim(),
@@ -251,6 +287,9 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
         reasoningEffort,
         narrativeMode,
         maxOutputTokens,
+        requestTimeoutSeconds,
+        streamInactivityTimeoutSeconds,
+        preferNonStreamingFallback,
       });
       onClose();
     } finally {
@@ -508,6 +547,87 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
               </div>
             </div>
 
+            {provider === 'gemini' && (
+              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-300">
+                    <Sparkles className="w-4 h-4 text-amber-400" />
+                    Built-in Gemini Model &amp; Streaming Health Check
+                  </div>
+                  <button
+                    type="button"
+                    disabled={diagRunning}
+                    onClick={handleRunMinimalDiagnostic}
+                    className="px-3 py-1.5 bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 rounded-lg text-[11px] text-cyan-300 font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Activity className="w-3.5 h-3.5" />
+                    {diagRunning ? 'Testing Gemini Stream...' : 'Test Minimal Gemini Request'}
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Gemini Model Strategy
+                  </label>
+                  <select
+                    value={geminiModel}
+                    onChange={(e) =>
+                      setGeminiModel(
+                        e.target.value as 'auto' | 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite'
+                      )
+                    }
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono"
+                  >
+                    <option value="auto">
+                      Auto (gemini-4-hydrogen with automatic gemini-3.1-flash-lite failover)
+                    </option>
+                    <option value="gemini-3.1-flash-lite">
+                      gemini-3.1-flash-lite (Fast Direct Streaming)
+                    </option>
+                    <option value="gemini-4-hydrogen">
+                      gemini-4-hydrogen (Pinned, no model fallback)
+                    </option>
+                  </select>
+                </div>
+
+                {diagResult && (
+                  <div
+                    className={`p-3 rounded-lg border text-[11px] space-y-1.5 ${
+                      diagResult.success
+                        ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-200'
+                        : 'bg-red-950/40 border-red-700/60 text-red-200'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                      <span className="font-bold">
+                        {diagResult.success ? '✓ Gemini Minimal Diagnostic Passed' : '✗ Diagnostic Failed'}
+                      </span>
+                      <span>
+                        {diagResult.model} · {diagResult.streamingActive ? 'Streaming' : 'Non-Streaming'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[10px] font-mono pt-1">
+                      <div>Prep: {diagResult.requestPrepDurationMs ?? 0}ms</div>
+                      <div>Opened: {diagResult.responseEstablishedMs ?? '—'}ms</div>
+                      <div>First Chunk: {diagResult.timeToFirstChunkMs ?? '—'}ms</div>
+                      <div>Chunks: {diagResult.chunksReceived} (+{diagResult.thoughtChunksReceived || 0} thought)</div>
+                      <div>Total: {diagResult.totalDurationMs}ms</div>
+                    </div>
+                    {diagResult.sampleResponseText && (
+                      <p className="text-[11px] italic text-emerald-100/90 pt-1">
+                        &quot;{diagResult.sampleResponseText}&quot;
+                      </p>
+                    )}
+                    {diagResult.error && (
+                      <p className="text-[11px] text-red-200 pt-1">
+                        {formatFailureStateLabel(diagResult.failureState)}: {diagResult.error}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* PART 3: DeepSeek Thinking Mode & Credentials */}
             {provider === 'deepseek' && (
               <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-4">
@@ -684,6 +804,73 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Streaming & Timeout Reliability Configuration */}
+            <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                  <Activity className="w-4 h-4 text-emerald-400" />
+                  Streaming &amp; Long-Form Timeout Limits
+                </div>
+                <span
+                  className={`text-[10px] font-mono ${
+                    preferNonStreamingFallback ? 'text-amber-300' : 'text-emerald-400/90'
+                  }`}
+                >
+                  {preferNonStreamingFallback ? 'Buffered Fallback Mode' : 'SSE Streaming Active'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Max Generation Time Limit
+                  </label>
+                  <select
+                    value={requestTimeoutSeconds}
+                    onChange={(e) => setRequestTimeoutSeconds(parseInt(e.target.value, 10))}
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono"
+                  >
+                    <option value={90}>90s (Fast Responses)</option>
+                    <option value={180}>180s (Long-Form Default)</option>
+                    <option value={240}>240s (Extended DeepSeek R1)</option>
+                    <option value={300}>300s (Maximum Ceiling)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Stream Stall / Inactivity Timeout
+                  </label>
+                  <select
+                    value={streamInactivityTimeoutSeconds}
+                    onChange={(e) => setStreamInactivityTimeoutSeconds(parseInt(e.target.value, 10))}
+                    className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono"
+                  >
+                    <option value={45}>45s (Strict Stall Check)</option>
+                    <option value={60}>60s (Balanced Default)</option>
+                    <option value={90}>90s (Long Reasoning Pauses)</option>
+                    <option value={120}>120s (Extended Stall Grace)</option>
+                  </select>
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 pt-1 text-[11px] text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={preferNonStreamingFallback}
+                  onChange={(e) => setPreferNonStreamingFallback(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-400"
+                />
+                <span>
+                  Use controlled non-streaming fallback (buffered JSON instead of SSE streaming)
+                </span>
+              </label>
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Responses stream in real time. Keepalives maintain the socket while only real model tokens reset the stall deadline.
+              </p>
+            </div>
 
             {/* Fish Audio Text-to-Speech Settings */}
             <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3.5">

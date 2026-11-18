@@ -1286,12 +1286,16 @@ export class DeepSeekParser {
       }
 
       const strippedContent = this.stripInternalReasoningTags(content);
+      let jsonStr = strippedContent.trim();
+      const fenceMatch = jsonStr.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+      if (fenceMatch) {
+        jsonStr = fenceMatch[1].trim();
+      }
+      const looksLikeJson =
+        jsonStr.startsWith('{') ||
+        jsonStr.startsWith('[') ||
+        strippedContent.trim().startsWith('```json');
       try {
-        let jsonStr = strippedContent.trim();
-        const fenceMatch = jsonStr.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-        if (fenceMatch) {
-          jsonStr = fenceMatch[1].trim();
-        }
         const parsed = JSON.parse(jsonStr);
         if (parsed && typeof parsed === 'object') {
           parsedPayload = parsed;
@@ -1301,6 +1305,9 @@ export class DeepSeekParser {
           characters = parsed.characters || characters;
         }
       } catch {
+        if (looksLikeJson) {
+          throw new Error('Malformed or incomplete JSON received from AI provider.');
+        }
         fallbackRawContent = this.stripInternalReasoningTags(this.unescapeText(content));
       }
     } else {
@@ -1475,8 +1482,17 @@ export class DeepSeekParser {
     }
 
     // Repair invalid continuation speaker (preserve intentional empty speaker on narration-only turns)
+    const segmentsHaveSpeech = Array.isArray(repaired.continuationPoint.segments)
+      ? repaired.continuationPoint.segments.some((s) => Boolean(s.text && s.text.trim()))
+      : false;
     const isNarrationOnlyCp =
-      !repaired.continuationPoint.lastDialogue && Boolean(repaired.continuationPoint.narration);
+      !repaired.continuationPoint.lastDialogue &&
+      !segmentsHaveSpeech &&
+      Boolean(
+        repaired.continuationPoint.narration ||
+          (Array.isArray(repaired.continuationPoint.segments) &&
+            repaired.continuationPoint.segments.some((s) => Boolean(s.narration && s.narration.trim())))
+      );
     if (
       !isNarrationOnlyCp &&
       (!repaired.continuationPoint.lastSpeaker ||

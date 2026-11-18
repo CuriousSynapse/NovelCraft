@@ -9,6 +9,9 @@ import {
   AiRequestDiagnostics,
   NarrativeMode,
   SceneCharacterPlacement,
+  LiveGenerationTelemetry,
+  PromptSizeBreakdown,
+  MinimalDiagnosticResult,
 } from '../types/vn';
 import { DeepSeekParser } from './deepseekParser';
 import {
@@ -18,6 +21,16 @@ import {
   resolveCharacterAsset,
   isNonSpriteSpeaker,
 } from './assetMatcher';
+import { formatPlayerProfilePromptSection } from './playerCharacterProfileService';
+import { DEFAULT_CHARACTER_POSITION } from './stagePositioning';
+import {
+  boundedHistorySlice,
+  executeTimedStreamRequest,
+  redactSensitiveDetails,
+  resolveTimeoutConfig,
+  StoryGenerationError,
+  TimeoutSettings,
+} from './streamReliability';
 
 export interface GenerateStoryBeatParams {
   backgrounds: BackgroundAsset[];
@@ -34,6 +47,10 @@ export interface GenerateStoryBeatParams {
   playerCharacterProfile?: any;
   requestId?: string;
   bookId?: string;
+  onTelemetry?: (telemetry: LiveGenerationTelemetry) => void;
+  fetchImpl?: typeof fetch;
+  timeoutOverrides?: Partial<TimeoutSettings>;
+  streamOverride?: boolean;
 }
 
 export class AiOrchestrator {
@@ -41,12 +58,12 @@ export class AiOrchestrator {
    * Generates the next story turn strictly constrained by registered assets.
    */
   static async advanceStory(params: GenerateStoryBeatParams): Promise<StoryTurn> {
-    const { 
-      backgrounds, 
-      characters, 
-      currentScene, 
-      history, 
-      playerAction, 
+    const {
+      backgrounds,
+      characters,
+      currentScene,
+      history,
+      playerAction,
       aiConfig,
       storyBibleText,
       characterProfiles,
@@ -54,21 +71,37 @@ export class AiOrchestrator {
       continuityRules,
       gameBibleText,
       playerCharacterProfile,
+      onTelemetry,
+      fetchImpl,
+      timeoutOverrides,
     } = params;
 
-    const availableBgIds = backgrounds.map((b) => b.id);
-    const availableCharMap = new Map<string, string[]>();
-    characters.forEach((c) => {
-      availableCharMap.set(c.id, Object.keys(c.expressions));
-    });
+    const timeouts = resolveTimeoutConfig(aiConfig, timeoutOverrides);
+    const boundedHistory = boundedHistorySlice(history || []);
+    const startedAt = Date.now();
 
-    let rawTurn: any;
-
-    const provider = aiConfig?.provider || 'gemini';
-    const isDeepSeekThinking = Boolean(aiConfig?.thinkingMode || aiConfig?.deepseekModel === 'deepseek-reasoner');
-    const modelName = provider === 'deepseek'
-      ? (isDeepSeekThinking && (!aiConfig?.deepseekModel || aiConfig?.deepseekModel === 'deepseek-chat') ? 'deepseek-reasoner' : (aiConfig?.deepseekModel || 'deepseek-chat'))
-      : 'gemini-2.5-flash';
+    const provider: 'gemini' | 'deepseek' = aiConfig?.provider === 'gemini' ? 'gemini' : 'deepseek';
+    const isDeepSeekThinking = Boolean(
+      aiConfig?.thinkingMode || aiConfig?.deepseekModel === 'deepseek-reasoner'
+    );
+    const requestedGeminiModel =
+      aiConfig?.geminiModel ||
+      (aiConfig?.model === 'gemini-3.1-flash-lite' || aiConfig?.model === 'gemini-4-hydrogen'
+        ? aiConfig.model
+        : 'auto');
+    const modelName =
+      provider === 'deepseek'
+        ? isDeepSeekThinking &&
+          (!aiConfig?.deepseekModel || aiConfig?.deepseekModel === 'deepseek-chat')
+          ? 'deepseek-reasoner'
+          : aiConfig?.deepseekModel || 'deepseek-chat'
+        : requestedGeminiModel === 'gemini-3.1-flash-lite'
+        ? 'gemini-3.1-flash-lite'
+        : 'gemini-4-hydrogen';
+    const useStreaming =
+      typeof params.streamOverride === 'boolean'
+        ? params.streamOverride
+        : !aiConfig?.preferNonStreamingFallback;
 
     const narrativeMode = aiConfig?.narrativeMode || 'novel_roleplay';
 
@@ -76,7 +109,7 @@ export class AiOrchestrator {
       ? storyBibleText.slice(0, 400).trim() + (storyBibleText.length > 400 ? '...' : '')
       : 'None attached';
 
-    const safeRecentHistoryExcerpt = (history || [])
+    const safeRecentHistoryExcerpt = boundedHistory
       .slice(-4)
       .map((h) => {
         const parts: string[] = [];
@@ -89,39 +122,98 @@ export class AiOrchestrator {
 
     const promptPreview = [
       `[AI Provider]: ${provider.toUpperCase()} (${modelName})`,
-      `[Narrative Mode]: ${narrativeMode === 'novel_roleplay' ? 'Novel-style Roleplay (Extended Scene Beats)' : narrativeMode === 'interactive_dialogue' ? 'Interactive Dialogue (Fast Turns)' : 'Free-flowing Roleplay'}`,
-      provider === 'deepseek' ? `[Thinking Mode]: ${isDeepSeekThinking ? `Enabled (Reasoning Effort: ${aiConfig?.reasoningEffort || 'high'})` : 'Disabled'}` : '',
-      `[Authoritative Story Bible Attached]: ${storyBibleText ? `Yes (${storyBibleText.length} chars, ${continuityRules?.length || 0} explicit rules)` : 'No'}`,
+      `[Timeouts]: Total ${Math.round(timeouts.totalTimeoutMs / 1000)}s · Stream Stall ${Math.round(
+        timeouts.inactivityTimeoutMs / 1000
+      )}s`,
+      `[Narrative Mode]: ${
+        narrativeMode === 'novel_roleplay'
+          ? 'Novel-style Roleplay (Extended Scene Beats)'
+          : narrativeMode === 'interactive_dialogue'
+          ? 'Interactive Dialogue (Fast Turns)'
+          : 'Free-flowing Roleplay'
+      }`,
+      provider === 'deepseek'
+        ? `[Thinking Mode]: ${
+            isDeepSeekThinking
+              ? `Enabled (Reasoning Effort: ${aiConfig?.reasoningEffort || 'high'})`
+              : 'Disabled'
+          }`
+        : '',
+      `[Authoritative Story Bible Attached]: ${
+        storyBibleText
+          ? `Yes (${storyBibleText.length} chars, ${continuityRules?.length || 0} explicit rules)`
+          : 'No'
+      }`,
       storyBibleText ? `[Story Bible Excerpt]:\n${safeStoryBibleExcerpt}` : '',
       storySoFarSummary ? `[Story Summary]: ${storySoFarSummary.slice(0, 200)}...` : '',
       `[Character Profiles Included]: ${characterProfiles?.length || 0} characters`,
-      `[Recent Turns in Context Window]: ${(history || []).length} turns`,
+      `[Recent Turns in Context Window]: ${boundedHistory.length} turns`,
       safeRecentHistoryExcerpt ? `[Recent Context]:\n${safeRecentHistoryExcerpt}` : '',
       `[Current Location/Scene Background]: ${currentScene?.backgroundId || 'Default'}`,
       `[Latest Player Action Submitted]: "${playerAction || 'Continue scene'}"`,
-      `[Instruction]: Continue directly from continuation point respecting canon without plot restart.`
-    ].filter(Boolean).join('\n\n');
+      `[Instruction]: Continue directly from continuation point respecting canon without plot restart.`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
-    const requestId = params.requestId || `req_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    const bookId = currentScene?.id || 'active_book';
+    const requestId =
+      params.requestId || `req_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const bookId = params.bookId || currentScene?.id || 'active_book';
+
+    const playerProfileFormatted = formatPlayerProfilePromptSection(playerCharacterProfile);
+    const estimatedHistoryChars = boundedHistory.reduce(
+      (sum, h) => sum + (h.narration?.length || 0) + (h.dialogue?.length || 0) + (h.speaker?.length || 0),
+      0
+    );
+    const estimatedProfilesChars = (characterProfiles || []).reduce(
+      (sum, cp) => sum + String(cp?.name || '').length + String(cp?.personality || '').slice(0, 240).length,
+      0
+    );
+    const clientPromptBreakdown: PromptSizeBreakdown = {
+      systemChars: 1850 + backgrounds.length * 48 + characters.length * 72,
+      gameBibleChars: (gameBibleText || '').slice(0, 6000).length,
+      storyBibleChars: (storyBibleText || '').slice(0, 6000).length + (continuityRules || []).slice(0, 30).join('\n').length,
+      playerProfileChars: playerProfileFormatted.slice(0, 4500).length,
+      characterProfilesChars: estimatedProfilesChars,
+      summaryChars: (storySoFarSummary || '').slice(0, 2500).length,
+      historyChars: estimatedHistoryChars,
+      sceneChars: JSON.stringify(currentScene?.characters || []).length + (currentScene?.backgroundId?.length || 12),
+      playerActionChars: (playerAction || 'Continue the scene').length,
+      totalPromptChars: 0,
+    };
+    clientPromptBreakdown.totalPromptChars =
+      clientPromptBreakdown.systemChars +
+      clientPromptBreakdown.gameBibleChars +
+      clientPromptBreakdown.storyBibleChars +
+      clientPromptBreakdown.playerProfileChars +
+      clientPromptBreakdown.characterProfilesChars +
+      clientPromptBreakdown.summaryChars +
+      clientPromptBreakdown.historyChars +
+      clientPromptBreakdown.sceneChars +
+      clientPromptBreakdown.playerActionChars;
 
     const diagnostics: AiRequestDiagnostics = {
       requestId,
       bookId,
-      timestamp: Date.now(),
+      timestamp: startedAt,
+      startedAt,
       provider,
       model: modelName,
       realApiCalled: false,
       isMock: false,
       isFallback: false,
       isCached: false,
+      timeoutLimitMs: timeouts.totalTimeoutMs,
+      inactivityLimitMs: timeouts.inactivityTimeoutMs,
       includedStoryBible: Boolean(storyBibleText && storyBibleText.trim().length > 0),
       storyBibleLength: storyBibleText ? storyBibleText.length : 0,
       includedSummary: Boolean(storySoFarSummary && storySoFarSummary.trim().length > 0),
       includedRulesCount: continuityRules ? continuityRules.length : 0,
       includedCharacterProfilesCount: characterProfiles ? characterProfiles.length : 0,
-      includedRecentTurnsCount: history ? history.length : 0,
+      includedRecentTurnsCount: boundedHistory.length,
       lastPlayerAction: playerAction || 'Continue scene',
+      promptChars: clientPromptBreakdown.totalPromptChars,
+      promptBreakdown: clientPromptBreakdown,
       promptPreview,
     };
 
@@ -136,10 +228,12 @@ export class AiOrchestrator {
         reasoningEffort: aiConfig?.reasoningEffort || 'high',
         narrativeMode,
         maxTokens: aiConfig?.maxOutputTokens || 4096,
+        stream: useStreaming,
+        prepStartedAt: startedAt,
         backgrounds,
         characters,
         currentScene,
-        history,
+        history: boundedHistory,
         playerAction,
         premise: aiConfig?.storyPremise,
         storyBibleText,
@@ -150,13 +244,17 @@ export class AiOrchestrator {
         playerCharacterProfile,
         requestId,
         bookId,
+        timeouts,
+        baseDiagnostics: diagnostics,
+        onTelemetry,
+        fetchImpl,
       });
     } else if (provider === 'gemini') {
       apiResult = await this.callServerGeminiApi({
         backgrounds,
         characters,
         currentScene,
-        history,
+        history: boundedHistory,
         playerAction,
         premise: aiConfig?.storyPremise,
         storyBibleText,
@@ -166,25 +264,147 @@ export class AiOrchestrator {
         gameBibleText,
         playerCharacterProfile,
         narrativeMode,
+        requestedModel: requestedGeminiModel,
+        stream: useStreaming,
+        prepStartedAt: startedAt,
+        promptBreakdown: clientPromptBreakdown,
         requestId,
         bookId,
+        timeouts,
+        baseDiagnostics: diagnostics,
+        onTelemetry,
+        fetchImpl,
       });
     } else {
-      throw new Error(`Unsupported AI provider: "${provider}". Please choose DeepSeek or Gemini in AI Settings.`);
+      throw new StoryGenerationError(
+        `Unsupported AI provider: "${provider}". Please choose DeepSeek or Gemini in AI Settings.`,
+        {
+          category: 'provider_error',
+          failureState: 'not_submitted',
+          diagnostics,
+        }
+      );
     }
 
-    // Resolve IDs against asset library with sensible fallbacks and attach diagnostics
-    const sanitizedTurn = this.resolveAndSanitizeTurn(apiResult.rawTurn, backgrounds, characters, currentScene);
-    sanitizedTurn.diagnostics = {
-      ...diagnostics,
-      ...(apiResult.diagnostics || {}),
-      realApiCalled: true,
-      isMock: false,
-      isFallback: false,
-      isCached: false,
-    };
-    sanitizedTurn.narrativeMode = narrativeMode;
-    return sanitizedTurn;
+    const processingStart = Date.now();
+    onTelemetry?.({
+      requestId,
+      provider,
+      model: apiResult.diagnostics?.model || modelName,
+      startedAt,
+      elapsedMs: Math.max(0, processingStart - startedAt),
+      timeoutLimitMs: timeouts.totalTimeoutMs,
+      inactivityLimitMs: timeouts.inactivityTimeoutMs,
+      streamingActive: Boolean(apiResult.diagnostics?.streamingActive),
+      chunksReceived: apiResult.diagnostics?.chunksReceived || 0,
+      thoughtChunksReceived: apiResult.diagnostics?.thoughtChunksReceived || 0,
+      charsReceived: apiResult.diagnostics?.charsReceived || 0,
+      phase: 'parsing',
+      lastActivityAt: processingStart,
+      promptChars: apiResult.diagnostics?.promptChars ?? clientPromptBreakdown.totalPromptChars,
+      requestPrepDurationMs: apiResult.diagnostics?.requestPrepDurationMs,
+      submittedAt: apiResult.diagnostics?.submittedAt,
+      responseEstablishedMs: apiResult.diagnostics?.responseEstablishedMs,
+      timeToFirstChunkMs: apiResult.diagnostics?.timeToFirstChunkMs,
+      chunkTimings: apiResult.diagnostics?.chunkTimings,
+    });
+
+    try {
+      const sanitizedTurn = this.resolveAndSanitizeTurn(
+        apiResult.rawTurn,
+        backgrounds,
+        characters,
+        currentScene
+      );
+      const completedAt = Date.now();
+      sanitizedTurn.diagnostics = {
+        ...diagnostics,
+        ...(apiResult.diagnostics || {}),
+        realApiCalled: true,
+        isMock: false,
+        isFallback: Boolean(apiResult.diagnostics?.isFallback),
+        isCached: false,
+        completedAt,
+        elapsedMs: Math.max(0, completedAt - startedAt),
+        totalGenerationDurationMs: Math.max(0, completedAt - startedAt),
+      };
+      sanitizedTurn.narrativeMode = narrativeMode;
+      return sanitizedTurn;
+    } catch (parseErr: any) {
+      if (parseErr instanceof StoryGenerationError) throw parseErr;
+      const errMsg = parseErr?.message || 'Unable to process generated story turn.';
+      throw new StoryGenerationError(errMsg, {
+        category: 'provider_error',
+        failureState: 'parsing_failed',
+        diagnostics: {
+          ...diagnostics,
+          ...(apiResult.diagnostics || {}),
+          realApiCalled: true,
+          failureState: 'parsing_failed',
+          completedAt: Date.now(),
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+          totalGenerationDurationMs: Math.max(0, Date.now() - startedAt),
+          errorDetails: redactSensitiveDetails(errMsg),
+        },
+      });
+    }
+  }
+
+  /**
+   * Independent minimal Gemini diagnostic request that does not read or modify active book/story state.
+   */
+  static async runMinimalDiagnostic(options?: {
+    model?: 'auto' | 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+    stream?: boolean;
+    prompt?: string;
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+  }): Promise<MinimalDiagnosticResult> {
+    const fetchFn = options?.fetchImpl || fetch;
+    const samplePrompt =
+      options?.prompt || 'Write one short sentence describing a Hogwarts classroom.';
+    const startedAt = Date.now();
+    try {
+      const res = await fetchFn('/api/story/diagnostic', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: options?.model || 'auto',
+          stream: options?.stream ?? true,
+          prompt: samplePrompt,
+          timeoutMs: options?.timeoutMs ?? 20_000,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!data || typeof data !== 'object') {
+        return {
+          success: false,
+          provider: 'gemini',
+          model: options?.model || 'auto',
+          streamingActive: Boolean(options?.stream ?? true),
+          samplePrompt,
+          chunksReceived: 0,
+          totalDurationMs: Date.now() - startedAt,
+          failureState: 'parsing_failed',
+          failureCategory: 'provider_error',
+          error: `Diagnostic endpoint returned HTTP ${res.status} with non-JSON body.`,
+        };
+      }
+      return data as MinimalDiagnosticResult;
+    } catch (err: any) {
+      return {
+        success: false,
+        provider: 'gemini',
+        model: options?.model || 'auto',
+        streamingActive: Boolean(options?.stream ?? true),
+        samplePrompt,
+        chunksReceived: 0,
+        totalDurationMs: Date.now() - startedAt,
+        failureState: 'not_submitted',
+        failureCategory: 'network_error',
+        error: redactSensitiveDetails(err?.message || 'Unable to reach /api/story/diagnostic'),
+      };
+    }
   }
 
   private static async callServerGeminiApi(params: {
@@ -201,44 +421,64 @@ export class AiOrchestrator {
     gameBibleText?: string;
     playerCharacterProfile?: any;
     narrativeMode?: NarrativeMode;
-    requestId?: string;
-    bookId?: string;
+    requestedModel: 'auto' | 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+    stream: boolean;
+    prepStartedAt: number;
+    promptBreakdown: PromptSizeBreakdown;
+    requestId: string;
+    bookId: string;
+    timeouts: TimeoutSettings;
+    baseDiagnostics: AiRequestDiagnostics;
+    onTelemetry?: (telemetry: LiveGenerationTelemetry) => void;
+    fetchImpl?: typeof fetch;
   }): Promise<{ rawTurn: any; diagnostics?: Partial<AiRequestDiagnostics> }> {
-    const res = await fetch('/api/story/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        registeredBackgrounds: params.backgrounds.map((b) => ({
-          id: b.id,
-          name: b.name,
-          tags: b.tags,
-        })),
-        registeredCharacters: params.characters.map((c) => ({
-          id: c.id,
-          name: c.name,
-          expressions: c.expressions,
-        })),
-        currentScene: params.currentScene,
-        history: params.history,
-        playerAction: params.playerAction,
-        storyPremise: params.premise,
-        storyBibleText: params.storyBibleText,
-        characterProfiles: params.characterProfiles,
-        storySoFarSummary: params.storySoFarSummary,
-        continuityRules: params.continuityRules,
-        gameBibleText: params.gameBibleText,
-        playerCharacterProfile: params.playerCharacterProfile,
-        narrativeMode: params.narrativeMode || 'novel_roleplay',
-        requestId: params.requestId,
-      }),
+    const requestPayload = {
+      registeredBackgrounds: params.backgrounds.map((b) => ({
+        id: b.id,
+        name: b.name,
+        tags: b.tags,
+      })),
+      registeredCharacters: params.characters.map((c) => ({
+        id: c.id,
+        name: c.name,
+        expressions: c.expressions,
+      })),
+      currentScene: params.currentScene,
+      history: params.history,
+      playerAction: params.playerAction,
+      storyPremise: params.premise,
+      storyBibleText: params.storyBibleText,
+      characterProfiles: params.characterProfiles,
+      storySoFarSummary: params.storySoFarSummary,
+      continuityRules: params.continuityRules,
+      gameBibleText: params.gameBibleText,
+      playerCharacterProfile: params.playerCharacterProfile,
+      narrativeMode: params.narrativeMode || 'novel_roleplay',
+      model: params.requestedModel,
+      stream: params.stream,
+      requestTimeoutMs: params.timeouts.totalTimeoutMs,
+      inactivityTimeoutMs: params.timeouts.inactivityTimeoutMs,
+      requestId: params.requestId,
+      bookId: params.bookId,
+    };
+
+    const requestPrepDurationMs = Math.max(0, Date.now() - params.prepStartedAt);
+
+    const { rawData, diagnostics } = await executeTimedStreamRequest({
+      url: '/api/story/generate',
+      body: requestPayload,
+      provider: 'gemini',
+      model: params.baseDiagnostics.model,
+      requestId: params.requestId,
+      baseDiagnostics: params.baseDiagnostics,
+      timeouts: params.timeouts,
+      promptChars: params.promptBreakdown.totalPromptChars,
+      promptBreakdown: params.promptBreakdown,
+      requestPrepDurationMs,
+      fetchImpl: params.fetchImpl,
+      onTelemetry: params.onTelemetry,
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || `Gemini generation returned status ${res.status}`);
-    }
-
-    const rawData = await res.json();
     const previewSource =
       typeof rawData.narrative === 'string' && rawData.narrative
         ? rawData.narrative
@@ -247,19 +487,14 @@ export class AiOrchestrator {
         : typeof rawData.dialogue === 'string'
         ? rawData.dialogue
         : rawData.content || '';
+
     return {
       rawTurn: rawData,
-      diagnostics: rawData._diagnostics || {
-        requestId: params.requestId,
-        bookId: params.bookId,
-        provider: 'gemini',
-        model: 'gemini-2.5-flash',
-        realApiCalled: true,
-        apiStatus: res.status,
-        isMock: false,
-        isFallback: false,
-        isCached: false,
-        providerResponsePreview: String(previewSource).slice(0, 100),
+      diagnostics: {
+        ...diagnostics,
+        ...(rawData._diagnostics || {}),
+        providerResponsePreview:
+          rawData._diagnostics?.providerResponsePreview || String(previewSource).slice(0, 100),
       },
     };
   }
@@ -284,8 +519,14 @@ export class AiOrchestrator {
     reasoningEffort?: 'high' | 'max';
     narrativeMode?: NarrativeMode;
     maxTokens?: number;
-    requestId?: string;
-    bookId?: string;
+    stream: boolean;
+    prepStartedAt: number;
+    requestId: string;
+    bookId: string;
+    timeouts: TimeoutSettings;
+    baseDiagnostics: AiRequestDiagnostics;
+    onTelemetry?: (telemetry: LiveGenerationTelemetry) => void;
+    fetchImpl?: typeof fetch;
   }): Promise<{ rawTurn: any; diagnostics?: Partial<AiRequestDiagnostics> }> {
     const bgList = params.backgrounds.map((b) => `"${b.id}" (${b.name})`).join(', ');
     const charList = params.characters
@@ -303,7 +544,6 @@ export class AiOrchestrator {
 - Provide extended continuous storytelling.
 - Minimize interruptions and do not force multiple-choice menus. Let the scene unfold smoothly until the player chooses to intervene.`;
     } else {
-      // Default: Novel-style Roleplay
       narrativeStylePrompt = `MODE: Novel-style Roleplay (DEFAULT)
 - You are the narrative engine of an immersive, long-running interactive novel.
 - Continue the existing story with rich, immersive prose across multiple paragraphs.
@@ -322,12 +562,20 @@ DECISION POINTS & CHOICES:
 - If the scene is developing naturally or in ongoing dialogue without requiring a forced decision, return an empty choices list: [].`;
     }
 
+    const playerProfileSection = formatPlayerProfilePromptSection(params.playerCharacterProfile);
+
     const systemPrompt = `You are the lead visual novel narrative engine and director.
 PRIORITY ORDER:
 1. The imported STORY BIBLE and CANON have absolute top priority. Do not contradict established facts, relationship statuses, or world rules.
 2. The RECENT CONVERSATION and CURRENT SCENE establish where the story currently is. Continue directly from the current moment without restarting the plot.
 3. Maintain authentic character voices, established relationship dynamics, and visual novel pacing.
-
+${
+  playerProfileSection
+    ? `\nPLAYER CHARACTER IDENTITY (TREAT AS AUTHORITATIVE CANON — characters must accurately address and react to the protagonist's name, Hogwarts house, wand, appearance, blood status, and backstory):\n${playerProfileSection
+        .trim()
+        .slice(0, 4500)}\n`
+    : ''
+}
 ${narrativeStylePrompt}
 
 SCENE & CHARACTER ASSET RULES:
@@ -371,30 +619,42 @@ Respond with valid JSON ONLY:
       ? `=== 0. GAME BIBLE & OPERATIONAL INSTRUCTIONS ===\n${params.gameBibleText.slice(0, 6000)}\n\n`
       : '';
 
-    const playerProfileSection = params.playerCharacterProfile
-      ? `=== 0B. PROTAGONIST / PLAYER CHARACTER PROFILE ===\nName: ${params.playerCharacterProfile.name}\nCreation Mode: ${params.playerCharacterProfile.creationMethod || 'Custom'}\nStarting Scene: ${params.playerCharacterProfile.startingScene || 'Default'}\nAttributes:\n${Object.entries(params.playerCharacterProfile.attributes || {}).map(([k, v]) => `• ${k}: ${v}`).join('\n')}\n\n`
-      : '';
-
     const storyBibleSection = params.storyBibleText
-      ? `=== 1. STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ===\n${params.storyBibleText.slice(0, 6000)}\n${(params.continuityRules || []).map((r) => `- ${r}`).join('\n')}\n\n`
+      ? `=== 1. STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ===\n${params.storyBibleText.slice(
+          0,
+          6000
+        )}\n${(params.continuityRules || [])
+          .slice(0, 30)
+          .map((r) => `- ${r}`)
+          .join('\n')}\n\n`
       : '';
 
-    const profilesSection = (params.characterProfiles && params.characterProfiles.length > 0)
-      ? `=== 2. CHARACTER PROFILES ===\n${params.characterProfiles.map((cp) => `• ${cp.name}: ${cp.personality || ''} ${cp.facts ? cp.facts.join('; ') : ''}`).join('\n')}\n\n`
-      : '';
+    const profilesSection =
+      params.characterProfiles && params.characterProfiles.length > 0
+        ? `=== 2. CHARACTER PROFILES ===\n${params.characterProfiles
+            .slice(0, 20)
+            .map(
+              (cp) =>
+                `• ${cp.name}: ${String(cp.personality || '').slice(0, 240)} ${
+                  cp.facts ? cp.facts.slice(0, 6).join('; ') : ''
+                }`
+            )
+            .join('\n')}\n\n`
+        : '';
 
     const storySoFarSection = params.storySoFarSummary
-      ? `=== 3. STORY SO FAR ===\n${params.storySoFarSummary}\n\n`
+      ? `=== 3. STORY SO FAR ===\n${params.storySoFarSummary.slice(0, 2500)}\n\n`
       : '';
 
     const recentConversationSection = `=== 4. RECENT CONVERSATION ===\n${
       params.history
-        .slice(-10)
         .map((h) => {
           const lines: string[] = [];
           if (h.narration) lines.push(`[Narrative]: ${h.narration}`);
           if (h.dialogue) {
-            lines.push(h.speaker && h.speaker !== 'Narrator' ? `${h.speaker}: "${h.dialogue}"` : h.dialogue);
+            lines.push(
+              h.speaker && h.speaker !== 'Narrator' ? `${h.speaker}: "${h.dialogue}"` : h.dialogue
+            );
           }
           return lines.join('\n');
         })
@@ -402,16 +662,35 @@ Respond with valid JSON ONLY:
         .join('\n') || 'Starting conversation.'
     }\n\n`;
 
-    const currentSceneSection = `=== 5. CURRENT SCENE ===\nLocation: "${params.currentScene?.backgroundId || 'none'}"\nCharacters: ${JSON.stringify(params.currentScene?.characters || [])}\n\n`;
+    const currentSceneSection = `=== 5. CURRENT SCENE ===\nLocation: "${
+      params.currentScene?.backgroundId || 'none'
+    }"\nCharacters: ${JSON.stringify(params.currentScene?.characters || [])}\n\n`;
 
-    const playerActionSection = `=== 6. PLAYER ACTION ===\n"${params.playerAction || 'Continue the scene'}"`;
+    const playerActionSection = `=== 6. PLAYER ACTION ===\n"${
+      params.playerAction || 'Continue the scene'
+    }"`;
 
-    const userPrompt = `${gameBibleSection}${playerProfileSection}${storyBibleSection}${profilesSection}${storySoFarSection}${recentConversationSection}${currentSceneSection}${playerActionSection}`;
+    const playerProfilePromptChunk = playerProfileSection ? `${playerProfileSection.slice(0, 4500)}\n\n` : '';
+    const userPrompt = `${gameBibleSection}${playerProfilePromptChunk}${storyBibleSection}${profilesSection}${storySoFarSection}${recentConversationSection}${currentSceneSection}${playerActionSection}`;
 
-    const res = await fetch('/api/story/deepseek-proxy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const deepSeekPromptBreakdown: PromptSizeBreakdown = {
+      systemChars: systemPrompt.length,
+      gameBibleChars: gameBibleSection.length,
+      storyBibleChars: storyBibleSection.length,
+      playerProfileChars: playerProfilePromptChunk.length,
+      characterProfilesChars: profilesSection.length,
+      summaryChars: storySoFarSection.length,
+      historyChars: recentConversationSection.length,
+      sceneChars: currentSceneSection.length,
+      playerActionChars: playerActionSection.length,
+      totalPromptChars: systemPrompt.length + userPrompt.length,
+    };
+    const promptChars = deepSeekPromptBreakdown.totalPromptChars;
+    const requestPrepDurationMs = Math.max(0, Date.now() - params.prepStartedAt);
+
+    const { rawData, diagnostics } = await executeTimedStreamRequest({
+      url: '/api/story/deepseek-proxy',
+      body: {
         apiKey: params.apiKey,
         baseURL: params.baseURL,
         model: params.model,
@@ -423,35 +702,35 @@ Respond with valid JSON ONLY:
         reasoningEffort: params.reasoningEffort,
         narrativeMode,
         maxTokens: params.maxTokens || 4096,
+        stream: params.stream,
+        requestTimeoutMs: params.timeouts.totalTimeoutMs,
+        inactivityTimeoutMs: params.timeouts.inactivityTimeoutMs,
         requestId: params.requestId,
         bookId: params.bookId,
-      }),
+      },
+      provider: 'deepseek',
+      model: params.model,
+      requestId: params.requestId,
+      baseDiagnostics: params.baseDiagnostics,
+      timeouts: params.timeouts,
+      promptChars,
+      promptBreakdown: deepSeekPromptBreakdown,
+      requestPrepDurationMs,
+      fetchImpl: params.fetchImpl,
+      onTelemetry: params.onTelemetry,
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      const errorMsg = err.error || `DeepSeek API returned error ${res.status}`;
-      const apiErr = new Error(errorMsg);
-      (apiErr as any).status = res.status;
-      (apiErr as any).isInsufficientBalance = Boolean(err.isInsufficientBalance || res.status === 402);
-      throw apiErr;
-    }
-
-    const rawData = await res.json();
     const sanitizedTurn = DeepSeekParser.sanitizeLiveResponse(rawData, params.characters);
     return {
       rawTurn: sanitizedTurn,
-      diagnostics: rawData._diagnostics || {
-        requestId: params.requestId,
-        bookId: params.bookId,
-        provider: 'deepseek',
-        model: params.model,
-        realApiCalled: true,
-        apiStatus: res.status,
-        isMock: false,
-        isFallback: false,
-        isCached: false,
-        providerResponsePreview: (sanitizedTurn.dialogue || sanitizedTurn.narration || '').slice(0, 100),
+      diagnostics: {
+        ...diagnostics,
+        ...(rawData._diagnostics || {}),
+        promptChars: rawData._diagnostics?.promptChars || promptChars,
+        promptBreakdown: rawData._diagnostics?.promptBreakdown || deepSeekPromptBreakdown,
+        providerResponsePreview:
+          rawData._diagnostics?.providerResponsePreview ||
+          (sanitizedTurn.dialogue || sanitizedTurn.narration || '').slice(0, 100),
       },
     };
   }
@@ -554,11 +833,14 @@ Respond with valid JSON ONLY:
       segments && segments.some((s: any) => s.text && s.text.trim().length > 0)
     );
     const hasInitialSpeech = Boolean(dialogue.length > 0);
+    const hasAnySegmentNarrative = Boolean(
+      segments && segments.some((s: any) => s.narration && s.narration.trim().length > 0)
+    );
     const hasSpokenDialogue = hasInitialSpeech || hasAnySegmentSpeech;
 
-    // Only use fallback prose if BOTH narrative and dialogue are completely missing
-    if (!hasSpokenDialogue && !narration) {
-      narration = 'The corridor falls quiet as the tension lingers.';
+    // Never invent placeholder prose when BOTH narrative and dialogue are missing
+    if (!hasSpokenDialogue && !narration && !hasAnySegmentNarrative) {
+      throw new Error('AI response did not contain narrative or dialogue prose.');
     }
 
     // Determine primary speaker cleanly: empty string when narration-only / silent action turn
@@ -627,7 +909,7 @@ Respond with valid JSON ONLY:
         ? existingScenePlacementByCharId.get(canonicalCharKey)
         : undefined;
 
-      let position: CharacterPosition = 'center';
+      let position: CharacterPosition = DEFAULT_CHARACTER_POSITION;
       if (existingPlacement?.position === 'custom') {
         position = 'custom';
       } else if (['left', 'center', 'right'].includes(charItem?.position)) {
@@ -732,10 +1014,10 @@ Respond with valid JSON ONLY:
         seenCharKeys.add(speakerSlug);
         const existingSpeakerPlacement = existingScenePlacementByCharId.get(speakerSlug);
         const usedPositions = new Set(sanitizedCharacters.map((c) => c.position));
-        const chosenPos: CharacterPosition = !usedPositions.has('center')
-          ? 'center'
-          : !usedPositions.has('right')
+        const chosenPos: CharacterPosition = !usedPositions.has('right')
           ? 'right'
+          : !usedPositions.has('center')
+          ? 'center'
           : 'left';
 
         sanitizedCharacters.push({

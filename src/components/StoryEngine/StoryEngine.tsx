@@ -5,16 +5,22 @@ import {
   StoryTurn,
   SceneConfig,
   AiProviderConfig,
+  AiRequestDiagnostics,
   ImportedStoryRecord,
   ImportedMessage,
   BookRecord,
+  GenerationFailureInfo,
+  LiveGenerationTelemetry,
   NarrativeMode,
   PendingSceneAsset,
   PendingCharacterAsset,
   PendingAssetsRegistry,
   SceneCharacterPlacement,
+  MinimalDiagnosticResult,
 } from '../../types/vn';
 import { StageRenderer } from '../Stage/StageRenderer';
+import { StageDialogueBox, StageDialogueChoicesArea } from '../Stage/StageDialogueBox';
+import { StageNarrationOverlay } from '../Stage/StageNarrationOverlay';
 import { AiOrchestrator } from '../../services/aiOrchestrator';
 import { StoryBibleModal } from './StoryBibleModal';
 import { CharacterCreationStudio } from './CharacterCreationStudio';
@@ -43,11 +49,21 @@ import {
   normalizeComparisonKey,
 } from '../../services/assetMatcher';
 import {
-  createDemoDeepSeekStoryRecord,
-  ensureHospitalWingBackgroundExists,
-} from '../../services/seedData';
+  getStoryBiblePolicyLabel,
+  hasUsableStoryBibleText,
+  resolveStoryBiblePolicy,
+  shouldWarnMissingStoryBible,
+  shouldWarnMissingTranscript,
+} from '../../services/storyBiblePolicy';
 import { findAuthoritativeSceneForPlay } from '../../services/scenePersistenceService';
 import { resolveStagePlacementsForPlay } from '../../services/characterStagingService';
+import {
+  StoryPresentationStage,
+  resolveStoryPresentationStage,
+  computeNarrativeDismissAction,
+  shouldNarrativeClickDismiss,
+  shouldDismissNarrativeOnKey,
+} from '../../services/storyPresentationState';
 import { assetRepository } from '../../services/storage/assetRepository';
 import {
   fishAudioService,
@@ -55,6 +71,20 @@ import {
   FishAudioTtsError,
   stripStageDirectionsForTts,
 } from '../../services/fishAudioService';
+import { loadPlayerCharacterFromLocalStorage } from '../../services/playerCharacterProfileService';
+import {
+  StoryGenerationPhase,
+  restoreTurnStateFromStory,
+  buildHistoryFromMessages,
+  executeStoryProgression,
+  buildExplicitGeminiFallbackConfig,
+  createGenerationFailureInfo,
+} from '../../services/storyProgressionController';
+import {
+  formatFailureCategoryLabel,
+  formatFailureStateLabel,
+  resolveTimeoutConfig,
+} from '../../services/streamReliability';
 import {
   MessageSquare,
   Sparkles,
@@ -68,6 +98,7 @@ import {
   ChevronRight,
   AlertCircle,
   Volume2,
+  VolumeX,
   FastForward,
   BookOpen,
   FileText,
@@ -85,8 +116,11 @@ import {
   Settings2,
   Image as ImageIcon,
   UserPlus,
+  User,
   Calendar,
   Pencil,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 
 interface StoryEngineProps {
@@ -103,6 +137,10 @@ interface StoryEngineProps {
   onSelectStory?: (storyId: string) => void;
   onUpdateActiveStory?: (story: ImportedStoryRecord) => void;
   onUpdateActiveBook?: (book: BookRecord) => Promise<void> | void;
+  onCommitStoryProgress?: (
+    updatedStory: ImportedStoryRecord | null,
+    updatedBook: BookRecord | null
+  ) => void;
   onRefreshAssets?: () => Promise<void>;
   onOpenStoryImport: () => void;
   onOpenManageSources?: () => void;
@@ -110,6 +148,9 @@ interface StoryEngineProps {
   onSaveAiConfig?: (config: AiProviderConfig) => Promise<void>;
   onOpenAiSettings: () => void;
   onOpenSceneEditor?: (scene: SceneConfig) => void;
+  isFocusMode?: boolean;
+  onToggleFocusMode?: () => void;
+  onExitFocusMode?: () => void;
 }
 
 export const StoryEngine: React.FC<StoryEngineProps> = ({
@@ -126,6 +167,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
   onSelectStory,
   onUpdateActiveStory,
   onUpdateActiveBook,
+  onCommitStoryProgress,
   onRefreshAssets,
   onOpenStoryImport,
   onOpenManageSources,
@@ -133,6 +175,9 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
   onSaveAiConfig,
   onOpenAiSettings,
   onOpenSceneEditor,
+  isFocusMode = false,
+  onToggleFocusMode,
+  onExitFocusMode,
 }) => {
   const [isStoryBibleOpen, setIsStoryBibleOpen] = useState(false);
   const [isContextInspectorOpen, setIsContextInspectorOpen] = useState(false);
@@ -149,104 +194,49 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     targetAge?: number;
   } | null>(null);
   const [isTimelineModalOpen, setIsTimelineModalOpen] = useState(false);
+  const [isPlayerProfileModalOpen, setIsPlayerProfileModalOpen] = useState(false);
 
-  // Current Story Beat State - immediately initializes clean dialogue & links authoritative SceneConfig
+  const effectivePlayerCharacterProfile =
+    activeStory?.playerCharacterProfile ||
+    activeBook?.playerCharacterProfile ||
+    loadPlayerCharacterFromLocalStorage(activeBook?.id);
+
+  // Current Story Beat State - immediately initializes clean dialogue/narration & links authoritative SceneConfig
   const [currentTurn, setCurrentTurn] = useState<StoryTurn>(() => {
     if (initialScene && (playSceneTrigger > 0 || !activeStory)) {
+      const fallbackNarration =
+        initialScene.dialogue?.narration || activeStory?.continuationPoint?.narration;
       const rawText =
-        initialScene.dialogue?.text ||
-        activeStory?.continuationPoint?.lastDialogue ||
-        'The corridor is silent, save for the faint crackle of torchlight against damp stone.';
-      const cleanDialogue = DeepSeekParser.cleanProse(rawText);
+        initialScene.dialogue?.text ??
+        activeStory?.continuationPoint?.lastDialogue ??
+        (fallbackNarration
+          ? ''
+          : 'The corridor is silent, save for the faint crackle of torchlight against damp stone.');
+      const cleanDialogue = rawText ? DeepSeekParser.cleanProse(rawText) : '';
 
       return {
         sceneId: initialScene.id,
         backgroundId: initialScene.backgroundId,
         lighting: initialScene.lighting,
         characters: (initialScene.characters || []).map((c) => ({ ...c })),
-        speaker:
-          initialScene.dialogue?.speaker ||
-          activeStory?.continuationPoint?.lastSpeaker ||
-          'Narrator',
+        speaker: cleanDialogue
+          ? initialScene.dialogue?.speaker ||
+            activeStory?.continuationPoint?.lastSpeaker ||
+            'Narrator'
+          : '',
         dialogue: cleanDialogue,
-        narration:
-          initialScene.dialogue?.narration || activeStory?.continuationPoint?.narration,
-        choices:
-          activeStory?.continuationPoint?.choices && activeStory.continuationPoint.choices.length > 0
-            ? activeStory.continuationPoint.choices
-            : [
-                { id: 'c1', text: 'Step forward cautiously', promptHint: 'Approach with care' },
-                { id: 'c2', text: 'Demand to know who is there', promptHint: 'Speak out boldly' },
-              ],
+        narration: fallbackNarration,
+        choices: Array.isArray(activeStory?.continuationPoint?.choices)
+          ? activeStory!.continuationPoint.choices
+          : [
+              { id: 'c1', text: 'Step forward cautiously', promptHint: 'Approach with care' },
+              { id: 'c2', text: 'Demand to know who is there', promptHint: 'Speak out boldly' },
+            ],
       };
     }
 
     if (activeStory) {
-      const { repairedStory } = DeepSeekParser.sanitizeStoryRecord(activeStory);
-      const cp = repairedStory.continuationPoint;
-      const restoredSegments =
-        Array.isArray(cp.segments) && cp.segments.length > 0
-          ? cp.segments.map((seg, idx) => ({
-              ...seg,
-              id: seg.id || `seg_${idx}`,
-              speaker: seg.speaker || '',
-              text: seg.text ? DeepSeekParser.cleanProse(seg.text).trim() : '',
-              narration: seg.narration ? DeepSeekParser.cleanProse(seg.narration).trim() : undefined,
-            }))
-          : undefined;
-
-      const rawCpDialogue = cp.lastDialogue ? DeepSeekParser.cleanProse(cp.lastDialogue) : '';
-      const { cleanDialogue: finalDialogue, choices: extractedChoices } = rawCpDialogue
-        ? DeepSeekParser.extractChoices(rawCpDialogue)
-        : { cleanDialogue: '', choices: [] };
-      const cleanNarration = cp.narration ? DeepSeekParser.cleanProse(cp.narration).trim() : undefined;
-      const isNarrationOnlyCp =
-        !finalDialogue &&
-        !rawCpDialogue &&
-        Boolean(cleanNarration || (restoredSegments && restoredSegments.length > 0));
-
-      const dialogue = restoredSegments
-        ? restoredSegments[0].text
-        : isNarrationOnlyCp
-        ? ''
-        : finalDialogue || rawCpDialogue || '...';
-
-      const choices =
-        cp.choices && cp.choices.length > 0
-          ? cp.choices
-          : extractedChoices.length > 0
-          ? extractedChoices
-          : [
-              { id: 'c1', text: 'Continue the scene', promptHint: 'Proceed with the next event' },
-              { id: 'c2', text: 'Observe the surroundings', promptHint: 'Examine details closely' },
-            ];
-
-      let speaker = restoredSegments ? restoredSegments[0].speaker : cp.lastSpeaker || (isNarrationOnlyCp ? '' : 'Narrator');
-      const invalidSpeakers = ['assistant', 'user', 'system', 'model', 'deepseek', 'deepseek-chat', 'deepseek-reasoner'];
-      if (dialogue && (!speaker || invalidSpeakers.includes(speaker.toLowerCase().trim()))) {
-        const det = DeepSeekParser.determineSpeaker(undefined, 'assistant', dialogue, repairedStory.detectedCharacters || []);
-        speaker = det.speaker;
-      }
-
-      const hasExplicitOrClearedLocation =
-        cp.backgroundId !== undefined || Boolean(cp.locationName);
-      const initialBgId = hasExplicitOrClearedLocation
-        ? cp.backgroundId || ''
-        : backgrounds[0]?.id || '';
-
-      return {
-        sceneId: cp.sceneId,
-        backgroundId: initialBgId,
-        lighting: cp.lighting,
-        locationName: cp.locationName,
-        locationDescription: cp.locationDescription,
-        characters: cp.characters || [],
-        speaker: dialogue ? speaker : '',
-        dialogue,
-        narration: restoredSegments ? restoredSegments[0].narration : cleanNarration,
-        segments: restoredSegments && restoredSegments.length > 1 ? restoredSegments : undefined,
-        choices,
-      };
+      return restoreTurnStateFromStory(activeStory, backgrounds).turn;
     }
 
     if (initialScene) {
@@ -299,27 +289,9 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
   });
 
   // Story History for AI context & backlog
-  const [history, setHistory] = useState<{ id?: string; speaker: string; dialogue: string; narration?: string }[]>(() => {
-    if (activeStory?.parsedMessages && activeStory.parsedMessages.length > 0) {
-      return activeStory.parsedMessages.slice(-12).map((m) => {
-        if (m.classification === 'narration' && m.narrative) {
-          return {
-            id: m.id,
-            speaker: '',
-            dialogue: '',
-            narration: DeepSeekParser.cleanProse(m.narrative),
-          };
-        }
-        return {
-          id: m.id,
-          speaker: m.speaker,
-          dialogue: m.content ? DeepSeekParser.cleanProse(m.content) : '',
-          ...(m.narrative ? { narration: DeepSeekParser.cleanProse(m.narrative) } : {}),
-        };
-      });
-    }
-    return [];
-  });
+  const [history, setHistory] = useState<{ id?: string; speaker: string; dialogue: string; narration?: string }[]>(() =>
+    buildHistoryFromMessages(activeStory?.parsedMessages, 12)
+  );
   const [isBacklogOpen, setIsBacklogOpen] = useState(false);
 
   // Typewriter and scene beat / segment navigation state
@@ -342,11 +314,43 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     message: string;
     isAuthOrCreditError: boolean;
   } | null>(null);
+  const [isAudioMuted, setIsAudioMuted] = useState<boolean>(() =>
+    fishAudioService.getMuted()
+  );
+  const [showFocusOverlay, setShowFocusOverlay] = useState<boolean>(true);
+  const focusOverlayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const revealFocusOverlay = () => {
+    setShowFocusOverlay(true);
+    if (focusOverlayTimerRef.current) {
+      clearTimeout(focusOverlayTimerRef.current);
+    }
+    focusOverlayTimerRef.current = setTimeout(() => {
+      setShowFocusOverlay(false);
+    }, 2800);
+  };
+
+  useEffect(() => {
+    if (isFocusMode) {
+      revealFocusOverlay();
+    } else if (focusOverlayTimerRef.current) {
+      clearTimeout(focusOverlayTimerRef.current);
+      focusOverlayTimerRef.current = null;
+    }
+    return () => {
+      if (focusOverlayTimerRef.current) {
+        clearTimeout(focusOverlayTimerRef.current);
+        focusOverlayTimerRef.current = null;
+      }
+    };
+  }, [isFocusMode]);
 
   useEffect(() => {
     const unsubscribe = fishAudioService.subscribe(setTtsState);
+    const unsubscribeMute = fishAudioService.subscribeMute(setIsAudioMuted);
     return () => {
       unsubscribe();
+      unsubscribeMute();
       fishAudioService.stop();
     };
   }, []);
@@ -360,12 +364,87 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     isAtBottom: true,
   });
 
-  // User input & AI generation
-  const [playerInput, setPlayerInput] = useState('');
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [generationError, setGenerationError] = useState<string | null>(null);
+  // Two-stage visual-novel presentation state (NARRATIVE overlay -> DIALOGUE / CHOOSING)
+  const [isNarrativeDismissed, setIsNarrativeDismissed] = useState<boolean>(false);
+  const [isNarrativeFadingOut, setIsNarrativeFadingOut] = useState<boolean>(false);
+  const narrativeDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const narrativeScrollRef = useRef<HTMLDivElement | null>(null);
+  const lastNarrativeScrollTimeRef = useRef<number>(0);
+  const narrativePointerDownRef = useRef<{ x: number; y: number } | null>(null);
+  const [narrativeScrollMeta, setNarrativeScrollMeta] = useState<{
+    canScroll: boolean;
+    isAtBottom: boolean;
+  }>({
+    canScroll: false,
+    isAtBottom: true,
+  });
 
-  // Active scene beat segment — strictly separated into top narrative and bottom spoken dialogue
+  const resetNarrativePresentation = React.useCallback(() => {
+    if (narrativeDismissTimerRef.current) {
+      clearTimeout(narrativeDismissTimerRef.current);
+      narrativeDismissTimerRef.current = null;
+    }
+    narrativePointerDownRef.current = null;
+    setIsNarrativeFadingOut(false);
+    setIsNarrativeDismissed(false);
+  }, []);
+
+  // User input & explicit AI generation lifecycle state machine
+  const [playerInput, setPlayerInput] = useState('');
+  const [generationPhase, setGenerationPhase] = useState<StoryGenerationPhase>('idle');
+  const isGenerating =
+    generationPhase === 'generating' ||
+    generationPhase === 'parsing' ||
+    generationPhase === 'saving';
+  const [generationError, setGenerationError] = useState<string | null>(null);
+  const [generationFailure, setGenerationFailure] = useState<GenerationFailureInfo | null>(null);
+  const [lastFailedDiagnostics, setLastFailedDiagnostics] = useState<AiRequestDiagnostics | null>(null);
+  const [liveTelemetry, setLiveTelemetry] = useState<LiveGenerationTelemetry | null>(null);
+  const [elapsedTickerMs, setElapsedTickerMs] = useState<number>(0);
+  const [minimalDiagnostic, setMinimalDiagnostic] = useState<MinimalDiagnosticResult | null>(null);
+  const [isMinimalDiagnosticRunning, setIsMinimalDiagnosticRunning] = useState<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
+  const activeRequestIdRef = useRef<string | null>(null);
+  const inFlightRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      activeRequestIdRef.current = null;
+      inFlightRef.current = false;
+      if (narrativeDismissTimerRef.current) {
+        clearTimeout(narrativeDismissTimerRef.current);
+        narrativeDismissTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isGenerating || !liveTelemetry?.startedAt) {
+      setElapsedTickerMs(0);
+      return;
+    }
+    const updateElapsed = () => {
+      setElapsedTickerMs(Math.max(0, Date.now() - liveTelemetry.startedAt));
+    };
+    updateElapsed();
+    const timer = setInterval(updateElapsed, 250);
+    return () => clearInterval(timer);
+  }, [isGenerating, liveTelemetry?.startedAt]);
+
+  // Cancel/ignore any stale in-flight request when switching books or stories
+  useEffect(() => {
+    activeRequestIdRef.current = null;
+    inFlightRef.current = false;
+    setGenerationPhase('idle');
+    setGenerationError(null);
+    setGenerationFailure(null);
+    setLiveTelemetry(null);
+    resetNarrativePresentation();
+  }, [activeBook?.id, activeStory?.id, resetNarrativePresentation]);
+
+  // Active scene beat segment — strictly separated into NARRATIVE overlay stage and DIALOGUE stage
   const activeSegment =
     currentTurn.segments && currentTurn.segments[currentSegmentIndex]
       ? currentTurn.segments[currentSegmentIndex]
@@ -387,6 +466,18 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
   const activeAudioMessageId = `${turnAudioKey}_${activeSegment?.id || `seg_${currentSegmentIndex}`}`;
   const isLastSegment =
     !currentTurn.segments || currentSegmentIndex >= currentTurn.segments.length - 1;
+  const hasChoicesForStage = Boolean(
+    isLastSegment && currentTurn.choices && currentTurn.choices.length > 0
+  );
+  const presentationStage: StoryPresentationStage = resolveStoryPresentationStage({
+    isGenerating,
+    hasNarrative: Boolean(effectiveNarration.length > 0),
+    isNarrativeDismissed,
+    hasChoices: hasChoicesForStage,
+  });
+  const isNarrativeStage = presentationStage === 'NARRATIVE';
+  const isConversationStage =
+    presentationStage === 'DIALOGUE' || presentationStage === 'CHOOSING';
 
   // Resolve single authoritative SceneConfig from book-scoped savedScenes
   const authoritativeScene = React.useMemo(
@@ -501,6 +592,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     lastHandledPlayTriggerRef.current = playSceneTrigger;
     fishAudioService.stop();
     setTurnAudioKey(`scene_${initialScene.id}_${playSceneTrigger}`);
+    resetNarrativePresentation();
     setCurrentTurn((prev) => ({
       ...prev,
       sceneId: initialScene.id,
@@ -514,7 +606,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       narration: initialScene.dialogue?.narration || prev.narration,
     }));
     setCurrentSegmentIndex(0);
-  }, [initialScene, playSceneTrigger]);
+  }, [initialScene, playSceneTrigger, resetNarrativePresentation]);
 
   // Sync when active imported story changes and auto-migrate if polluted
   useEffect(() => {
@@ -540,98 +632,18 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       }
     }
 
-    const cp = effectiveStory.continuationPoint;
-
-    const restoredSegments =
-      Array.isArray(cp.segments) && cp.segments.length > 0
-        ? cp.segments.map((seg, idx) => ({
-            ...seg,
-            id: seg.id || `seg_${idx}`,
-            speaker: seg.speaker || '',
-            text: seg.text ? DeepSeekParser.cleanProse(seg.text).trim() : '',
-            narration: seg.narration ? DeepSeekParser.cleanProse(seg.narration).trim() : undefined,
-          }))
-        : undefined;
-
-    // Extract and sanitize dialogue unconditionally while keeping narration-only turns free of fake speech
-    const rawCpDialogue = cp.lastDialogue ? DeepSeekParser.cleanProse(cp.lastDialogue) : '';
-    const { cleanDialogue: finalDialogue, choices: extractedChoices } = rawCpDialogue
-      ? DeepSeekParser.extractChoices(rawCpDialogue)
-      : { cleanDialogue: '', choices: [] };
-    const cleanNarration = cp.narration ? DeepSeekParser.cleanProse(cp.narration).trim() : undefined;
-    const isNarrationOnlyCp =
-      !finalDialogue &&
-      !rawCpDialogue &&
-      Boolean(cleanNarration || (restoredSegments && restoredSegments.length > 0));
-    const dialogue = restoredSegments
-      ? restoredSegments[0].text
-      : isNarrationOnlyCp
-      ? ''
-      : finalDialogue || rawCpDialogue || '...';
-
-    // Ensure speaker is valid (not ASSISTANT) and empty on narration-only turns
-    let speaker = restoredSegments
-      ? restoredSegments[0].speaker
-      : cp.lastSpeaker || (isNarrationOnlyCp ? '' : 'Narrator');
-    const invalidSpeakers = ['assistant', 'user', 'system', 'model', 'deepseek', 'deepseek-chat', 'deepseek-reasoner'];
-    if (dialogue && (!speaker || invalidSpeakers.includes(speaker.toLowerCase().trim()))) {
-      const det = DeepSeekParser.determineSpeaker(undefined, 'assistant', dialogue, effectiveStory.detectedCharacters || []);
-      speaker = det.speaker;
-    }
-
-    const choices =
-      cp.choices && cp.choices.length > 0
-        ? cp.choices
-        : extractedChoices.length > 0
-        ? extractedChoices
-        : [
-            { id: 'c1', text: 'Continue the scene', promptHint: 'Proceed with the next event' },
-            { id: 'c2', text: 'Observe the surroundings', promptHint: 'Examine details closely' },
-          ];
-
-    const hasExplicitOrClearedLocation =
-      cp.backgroundId !== undefined || Boolean(cp.locationName);
-    const resolvedBgId = hasExplicitOrClearedLocation
-      ? cp.backgroundId || ''
-      : backgrounds[0]?.id || '';
+    const restored = restoreTurnStateFromStory(effectiveStory, backgrounds);
 
     fishAudioService.stop();
     setTurnAudioKey(`story_${effectiveStory.id}_${effectiveStory.updatedAt}`);
-    setCurrentTurn({
-      sceneId: cp.sceneId,
-      backgroundId: resolvedBgId,
-      lighting: cp.lighting,
-      locationName: cp.locationName,
-      locationDescription: cp.locationDescription,
-      characters: cp.characters || [],
-      speaker: dialogue ? speaker : '',
-      dialogue,
-      narration: restoredSegments ? restoredSegments[0].narration : cleanNarration,
-      segments: restoredSegments && restoredSegments.length > 1 ? restoredSegments : undefined,
-      choices,
-    });
+    resetNarrativePresentation();
+    setCurrentTurn(restored.turn);
     setCurrentSegmentIndex(0);
 
     if (effectiveStory.parsedMessages && effectiveStory.parsedMessages.length > 0) {
-      const recent = effectiveStory.parsedMessages.slice(-12).map((m) => {
-        if (m.classification === 'narration' && m.narrative) {
-          return {
-            id: m.id,
-            speaker: '',
-            dialogue: '',
-            narration: DeepSeekParser.cleanProse(m.narrative),
-          };
-        }
-        return {
-          id: m.id,
-          speaker: m.speaker,
-          dialogue: m.content ? DeepSeekParser.cleanProse(m.content) : '',
-          ...(m.narrative ? { narration: DeepSeekParser.cleanProse(m.narrative) } : {}),
-        };
-      });
-      setHistory(recent);
+      setHistory(restored.history);
     }
-  }, [activeStory?.id, activeStory?.updatedAt, isHistoryPolluted]);
+  }, [activeStory?.id, activeStory?.updatedAt, isHistoryPolluted, resetNarrativePresentation]);
 
   // Compute staged characters using exact Global Default -> Sparse Scene Override pipeline
   const stagedCharacters = React.useMemo(
@@ -642,7 +654,10 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
         allCharacters: characters,
         activeBook,
         storyUpdatedAt: activeStory?.updatedAt,
-        activeSpeaker: hasSpokenDialogue && effectiveSpeaker ? effectiveSpeaker : '__none__',
+        activeSpeaker:
+          isConversationStage && hasSpokenDialogue && effectiveSpeaker
+            ? effectiveSpeaker
+            : '__none__',
         explicitSceneMatch: Boolean(
           authoritativeScene &&
             (currentTurn.sceneId === authoritativeScene.id ||
@@ -658,15 +673,16 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       activeBook,
       activeStory?.updatedAt,
       activeStory?.continuationPoint?.sceneId,
+      isConversationStage,
       hasSpokenDialogue,
       effectiveSpeaker,
     ]
   );
 
-  // Typewriter animation on current segment spoken dialogue
+  // Typewriter animation on current segment spoken dialogue (begins only in conversation stage)
   useEffect(() => {
     const fullText = effectiveDialogue;
-    if (!fullText) {
+    if (!fullText || !isConversationStage) {
       setDisplayedText('');
       setIsTyping(false);
       return;
@@ -686,7 +702,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     }, 18);
 
     return () => clearInterval(timer);
-  }, [effectiveDialogue]);
+  }, [effectiveDialogue, isConversationStage]);
 
   const updateScrollMeta = React.useCallback(() => {
     const el = dialogueScrollRef.current;
@@ -722,9 +738,173 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     return () => observer.disconnect();
   }, [updateScrollMeta]);
 
+  const updateNarrativeScrollMeta = React.useCallback(() => {
+    const el = narrativeScrollRef.current;
+    if (!el) return;
+    const canScroll = el.scrollHeight - el.clientHeight > 6;
+    const isAtBottom = !canScroll || el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
+    setNarrativeScrollMeta((prev) =>
+      prev.canScroll === canScroll && prev.isAtBottom === isAtBottom
+        ? prev
+        : { canScroll, isAtBottom }
+    );
+  }, []);
+
+  useEffect(() => {
+    if (presentationStage !== 'NARRATIVE') return;
+    if (narrativeScrollRef.current) {
+      narrativeScrollRef.current.scrollTop = 0;
+    }
+    updateNarrativeScrollMeta();
+  }, [
+    presentationStage,
+    currentTurn,
+    currentSegmentIndex,
+    effectiveNarration,
+    updateNarrativeScrollMeta,
+  ]);
+
+  useEffect(() => {
+    if (presentationStage !== 'NARRATIVE') return;
+    const el = narrativeScrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => updateNarrativeScrollMeta());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [presentationStage, updateNarrativeScrollMeta]);
+
+  const completeNarrativeDismissal = React.useCallback(() => {
+    const outcome = computeNarrativeDismissAction({
+      hasSpokenDialogue,
+      hasMoreSegments: !isLastSegment,
+      currentSegmentIndex,
+    });
+
+    if (narrativeScrollRef.current) {
+      narrativeScrollRef.current.scrollTop = 0;
+    }
+
+    if (outcome.type === 'advance_segment') {
+      setCurrentSegmentIndex(outcome.nextSegmentIndex);
+      setIsNarrativeDismissed(false);
+    } else {
+      setIsNarrativeDismissed(true);
+    }
+    setIsNarrativeFadingOut(false);
+    narrativeDismissTimerRef.current = null;
+  }, [hasSpokenDialogue, isLastSegment, currentSegmentIndex]);
+
+  const triggerNarrativeDismissal = React.useCallback(() => {
+    if (presentationStage !== 'NARRATIVE' || isNarrativeFadingOut) {
+      return;
+    }
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (prefersReducedMotion) {
+      completeNarrativeDismissal();
+      return;
+    }
+
+    setIsNarrativeFadingOut(true);
+    if (narrativeDismissTimerRef.current) {
+      clearTimeout(narrativeDismissTimerRef.current);
+    }
+    narrativeDismissTimerRef.current = setTimeout(() => {
+      completeNarrativeDismissal();
+    }, 180);
+  }, [presentationStage, isNarrativeFadingOut, completeNarrativeDismissal]);
+
+  const hasAnyModalOpen = Boolean(
+    isBacklogOpen ||
+      isStoryBibleOpen ||
+      isPreviewRepairOpen ||
+      initializingScene ||
+      initializingCharacter ||
+      isPendingModalOpen ||
+      appearanceModalChar ||
+      isTimelineModalOpen ||
+      isPlayerProfileModalOpen ||
+      ttsErrorModal ||
+      (typeof document !== 'undefined' &&
+        document.querySelector('[role="dialog"][aria-modal="true"]'))
+  );
+
+  // Keyboard accessibility: Enter or Space dismisses active narrative overlay cleanly
+  useEffect(() => {
+    if (presentationStage !== 'NARRATIVE' || isNarrativeFadingOut) {
+      return;
+    }
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const allowed = shouldDismissNarrativeOnKey({
+        key: e.key,
+        stage: presentationStage,
+        isFadingOut: isNarrativeFadingOut,
+        hasOpenModal: hasAnyModalOpen,
+        defaultPrevented: e.defaultPrevented,
+        repeat: e.repeat,
+        hasModifier: e.metaKey || e.ctrlKey || e.altKey,
+        targetTagName: target?.tagName,
+        targetIsContentEditable: Boolean(target?.isContentEditable),
+      });
+      if (!allowed) return;
+      e.preventDefault();
+      e.stopPropagation();
+      triggerNarrativeDismissal();
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [presentationStage, isNarrativeFadingOut, hasAnyModalOpen, triggerNarrativeDismissal]);
+
+  const handleNarrativeOverlayClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+
+    const selection = typeof window !== 'undefined' ? window.getSelection() : null;
+    const selectedTextLength = selection ? selection.toString().trim().length : 0;
+
+    const downPos = narrativePointerDownRef.current;
+    narrativePointerDownRef.current = null;
+    const pointerDeltaX = downPos ? e.clientX - downPos.x : 0;
+    const pointerDeltaY = downPos ? e.clientY - downPos.y : 0;
+
+    const scrollEl = narrativeScrollRef.current;
+    let clickedOnScrollbarTrack = false;
+    if (scrollEl && e.target === scrollEl) {
+      const rect = scrollEl.getBoundingClientRect();
+      if (e.clientX >= rect.left + scrollEl.clientWidth) {
+        clickedOnScrollbarTrack = true;
+      }
+    }
+
+    const shouldDismiss = shouldNarrativeClickDismiss({
+      isFadingOut: isNarrativeFadingOut,
+      msSinceLastScroll: Date.now() - lastNarrativeScrollTimeRef.current,
+      selectedTextLength,
+      pointerDeltaX,
+      pointerDeltaY,
+      clickedOnScrollbarTrack,
+    });
+
+    if (!shouldDismiss) {
+      return;
+    }
+
+    triggerNarrativeDismissal();
+  };
+
   // Click on dialogue box finishes typewriter or advances to next beat
   // Ignores wheel/scrollbar interactions, drag gestures, and text selection
   const handleDialogueBoxClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isConversationStage) {
+      return;
+    }
+
     if (Date.now() - lastScrollTimeRef.current < 160) {
       return;
     }
@@ -759,6 +939,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     }
 
     if (currentTurn.segments && currentSegmentIndex < currentTurn.segments.length - 1) {
+      resetNarrativePresentation();
       setCurrentSegmentIndex((prev) => prev + 1);
     }
   };
@@ -797,228 +978,172 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     }
   };
 
-  // Load the test/demo Hospital Wing DeepSeek story with 1 click
-  const handleLoadHospitalWingDemo = async () => {
-    setIsGenerating(true);
-    setRepairNotice(null);
-    try {
-      await ensureHospitalWingBackgroundExists();
-      const demoStory = createDemoDeepSeekStoryRecord();
-      await assetRepository.saveImportedStory(demoStory);
-      await assetRepository.setActiveStoryId(demoStory.id);
-      onUpdateActiveStory?.(demoStory);
-      setRepairNotice('Loaded Draco Malfoy Hospital Wing roleplay with Story Bible canon.');
-    } catch (err: any) {
-      console.error('Failed to load demo story:', err);
-      setGenerationError(`Failed to load demo story: ${err.message}`);
-    } finally {
-      setIsGenerating(false);
-    }
-  };
+  // Switch provider explicitly to built-in Gemini while preserving pending action, book, and history
+  const handleSwitchToGeminiAndContinue = async (explicitAction?: string) => {
+    if (inFlightRef.current) return;
+    const preservedAction =
+      (explicitAction && explicitAction.trim()) ||
+      generationFailure?.pendingAction ||
+      playerInput.trim() ||
+      'Continue the scene naturally, developing the interaction and atmosphere.';
 
-  // Switch provider to built-in Gemini and retry continuation immediately
-  const handleSwitchToGeminiAndContinue = async (actionText: string) => {
-    const geminiConfig: AiProviderConfig = {
-      ...aiConfig,
-      provider: 'gemini',
-      model: 'gemini-2.5-flash',
-    };
+    const geminiConfig = buildExplicitGeminiFallbackConfig(aiConfig);
     if (onSaveAiConfig) {
       await onSaveAiConfig(geminiConfig);
     }
     setGenerationError(null);
-    await handleAdvanceStory(actionText, geminiConfig);
+    setGenerationFailure(null);
+    await handleAdvanceStory(preservedAction, geminiConfig);
   };
 
-  // Advance story turn
-  const handleAdvanceStory = async (actionText: string, configOverride?: AiProviderConfig) => {
-    setIsGenerating(true);
-    setGenerationError(null);
+  const handleRunMinimalDiagnostic = async () => {
+    if (isMinimalDiagnosticRunning) return;
+    setIsMinimalDiagnosticRunning(true);
+    setMinimalDiagnostic(null);
+    try {
+      const result = await AiOrchestrator.runMinimalDiagnostic({
+        model: aiConfig.geminiModel || 'auto',
+        stream: !aiConfig.preferNonStreamingFallback,
+      });
+      if (isMountedRef.current) {
+        setMinimalDiagnostic(result);
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsMinimalDiagnosticRunning(false);
+      }
+    }
+  };
 
+  // Advance story turn through atomic, request-guarded lifecycle state machine
+  const handleAdvanceStory = async (
+    actionText: string,
+    configOverride?: AiProviderConfig,
+    options?: { streamOverride?: boolean }
+  ) => {
+    const trimmedAction = (actionText || '').trim();
+    if (!trimmedAction) return;
+    if (inFlightRef.current) return;
+
+    const requestId = `req_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
     const activeAiConfig = configOverride || aiConfig;
+    const timeouts = resolveTimeoutConfig(activeAiConfig);
+    const provider: 'gemini' | 'deepseek' =
+      activeAiConfig.provider === 'gemini' ? 'gemini' : 'deepseek';
+    const modelName =
+      provider === 'deepseek'
+        ? activeAiConfig.thinkingMode &&
+          (!activeAiConfig.deepseekModel || activeAiConfig.deepseekModel === 'deepseek-chat')
+          ? 'deepseek-reasoner'
+          : activeAiConfig.deepseekModel || 'deepseek-chat'
+        : activeAiConfig.geminiModel === 'gemini-3.1-flash-lite'
+        ? 'gemini-3.1-flash-lite'
+        : 'gemini-4-hydrogen';
+    const useStreaming =
+      typeof options?.streamOverride === 'boolean'
+        ? options.streamOverride
+        : !activeAiConfig.preferNonStreamingFallback;
+    const startedAt = Date.now();
 
-    // Build synchronous history including current beat(s) if not already recorded + user action
-    const currentTurnBeats =
-      currentTurn.segments && currentTurn.segments.length > 0
-        ? currentTurn.segments.map((seg) => ({
-            speaker: seg.speaker,
-            dialogue: seg.text,
-            narration: seg.narration,
-          }))
-        : [
-            {
-              speaker: currentTurn.speaker,
-              dialogue: currentTurn.dialogue,
-              narration: currentTurn.narration,
-            },
-          ];
-
-    const lastRecorded = history[history.length - 1];
-    const lastCurrentBeat = currentTurnBeats[currentTurnBeats.length - 1];
-    const currentAlreadyInHistory = Boolean(
-      lastRecorded &&
-        lastCurrentBeat &&
-        lastRecorded.dialogue === lastCurrentBeat.dialogue &&
-        (lastRecorded.narration || '') === (lastCurrentBeat.narration || '')
-    );
-
-    const playerBeat = {
-      speaker: 'Player',
-      dialogue: actionText,
-    };
-    const synchronousHistory = [
-      ...history,
-      ...(currentAlreadyInHistory ? [] : currentTurnBeats),
-      playerBeat,
-    ];
-    setHistory(synchronousHistory.slice(-16));
+    inFlightRef.current = true;
+    activeRequestIdRef.current = requestId;
+    setGenerationError(null);
+    setGenerationFailure(null);
+    setMinimalDiagnostic(null);
+    setGenerationPhase('generating');
+    setLiveTelemetry({
+      requestId,
+      provider,
+      model: modelName,
+      startedAt,
+      elapsedMs: 0,
+      timeoutLimitMs: timeouts.totalTimeoutMs,
+      inactivityLimitMs: timeouts.inactivityTimeoutMs,
+      streamingActive: useStreaming,
+      chunksReceived: 0,
+      thoughtChunksReceived: 0,
+      charsReceived: 0,
+      phase: 'connecting',
+      lastActivityAt: startedAt,
+    });
 
     try {
-      const nextTurn = await AiOrchestrator.advanceStory({
+      const result = await executeStoryProgression({
+        requestId,
+        isRequestActive: () =>
+          isMountedRef.current && activeRequestIdRef.current === requestId,
+        actionText: trimmedAction,
+        currentTurn,
+        history,
         backgrounds,
         characters,
-        currentScene: {
-          id: authoritativeScene?.id || currentTurn.sceneId || 'runtime_scene',
-          name: authoritativeScene?.name || 'Runtime Scene',
-          backgroundId: effectiveBackgroundId,
-          characters: stagedCharacters.map((c) => ({ ...c })),
-          lighting: authoritativeScene?.lighting || currentTurn.lighting,
-          createdAt: authoritativeScene?.createdAt || Date.now(),
-          updatedAt: Date.now(),
-        },
-        history: synchronousHistory,
-        playerAction: actionText,
+        authoritativeScene,
+        activeStory,
+        activeBook,
+        stagedCharacters,
+        effectiveBackgroundId,
         aiConfig: activeAiConfig,
-        storyBibleText: activeStory?.editedStoryBibleText || activeStory?.originalStoryBibleText,
-        characterProfiles: activeStory?.extractedCharacterProfiles,
-        storySoFarSummary: activeStory?.editableSummary,
-        continuityRules: activeStory?.extractedContinuityRules,
-        gameBibleText: activeStory?.gameBibleText || activeStory?.originalGameBibleText || activeBook?.gameBibleText,
-        playerCharacterProfile: activeStory?.playerCharacterProfile || activeBook?.playerCharacterProfile,
+        playerCharacterProfile: effectivePlayerCharacterProfile,
+        repository: assetRepository,
+        streamOverride: options?.streamOverride,
+        onPhaseChange: (phase) => {
+          if (isMountedRef.current && activeRequestIdRef.current === requestId) {
+            setGenerationPhase(phase);
+          }
+        },
+        onTelemetry: (telemetry) => {
+          if (isMountedRef.current && activeRequestIdRef.current === requestId) {
+            setLiveTelemetry(telemetry);
+          }
+        },
       });
 
-      const newTurnTimestamp = Date.now();
+      if (result.status !== 'committed') {
+        return;
+      }
+
+      if (!isMountedRef.current || activeRequestIdRef.current !== requestId) {
+        return;
+      }
+
+      // Commit UI state ONLY after validation and IndexedDB persistence succeeded
       fishAudioService.stop();
-      setTurnAudioKey(`turn_${newTurnTimestamp}`);
-      setCurrentTurn(nextTurn);
+      setTurnAudioKey(`turn_${result.turnTimestamp}`);
+      resetNarrativePresentation();
+      setCurrentTurn(result.nextTurn);
       setCurrentSegmentIndex(0);
       setPlayerInput('');
+      setGenerationFailure(null);
+      setLastFailedDiagnostics(null);
+      setHistory(result.nextHistory);
 
-      // Add all chronological narrative/dialogue beats of assistant turn to local history
-      const turnBeats =
-        nextTurn.segments && nextTurn.segments.length > 0
-          ? nextTurn.segments
-          : [
-              {
-                id: 'seg_0',
-                speaker: nextTurn.speaker,
-                text: nextTurn.dialogue,
-                narration: nextTurn.narration,
-              },
-            ];
-
-      const assistantHistoryBeats = turnBeats.map((seg, sIdx) => ({
-        id: `hist_${newTurnTimestamp}_${sIdx}`,
-        speaker: seg.speaker,
-        dialogue: seg.text,
-        narration: seg.narration,
-      }));
-      setHistory([...synchronousHistory, ...assistantHistoryBeats].slice(-16));
-
-      // Persist to active imported story in IndexedDB with separated narrative & spoken dialogue
-      if (activeStory) {
-        const newPlayerMessage: ImportedMessage = {
-          id: `msg_${Date.now()}_player`,
-          role: 'user',
-          speaker: 'Player',
-          content: actionText,
-          classification: 'action',
-          timestamp: Date.now(),
-        };
-
-        const newAssistantMessages: ImportedMessage[] = turnBeats.map((seg, sIdx) => {
-          const hasSpeech = Boolean(seg.text && seg.text.trim().length > 0);
-          return {
-            id: `msg_${Date.now()}_assistant_${sIdx}`,
-            role: 'assistant',
-            speaker: hasSpeech ? seg.speaker || 'Narrator' : 'Narrator',
-            content: hasSpeech ? seg.text : seg.narration || '',
-            ...(seg.narration ? { narrative: seg.narration } : {}),
-            classification: hasSpeech ? 'dialogue' : 'narration',
-            timestamp: Date.now() + sIdx,
-          };
-        });
-
-        const updatedMissing = detectMissingAssetsForTurn(
-          nextTurn,
-          backgrounds,
-          characters,
-          activeBook,
-          activeStory
-        );
-        const nextPendingRegistry = syncPendingAssetsRegistry(
-          activeBook?.pendingAssets || activeStory.pendingAssets,
-          updatedMissing,
-          backgrounds,
-          characters
-        );
-
-        const updatedStory: ImportedStoryRecord = {
-          ...activeStory,
-          updatedAt: Date.now(),
-          lastPlayerAction: actionText,
-          parsedMessages: [
-            ...(activeStory.parsedMessages || []),
-            newPlayerMessage,
-            ...newAssistantMessages,
-          ],
-          continuationPoint: {
-            sceneId:
-              authoritativeScene && nextTurn.backgroundId === authoritativeScene.backgroundId
-                ? authoritativeScene.id
-                : currentTurn.backgroundId === nextTurn.backgroundId
-                ? currentTurn.sceneId
-                : undefined,
-            lastSpeaker: nextTurn.speaker,
-            lastDialogue: nextTurn.dialogue,
-            narration: nextTurn.narration,
-            ...(nextTurn.segments && nextTurn.segments.length > 0
-              ? { segments: nextTurn.segments }
-              : {}),
-            backgroundId: nextTurn.backgroundId,
-            lighting:
-              authoritativeScene && nextTurn.backgroundId === authoritativeScene.backgroundId
-                ? authoritativeScene.lighting
-                : undefined,
-            characters: nextTurn.characters,
-            choices: nextTurn.choices,
-          },
-          pendingAssets: nextPendingRegistry,
-          lastAiRequestDiagnostics: nextTurn.diagnostics,
-        };
-
-        // Update ref so useEffect doesn't needlessly reset the turn
-        lastSyncedStoryRef.current = `${updatedStory.id}_${updatedStory.updatedAt}`;
-
-        await assetRepository.saveImportedStory(updatedStory);
-        onUpdateActiveStory?.(updatedStory);
-
-        if (activeBook) {
-          const updatedBook: BookRecord = {
-            ...activeBook,
-            pendingAssets: nextPendingRegistry,
-            updatedAt: Date.now(),
-            lastPlayedAt: Date.now(),
-          };
-          await assetRepository.saveBook(updatedBook);
-          await onUpdateActiveBook?.(updatedBook);
-        }
+      if (result.updatedStory) {
+        lastSyncedStoryRef.current = `${result.updatedStory.id}_${result.updatedStory.updatedAt}`;
       }
+
+      if (onCommitStoryProgress) {
+        onCommitStoryProgress(result.updatedStory, result.updatedBook);
+      } else {
+        if (result.updatedStory) onUpdateActiveStory?.(result.updatedStory);
+        if (result.updatedBook) await onUpdateActiveBook?.(result.updatedBook);
+      }
+      setGenerationPhase('ready');
     } catch (err: any) {
-      console.warn('[NovelCraft] Generation paused by provider error:', err.message);
-      setGenerationError(err.message || 'Story generation failed. You can retry or switch provider.');
+      if (!isMountedRef.current || activeRequestIdRef.current !== requestId) {
+        return;
+      }
+      const failure = createGenerationFailureInfo(err, trimmedAction, activeAiConfig);
+      console.warn('[NovelCraft] Story progression failed:', failure.category, failure.message);
+      setGenerationPhase('error');
+      setGenerationFailure(failure);
+      setLastFailedDiagnostics(failure.diagnostics);
+      setGenerationError(failure.message);
     } finally {
-      setIsGenerating(false);
+      if (activeRequestIdRef.current === requestId) {
+        activeRequestIdRef.current = null;
+        inFlightRef.current = false;
+        setLiveTelemetry(null);
+      }
     }
   };
 
@@ -1261,6 +1386,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       },
     ]);
     const simTurn = AiOrchestrator.getPresetSimulationTurn(preset, backgrounds, characters);
+    resetNarrativePresentation();
     setCurrentTurn(simTurn);
     setCurrentSegmentIndex(0);
   };
@@ -1291,21 +1417,6 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     }
   };
 
-  // Get speaker color theme
-  const getSpeakerBadgeStyle = (speaker: string) => {
-    const s = speaker.toLowerCase();
-    if (s.includes('draco') || s.includes('slytherin')) {
-      return 'bg-emerald-950/90 text-emerald-300 border-emerald-500/50';
-    }
-    if (s.includes('hermione') || s.includes('gryffindor')) {
-      return 'bg-red-950/90 text-red-300 border-red-500/50';
-    }
-    if (s.includes('ron')) {
-      return 'bg-amber-950/90 text-amber-300 border-amber-500/50';
-    }
-    return 'bg-slate-900/90 text-slate-200 border-slate-600/50';
-  };
-
   // Check if active book/story is in an interactive character creation workflow
   const effectiveWorkflow = activeStory?.initializationWorkflow || activeBook?.initializationWorkflow;
   const isAwaitingSetup =
@@ -1333,318 +1444,412 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
         }}
         onComplete={() => {
           if (activeStory) {
-            const nextBg = activeStory.continuationPoint?.backgroundId || backgrounds[0]?.id || 'bedroom_night';
-            setCurrentTurn({
-              backgroundId: nextBg,
-              characters: activeStory.continuationPoint?.characters || [],
-              speaker: activeStory.continuationPoint?.lastSpeaker || 'Narrator',
-              dialogue: activeStory.continuationPoint?.lastDialogue || 'The adventure begins...',
-              narration: activeStory.continuationPoint?.narration,
-              choices: activeStory.continuationPoint?.choices || [
-                { id: 'c1', text: 'Begin Chapter 1', promptHint: 'Begin opening scene' },
-              ],
-            });
+            setCurrentTurn(restoreTurnStateFromStory(activeStory, backgrounds).turn);
           }
         }}
       />
     );
   }
 
+  const activeStoryBiblePolicy = resolveStoryBiblePolicy(activeBook, activeStory);
+  const showMissingStoryBibleWarning = shouldWarnMissingStoryBible(activeBook, activeStory);
+  const showMissingTranscriptWarning = shouldWarnMissingTranscript(activeStory);
+  const hasUsableBible = hasUsableStoryBibleText(activeStory);
+
   return (
-    <div className="max-w-7xl mx-auto space-y-4">
-      {/* Top AI Control & Status Header */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-900/60 border border-slate-800">
-        <div className="flex items-center gap-3 flex-wrap">
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-            <span className="text-xs font-semibold text-slate-200">Interactive Story Play</span>
-          </div>
-          <span className="text-slate-600">|</span>
-          <div className="flex items-center gap-1.5 text-xs text-slate-400">
-            <span>Provider:</span>
-            <span className="text-amber-400 font-mono font-medium">
-              {aiConfig.provider === 'deepseek' ? 'DeepSeek API' : 'Gemini 2.5 Flash'}
-            </span>
-          </div>
-          {aiConfig.provider === 'deepseek' && (aiConfig.thinkingMode || aiConfig.deepseekModel === 'deepseek-reasoner') && (
-            <span className="px-2 py-0.5 rounded-full bg-purple-500/20 border border-purple-500/40 text-[10px] text-purple-300 font-mono font-semibold flex items-center gap-1">
-              <BrainCircuit className="w-3 h-3 text-purple-400" />
-              Thinking ({aiConfig.reasoningEffort || 'high'})
-            </span>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {/* Active Book Single Storyline Indicator */}
-          <div className="flex items-center gap-1.5">
-            <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-[11px] text-amber-300 font-semibold truncate max-w-[200px]">
-              📖 {activeBook?.title || activeStory?.title || 'Unified Storyline'}
-            </span>
-          </div>
-
-          {/* Quick Narrative Mode Switcher */}
-          {onSaveAiConfig && (
-            <div className="flex items-center gap-1 bg-slate-800/90 px-2 py-1 rounded-lg border border-slate-700">
-              <ScrollText className="w-3.5 h-3.5 text-amber-400" />
-              <select
-                value={aiConfig.narrativeMode || 'novel_roleplay'}
-                onChange={(e) => {
-                  onSaveAiConfig({
-                    ...aiConfig,
-                    narrativeMode: e.target.value as NarrativeMode,
-                  });
-                }}
-                className="bg-transparent text-amber-300 font-semibold text-[11px] focus:outline-none cursor-pointer"
-                title="Select Narrative Generation Mode"
-              >
-                <option value="novel_roleplay" className="bg-slate-900 text-slate-100">Novel Roleplay (Default)</option>
-                <option value="interactive_dialogue" className="bg-slate-900 text-slate-100">Interactive Dialogue</option>
-                <option value="free_flow" className="bg-slate-900 text-slate-100">Free-flow</option>
-              </select>
-            </div>
-          )}
-
-          {/* Manage Sources Button */}
-          {onOpenManageSources && (
-            <button
-              type="button"
-              onClick={onOpenManageSources}
-              className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 hover:text-amber-200 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer font-medium transition-colors"
-              title="Inspect, delete, or append imported sources for this book"
-            >
-              <FolderArchive className="w-3.5 h-3.5 text-amber-400" />
-              <span>Manage Sources</span>
-            </button>
-          )}
-
-          {/* Pending Missing Assets Indicator Badge */}
-          {pendingCounts.total > 0 && (
-            <button
-              type="button"
-              onClick={() => setIsPendingModalOpen(true)}
-              className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 rounded-lg border border-amber-500/50 flex items-center gap-1.5 cursor-pointer font-semibold transition-colors"
-              title="Review and initialize missing scenes and characters detected in this story"
-            >
-              <Layers className="w-3.5 h-3.5 text-amber-400" />
-              <span>
-                Missing assets: {pendingCounts.scenesCount} {pendingCounts.scenesCount === 1 ? 'scene' : 'scenes'}, {pendingCounts.charactersCount} {pendingCounts.charactersCount === 1 ? 'character' : 'characters'}
-              </span>
-            </button>
-          )}
-
-          {/* Story Timeline & Aging Button */}
-          {activeBook && (
-            <button
-              type="button"
-              onClick={() => setIsTimelineModalOpen(true)}
-              className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer font-medium transition-colors ${
-                activeBook.storyTimeline?.enabled
-                  ? 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border-indigo-500/40'
-                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
-              }`}
-              title="Manage story timeline & character aging"
-            >
-              <Calendar className="w-3.5 h-3.5 text-indigo-400" />
-              <span>
-                {activeBook.storyTimeline?.currentYearLabel || 'Timeline'}
-              </span>
-            </button>
-          )}
-
-          {/* Edit Active Scene in Scene Editor */}
-          {onOpenSceneEditor && (
-            <button
-              type="button"
-              onClick={() => {
-                const sceneToEdit: SceneConfig = authoritativeScene
-                  ? authoritativeScene
-                  : {
-                      id: currentTurn.sceneId || `scene_${effectiveBackgroundId || Date.now()}`,
-                      name:
-                        currentTurn.locationName ||
-                        currentBackground?.name ||
-                        'Current Story Scene',
-                      bookId: activeBook?.id,
-                      backgroundId: effectiveBackgroundId,
-                      characters: stagedCharacters.map((c) => ({ ...c })),
-                      characterOverrides: {},
-                      lighting: currentTurn.lighting || 'day',
-                      dialogue: {
-                        speaker: effectiveSpeaker,
-                        text: effectiveDialogue,
-                        narration: effectiveNarration,
-                      },
-                      createdAt: Date.now(),
-                      updatedAt: Date.now(),
-                    };
-                onOpenSceneEditor(sceneToEdit);
-              }}
-              className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 hover:text-emerald-200 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer font-medium transition-colors"
-              title="Open this scene in the visual Scene Editor"
-            >
-              <Pencil className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Edit Scene</span>
-            </button>
-          )}
-
-          {/* Story Bible Button (Always accessible to view or integrate canon) */}
+    <div
+      onMouseMove={isFocusMode ? revealFocusOverlay : undefined}
+      onTouchStart={isFocusMode ? revealFocusOverlay : undefined}
+      className={
+        isFocusMode
+          ? 'w-full h-[100dvh] bg-slate-950 flex flex-col justify-between overflow-hidden relative'
+          : 'max-w-7xl mx-auto space-y-4'
+      }
+    >
+      {/* Minimal Auto-Hiding Focus Mode Overlay Controls */}
+      {isFocusMode && (
+        <div
+          onMouseEnter={revealFocusOverlay}
+          onFocusCapture={revealFocusOverlay}
+          className={`fixed top-3 right-3 z-[60] flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-950/85 backdrop-blur-md border border-slate-700/80 shadow-xl transition-opacity duration-300 ${
+            showFocusOverlay
+              ? 'opacity-100 pointer-events-auto'
+              : 'opacity-0 pointer-events-none focus-within:opacity-100 focus-within:pointer-events-auto'
+          }`}
+        >
           <button
             type="button"
-            onClick={() => setIsStoryBibleOpen(true)}
-            className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer font-medium transition-colors ${
-              activeStory?.hasStoryBible
-                ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/40'
-                : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+            onClick={() => fishAudioService.toggleMute()}
+            title={isAudioMuted ? 'Unmute dialogue audio' : 'Mute & stop dialogue audio'}
+            aria-label={isAudioMuted ? 'Unmute audio' : 'Mute audio'}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+              isAudioMuted
+                ? 'bg-red-950/70 border-red-700/60 text-red-200 hover:bg-red-900/70'
+                : 'bg-slate-900/90 border-slate-700 text-slate-200 hover:text-amber-200 hover:border-amber-500/50'
             }`}
-            title="View, edit, or integrate authoritative Story Bible canon"
           >
-            <BookOpen className="w-3.5 h-3.5 text-amber-400" />
-            <span>Story Bible {activeStory?.hasStoryBible ? '✓' : ''}</span>
-          </button>
-
-          {/* Context Inspector Toggle Button */}
-          <button
-            type="button"
-            onClick={() => setIsContextInspectorOpen(!isContextInspectorOpen)}
-            className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 cursor-pointer font-medium transition-all ${
-              isContextInspectorOpen
-                ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
-                : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
-            }`}
-            title="Inspect Active Story Context & AI Request Payload"
-          >
-            <Activity className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Active Context</span>
-            {isContextInspectorOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            {isAudioMuted ? (
+              <VolumeX className="w-3.5 h-3.5 text-red-300" />
+            ) : (
+              <Volume2 className="w-3.5 h-3.5 text-amber-400" />
+            )}
+            <span>{isAudioMuted ? 'Muted' : 'Audio'}</span>
           </button>
 
           <button
             type="button"
-            onClick={onOpenStoryImport}
-            className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer"
-            title="Import DeepSeek Conversation & Story Bible"
-          >
-            <Upload className="w-3.5 h-3.5 text-cyan-400" />
-            Import Story
-          </button>
-
-          {/* Fallback Demo Story Button for Instant Verification */}
-          <button
-            type="button"
-            onClick={handleLoadHospitalWingDemo}
-            className="px-2.5 py-1.5 bg-cyan-950/60 hover:bg-cyan-900/80 text-cyan-300 rounded-lg border border-cyan-700/60 flex items-center gap-1.5 cursor-pointer font-medium"
-            title="Load DeepSeek Draco Hospital Wing Roleplay with Story Bible"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-            Hospital Wing Demo
-          </button>
-
-          {/* Preset Simulator Quick-Test */}
-          <select
-            onChange={(e) => {
-              if (e.target.value) {
-                handleSimulate(e.target.value);
-                e.target.value = '';
-              }
-            }}
-            className="px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-slate-300 text-xs cursor-pointer hover:bg-slate-750"
-          >
-            <option value="">Simulate AI Turn...</option>
-            <option value="draco_confrontation">Confrontation with Draco</option>
-            <option value="great_hall_banquet">Great Hall Feast with Ron</option>
-          </select>
-
-          <button
-            onClick={() => setIsBacklogOpen(!isBacklogOpen)}
-            className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+            onClick={() => setIsBacklogOpen(true)}
             title="View dialogue history"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900/90 border border-slate-700 text-xs font-medium text-slate-200 hover:text-cyan-200 hover:border-cyan-500/50 transition-colors cursor-pointer"
           >
             <History className="w-3.5 h-3.5 text-cyan-400" />
-            Backlog ({history.length})
+            <span>Backlog</span>
           </button>
 
           <button
-            onClick={onOpenAiSettings}
-            className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer"
-            title="Configure DeepSeek / Gemini settings"
+            type="button"
+            onClick={() => onExitFocusMode?.()}
+            title="Exit Focus Mode (Esc)"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow transition-colors cursor-pointer"
           >
-            <Sliders className="w-3.5 h-3.5 text-amber-400" />
-            AI Settings
+            <Minimize2 className="w-3.5 h-3.5" />
+            <span>Exit Focus</span>
           </button>
         </div>
-      </div>
-
-      {/* Active Story Missing Context Warning Banner */}
-      {activeStory && (
-        (!activeStory.parsedMessages || activeStory.parsedMessages.length === 0 || !activeStory.hasStoryBible || !(activeStory.editedStoryBibleText || activeStory.originalStoryBibleText)?.trim()) && (
-          <div className="p-3.5 bg-amber-950/70 border border-amber-600/80 rounded-xl text-amber-200 text-xs flex items-start gap-2.5 shadow-md">
-            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <div className="space-y-0.5">
-              <p className="font-semibold text-amber-300">Active Story Context Notice</p>
-              {(!activeStory.parsedMessages || activeStory.parsedMessages.length === 0) && (
-                <p className="text-[11px] text-amber-300/90">
-                  • The conversation transcript is missing or contains 0 parsed messages.
-                </p>
-              )}
-              {(!activeStory.hasStoryBible || !(activeStory.editedStoryBibleText || activeStory.originalStoryBibleText)?.trim()) && (
-                <p className="text-[11px] text-amber-300/90">
-                  • The Story Bible is missing or empty. Canon continuity rules and character facts cannot be provided to the AI.
-                </p>
-              )}
-            </div>
-          </div>
-        )
       )}
 
-      {/* Collapsible Active Story Context Diagnostic Section */}
-      {isContextInspectorOpen && (
-        <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 shadow-xl space-y-4 animate-in fade-in duration-200">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-            <div className="flex items-center gap-2">
-              <Activity className="w-4 h-4 text-cyan-400" />
-              <h4 className="text-xs font-bold text-slate-100 uppercase tracking-wider">
-                Active Story Context Inspector
-              </h4>
-            </div>
-            <span className="text-[11px] text-slate-400">
-              Provider: <strong className="text-amber-400">{aiConfig.provider.toUpperCase()}</strong> ({aiConfig.provider === 'deepseek' ? (aiConfig.deepseekModel || 'deepseek-chat') : 'gemini-2.5-flash'})
-            </span>
-          </div>
-
-          {!activeStory ? (
-            <p className="text-xs text-slate-400 italic">
-              No imported story is currently active. Showing default scene session.
-            </p>
-          ) : (
-            <div className="space-y-3 text-xs">
-              {/* Story Title & ID */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                <span className="font-bold text-amber-300 flex items-center gap-1.5">
-                  <BookOpen className="w-3.5 h-3.5 text-amber-400" />
-                  {activeStory.title}
+      {/* Administrative Header, Context Policy Notices & Diagnostic Banners (Hidden in Focus Mode) */}
+      {!isFocusMode && (
+        <>
+          {/* Top AI Control & Status Header */}
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-900/60 border border-slate-800">
+            <div className="flex items-center gap-3 flex-wrap">
+              <div className="flex items-center gap-2">
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
+                <span className="text-xs font-semibold text-slate-200">Interactive Story Play</span>
+              </div>
+              <span className="text-slate-600">|</span>
+              <div className="flex items-center gap-1.5 text-xs text-slate-400">
+                <span>Provider:</span>
+                <span className="text-amber-400 font-mono font-medium">
+                  {aiConfig.provider === 'deepseek' ? 'DeepSeek API' : 'Gemini 4 Hydrogen'}
                 </span>
-                <span className="font-mono text-[10px] text-slate-400">
-                  Story ID: {activeStory.id} · Updated: {new Date(activeStory.updatedAt).toLocaleTimeString()}
+              </div>
+              {aiConfig.provider === 'deepseek' && (aiConfig.thinkingMode || aiConfig.deepseekModel === 'deepseek-reasoner') && (
+                <span className="px-2 py-0.5 rounded-full bg-purple-500/20 border border-purple-500/40 text-[10px] text-purple-300 font-mono font-semibold flex items-center gap-1">
+                  <BrainCircuit className="w-3 h-3 text-purple-400" />
+                  Thinking ({aiConfig.reasoningEffort || 'high'})
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {/* Active Book Single Storyline Indicator */}
+              <div className="flex items-center gap-1.5">
+                <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-[11px] text-amber-300 font-semibold truncate max-w-[200px]">
+                  📖 {activeBook?.title || activeStory?.title || 'Unified Storyline'}
                 </span>
               </div>
 
-              {/* Status Badges */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                  <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">Transcript Saved</span>
-                  <span className="font-bold text-emerald-400 text-xs mt-1 block">
-                    ✓ Yes ({activeStory.parsedMessages?.length || 0} msgs)
-                  </span>
-                </div>
+              {/* Focus Mode Toggle Button */}
+              {onToggleFocusMode && (
+                <button
+                  type="button"
+                  onClick={onToggleFocusMode}
+                  title="Enter immersive Focus Mode (F)"
+                  className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 rounded-lg border border-amber-500/40 flex items-center gap-1.5 cursor-pointer font-semibold transition-colors whitespace-nowrap"
+                >
+                  <Maximize2 className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Focus Mode</span>
+                </button>
+              )}
 
-                <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
-                  <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">Story Bible Saved</span>
-                  <span className={`font-bold text-xs mt-1 block ${activeStory.hasStoryBible ? 'text-emerald-400' : 'text-slate-400'}`}>
-                    {activeStory.hasStoryBible
-                      ? `✓ Yes (${(activeStory.editedStoryBibleText || activeStory.originalStoryBibleText || '').length} chars)`
-                      : 'None Attached'}
-                  </span>
+              {/* Quick Narrative Mode Switcher */}
+              {onSaveAiConfig && (
+                <div className="flex items-center gap-1 bg-slate-800/90 px-2 py-1 rounded-lg border border-slate-700">
+                  <ScrollText className="w-3.5 h-3.5 text-amber-400" />
+                  <select
+                    value={aiConfig.narrativeMode || 'novel_roleplay'}
+                    onChange={(e) => {
+                      onSaveAiConfig({
+                        ...aiConfig,
+                        narrativeMode: e.target.value as NarrativeMode,
+                      });
+                    }}
+                    className="bg-transparent text-amber-300 font-semibold text-[11px] focus:outline-none cursor-pointer"
+                    title="Select Narrative Generation Mode"
+                  >
+                    <option value="novel_roleplay" className="bg-slate-900 text-slate-100">Novel Roleplay (Default)</option>
+                    <option value="interactive_dialogue" className="bg-slate-900 text-slate-100">Interactive Dialogue</option>
+                    <option value="free_flow" className="bg-slate-900 text-slate-100">Free-flow</option>
+                  </select>
                 </div>
+              )}
+
+              {/* Manage Sources Button */}
+              {onOpenManageSources && (
+                <button
+                  type="button"
+                  onClick={onOpenManageSources}
+                  className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 hover:text-amber-200 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer font-medium transition-colors"
+                  title="Inspect, delete, or append imported sources for this book"
+                >
+                  <FolderArchive className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Manage Sources</span>
+                </button>
+              )}
+
+              {/* Pending Missing Assets Indicator Badge */}
+              {pendingCounts.total > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setIsPendingModalOpen(true)}
+                  className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 rounded-lg border border-amber-500/50 flex items-center gap-1.5 cursor-pointer font-semibold transition-colors"
+                  title="Review and initialize missing scenes and characters detected in this story"
+                >
+                  <Layers className="w-3.5 h-3.5 text-amber-400" />
+                  <span>
+                    Missing assets: {pendingCounts.scenesCount} {pendingCounts.scenesCount === 1 ? 'scene' : 'scenes'}, {pendingCounts.charactersCount} {pendingCounts.charactersCount === 1 ? 'character' : 'characters'}
+                  </span>
+                </button>
+              )}
+
+              {/* Story Timeline & Aging Button */}
+              {activeBook && (
+                <button
+                  type="button"
+                  onClick={() => setIsTimelineModalOpen(true)}
+                  className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer font-medium transition-colors ${
+                    activeBook.storyTimeline?.enabled
+                      ? 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border-indigo-500/40'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                  }`}
+                  title="Manage story timeline & character aging"
+                >
+                  <Calendar className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>
+                    {activeBook.storyTimeline?.currentYearLabel || 'Timeline'}
+                  </span>
+                </button>
+              )}
+
+              {/* Edit Active Scene in Scene Editor */}
+              {onOpenSceneEditor && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sceneToEdit: SceneConfig = authoritativeScene
+                      ? authoritativeScene
+                      : {
+                          id: currentTurn.sceneId || `scene_${effectiveBackgroundId || Date.now()}`,
+                          name:
+                            currentTurn.locationName ||
+                            currentBackground?.name ||
+                            'Current Story Scene',
+                          bookId: activeBook?.id,
+                          backgroundId: effectiveBackgroundId,
+                          characters: stagedCharacters.map((c) => ({ ...c })),
+                          characterOverrides: {},
+                          lighting: currentTurn.lighting || 'day',
+                          dialogue: {
+                            speaker: effectiveSpeaker,
+                            text: effectiveDialogue,
+                            narration: effectiveNarration,
+                          },
+                          createdAt: Date.now(),
+                          updatedAt: Date.now(),
+                        };
+                    onOpenSceneEditor(sceneToEdit);
+                  }}
+                  className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 hover:text-emerald-200 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer font-medium transition-colors"
+                  title="Open this scene in the visual Scene Editor"
+                >
+                  <Pencil className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Edit Scene</span>
+                </button>
+              )}
+
+              {/* Player Character Profile (.txt) Button */}
+              {activeStory && activeBook && (
+                <button
+                  type="button"
+                  onClick={() => setIsPlayerProfileModalOpen(true)}
+                  className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer font-medium transition-colors ${
+                    effectivePlayerCharacterProfile
+                      ? 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border-indigo-500/40'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                  }`}
+                  title="Upload or edit your .txt protagonist character profile"
+                >
+                  <User className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>
+                    {effectivePlayerCharacterProfile?.name
+                      ? `Player: ${effectivePlayerCharacterProfile.name}`
+                      : 'Player Profile (.txt)'}
+                  </span>
+                </button>
+              )}
+
+              {/* Story Bible Button (Always accessible to view, configure policy, or integrate canon) */}
+              <button
+                type="button"
+                onClick={() => setIsStoryBibleOpen(true)}
+                className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 cursor-pointer font-medium transition-colors ${
+                  hasUsableBible
+                    ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/40'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                }`}
+                title="View, edit, or configure Story Bible policy"
+              >
+                <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+                <span>Story Bible {hasUsableBible ? '✓' : ''}</span>
+              </button>
+
+              {/* Context Inspector Toggle Button */}
+              <button
+                type="button"
+                onClick={() => setIsContextInspectorOpen(!isContextInspectorOpen)}
+                className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 cursor-pointer font-medium transition-all ${
+                  isContextInspectorOpen
+                    ? 'bg-amber-500/20 border-amber-500/60 text-amber-300'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+                }`}
+                title="Inspect Active Story Context & AI Request Payload"
+              >
+                <Activity className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Active Context</span>
+                {isContextInspectorOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenStoryImport}
+                className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+                title="Import DeepSeek Conversation & Story Bible"
+              >
+                <Upload className="w-3.5 h-3.5 text-cyan-400" />
+                Import Story
+              </button>
+
+              {/* Preset Simulator Quick-Test */}
+              <select
+                onChange={(e) => {
+                  if (e.target.value) {
+                    handleSimulate(e.target.value);
+                    e.target.value = '';
+                  }
+                }}
+                className="px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-slate-300 text-xs cursor-pointer hover:bg-slate-750"
+              >
+                <option value="">Simulate AI Turn...</option>
+                <option value="draco_confrontation">Confrontation with Draco</option>
+                <option value="great_hall_banquet">Great Hall Feast with Ron</option>
+              </select>
+
+              <button
+                onClick={() => setIsBacklogOpen(!isBacklogOpen)}
+                className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+                title="View dialogue history"
+              >
+                <History className="w-3.5 h-3.5 text-cyan-400" />
+                Backlog ({history.length})
+              </button>
+
+              <button
+                onClick={onOpenAiSettings}
+                className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+                title="Configure DeepSeek / Gemini settings"
+              >
+                <Sliders className="w-3.5 h-3.5 text-amber-400" />
+                AI Settings
+              </button>
+            </div>
+          </div>
+
+          {/* Active Story Missing Context Warning Banner (ONLY when Story Bible is Required yet missing, or an expected imported transcript is empty) */}
+          {activeStory && (showMissingStoryBibleWarning || showMissingTranscriptWarning) && (
+            <div className="p-3.5 bg-amber-950/70 border border-amber-600/80 rounded-xl text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-md">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-amber-300">Active Story Context Notice</p>
+                  {showMissingTranscriptWarning && (
+                    <p className="text-[11px] text-amber-300/90">
+                      • The imported conversation transcript appears empty (0 parsed messages).
+                    </p>
+                  )}
+                  {showMissingStoryBibleWarning && (
+                    <p className="text-[11px] text-amber-300/90">
+                      • This book requires a Story Bible, but none is currently attached. Attach a canon document or set its Story Bible policy to Optional.
+                    </p>
+                  )}
+                </div>
+              </div>
+              {showMissingStoryBibleWarning && (
+                <button
+                  type="button"
+                  onClick={() => setIsStoryBibleOpen(true)}
+                  className="px-3 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 font-semibold text-xs rounded-lg transition-colors shrink-0 cursor-pointer self-end sm:self-auto"
+                >
+                  Attach Story Bible / Policy
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Collapsible Active Story Context Diagnostic Section */}
+          {isContextInspectorOpen && (
+            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 shadow-xl space-y-4 animate-in fade-in duration-200">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                <div className="flex items-center gap-2">
+                  <Activity className="w-4 h-4 text-cyan-400" />
+                  <h4 className="text-xs font-bold text-slate-100 uppercase tracking-wider">
+                    Active Story Context Inspector
+                  </h4>
+                </div>
+                <span className="text-[11px] text-slate-400">
+                  Provider: <strong className="text-amber-400">{aiConfig.provider.toUpperCase()}</strong> ({aiConfig.provider === 'deepseek' ? (aiConfig.deepseekModel || 'deepseek-chat') : 'gemini-4-hydrogen'})
+                </span>
+              </div>
+
+              {!activeStory ? (
+                <p className="text-xs text-slate-400 italic">
+                  No imported story is currently active. Showing default scene session.
+                </p>
+              ) : (
+                <div className="space-y-3 text-xs">
+                  {/* Story Title & ID */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+                    <span className="font-bold text-amber-300 flex items-center gap-1.5">
+                      <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+                      {activeStory.title}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400">
+                      Story ID: {activeStory.id} · Updated: {new Date(activeStory.updatedAt).toLocaleTimeString()}
+                    </span>
+                  </div>
+
+                  {/* Status Badges */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+                      <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">Transcript Saved</span>
+                      <span className="font-bold text-emerald-400 text-xs mt-1 block">
+                        ✓ Yes ({activeStory.parsedMessages?.length || 0} msgs)
+                      </span>
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
+                      <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">
+                        Story Bible ({getStoryBiblePolicyLabel(activeStoryBiblePolicy)})
+                      </span>
+                      <span className={`font-bold text-xs mt-1 block ${hasUsableBible && activeStoryBiblePolicy !== 'none' ? 'text-emerald-400' : 'text-slate-400'}`}>
+                        {activeStoryBiblePolicy === 'none'
+                          ? 'Not Needed'
+                          : hasUsableBible
+                          ? `✓ Attached (${(activeStory.editedStoryBibleText || activeStory.originalStoryBibleText || '').length} chars)`
+                          : 'None Attached (Optional)'}
+                      </span>
+                    </div>
 
                 <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
                   <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">Game Bible / Rules</span>
@@ -1657,9 +1862,9 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
 
                 <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800">
                   <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">Player Protagonist</span>
-                  <span className={`font-bold text-xs mt-1 block ${activeStory.playerCharacterProfile ? 'text-indigo-400' : 'text-slate-400'}`}>
-                    {activeStory.playerCharacterProfile
-                      ? `✓ ${activeStory.playerCharacterProfile.name}`
+                  <span className={`font-bold text-xs mt-1 block ${effectivePlayerCharacterProfile ? 'text-indigo-400' : 'text-slate-400'}`}>
+                    {effectivePlayerCharacterProfile
+                      ? `✓ ${effectivePlayerCharacterProfile.name}`
                       : 'Narrator Default'}
                   </span>
                 </div>
@@ -1690,8 +1895,10 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                   </span>
                 </div>
                 <div className="text-slate-300 text-xs">
-                  <strong className="text-amber-300 font-serif mr-1.5">{currentTurn.speaker}:</strong>
-                  <span>{currentTurn.dialogue}</span>
+                  <strong className="text-amber-300 font-serif mr-1.5">
+                    {currentTurn.dialogue ? `${currentTurn.speaker || 'Narrator'}:` : 'Narrative Beat:'}
+                  </strong>
+                  <span>{currentTurn.dialogue || currentTurn.narration || 'Ready'}</span>
                 </div>
               </div>
 
@@ -1719,15 +1926,41 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                 </div>
 
                 {(() => {
-                  const diag = currentTurn.diagnostics || activeStory.lastAiRequestDiagnostics;
+                  const diag =
+                    lastFailedDiagnostics ||
+                    currentTurn.diagnostics ||
+                    activeStory.lastAiRequestDiagnostics;
                   const reqId = diag?.requestId || 'req_init_pending';
                   const bookIdentifier = diag?.bookId || activeBook?.id || activeStory.id;
                   const prov = (diag?.provider || aiConfig.provider || 'deepseek').toUpperCase();
                   const mdl = diag?.model || aiConfig.deepseekModel || aiConfig.model || 'deepseek-chat';
                   const realApi = diag?.realApiCalled ? 'Yes (Live Provider Executed)' : (diag ? 'Yes' : 'Awaiting first action');
-                  const statusText = diag?.apiStatus ? `${diag.apiStatus} OK` : (diag?.realApiCalled ? '200 OK' : 'Ready');
-                  const fallbackUsed = diag?.isMock || diag?.isFallback ? 'Fallback Used' : 'None (Strict AI Execution)';
-                  const cachedText = diag?.isCached ? 'Yes' : 'No';
+                  const statusText = diag?.failureCategory
+                    ? `${formatFailureCategoryLabel(diag.failureCategory)} (${diag.apiStatus || 'ERR'})`
+                    : diag?.apiStatus
+                    ? `${diag.apiStatus} OK`
+                    : diag?.realApiCalled
+                    ? '200 OK'
+                    : 'Ready';
+                  const elapsedText =
+                    typeof diag?.elapsedMs === 'number'
+                      ? `${(diag.elapsedMs / 1000).toFixed(2)}s`
+                      : '—';
+                  const timeoutText = diag?.timeoutLimitMs
+                    ? `${Math.round(diag.timeoutLimitMs / 1000)}s (Stall ${Math.round(
+                        (diag.inactivityLimitMs || 60_000) / 1000
+                      )}s)`
+                    : `${aiConfig.requestTimeoutSeconds || 180}s (Stall ${
+                        aiConfig.streamInactivityTimeoutSeconds || 60
+                      }s)`;
+                  const streamingText = diag?.streamingActive
+                    ? `Yes (${diag.chunksReceived || 0} chunks)`
+                    : diag
+                    ? 'Buffered JSON'
+                    : 'SSE Ready';
+                  const startTimeText = diag?.startedAt
+                    ? new Date(diag.startedAt).toLocaleTimeString()
+                    : '—';
                   const previewText = diag?.providerResponsePreview || (currentTurn.dialogue ? currentTurn.dialogue.slice(0, 100) : 'None');
 
                   return (
@@ -1746,7 +1979,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                           </span>
                         </div>
                         <div className="p-2 rounded bg-slate-900 border border-slate-800">
-                          <span className="text-slate-500 block">Provider:</span>
+                          <span className="text-slate-500 block">Active Provider:</span>
                           <span className="font-bold text-amber-300 block">{prov}</span>
                         </div>
                         <div className="p-2 rounded bg-slate-900 border border-slate-800">
@@ -1754,26 +1987,90 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                           <span className="font-mono text-emerald-300 truncate block">{mdl}</span>
                         </div>
                         <div className="p-2 rounded bg-slate-900 border border-slate-800">
-                          <span className="text-slate-500 block">Real external API called:</span>
-                          <span className={`font-semibold block ${diag?.realApiCalled ? 'text-emerald-400' : 'text-slate-400'}`}>
-                            {realApi}
+                          <span className="text-slate-500 block">Request Start / Elapsed:</span>
+                          <span className="font-mono text-cyan-300 font-semibold block">
+                            {startTimeText} · {elapsedText}
                           </span>
                         </div>
                         <div className="p-2 rounded bg-slate-900 border border-slate-800">
-                          <span className="text-slate-500 block">API Response Status:</span>
-                          <span className="font-mono text-emerald-300 font-semibold block">{statusText}</span>
-                        </div>
-                        <div className="p-2 rounded bg-slate-900 border border-slate-800">
-                          <span className="text-slate-500 block">Mock / Fallback Used:</span>
-                          <span className={`font-semibold block ${diag?.isFallback || diag?.isMock ? 'text-red-400' : 'text-slate-300'}`}>
-                            {fallbackUsed}
+                          <span className="text-slate-500 block">Timeout Limits:</span>
+                          <span className="font-mono text-slate-200 font-semibold block">
+                            {timeoutText}
                           </span>
                         </div>
                         <div className="p-2 rounded bg-slate-900 border border-slate-800">
-                          <span className="text-slate-500 block">Cached:</span>
-                          <span className="font-mono text-slate-300 block">{cachedText}</span>
+                          <span className="text-slate-500 block">Streaming Active:</span>
+                          <span className={`font-semibold block ${diag?.streamingActive ? 'text-emerald-400' : 'text-slate-300'}`}>
+                            {streamingText}
+                          </span>
+                        </div>
+                        <div className="p-2 rounded bg-slate-900 border border-slate-800">
+                          <span className="text-slate-500 block">Outcome / Status:</span>
+                          <span className={`font-mono font-semibold block ${diag?.failureCategory ? 'text-red-300' : 'text-emerald-300'}`}>
+                            {statusText} ({realApi.startsWith('Yes') ? 'Live' : 'Idle'})
+                          </span>
                         </div>
                       </div>
+
+                      {/* First-Token, Chunk Timing & Failure State Breakdown */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
+                        <div className="p-2 rounded bg-slate-900 border border-slate-800">
+                          <span className="text-slate-500 block">Prep / Opened / 1st Chunk:</span>
+                          <span className="font-mono text-cyan-300 block">
+                            {diag?.requestPrepDurationMs ?? '—'}ms / {diag?.responseEstablishedMs ?? '—'}ms /{' '}
+                            {diag?.timeToFirstChunkMs ?? '—'}ms
+                          </span>
+                        </div>
+                        <div className="p-2 rounded bg-slate-900 border border-slate-800">
+                          <span className="text-slate-500 block">Chunks (Text + Thought):</span>
+                          <span className="font-mono text-slate-200 block">
+                            {diag?.chunksReceived ?? 0} + {diag?.thoughtChunksReceived ?? 0} ({diag?.charsReceived ?? 0} chars)
+                          </span>
+                        </div>
+                        <div className="p-2 rounded bg-slate-900 border border-slate-800">
+                          <span className="text-slate-500 block">Chunk Gaps (avg / max):</span>
+                          <span className="font-mono text-slate-200 block">
+                            {diag?.chunkTimings
+                              ? `${diag.chunkTimings.avgGapMs}ms / ${diag.chunkTimings.maxGapMs}ms`
+                              : '—'}
+                          </span>
+                        </div>
+                        <div className="p-2 rounded bg-slate-900 border border-slate-800">
+                          <span className="text-slate-500 block">Lifecycle State:</span>
+                          <span
+                            className={`font-mono font-semibold truncate block ${
+                              diag?.failureState ? 'text-red-300' : 'text-emerald-300'
+                            }`}
+                          >
+                            {diag?.failureState ? formatFailureStateLabel(diag.failureState) : 'OK · Completed'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {diag?.promptBreakdown && (
+                        <div className="p-2 rounded bg-slate-900/90 border border-slate-800 text-[10px]">
+                          <span className="text-slate-400 block font-semibold mb-1">
+                            Prompt Size Audit ({diag.promptBreakdown.totalPromptChars.toLocaleString()} total chars):
+                          </span>
+                          <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-slate-300">
+                            <span>Sys: {diag.promptBreakdown.systemChars}</span>
+                            <span>GameBible: {diag.promptBreakdown.gameBibleChars}</span>
+                            <span>StoryBible: {diag.promptBreakdown.storyBibleChars}</span>
+                            <span>Player: {diag.promptBreakdown.playerProfileChars}</span>
+                            <span>Profiles: {diag.promptBreakdown.characterProfilesChars}</span>
+                            <span>Summary: {diag.promptBreakdown.summaryChars}</span>
+                            <span>History: {diag.promptBreakdown.historyChars}</span>
+                            <span>Scene: {diag.promptBreakdown.sceneChars}</span>
+                            <span>Action: {diag.promptBreakdown.playerActionChars}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {diag?.errorDetails && (
+                        <div className="p-2 rounded bg-red-950/60 border border-red-800/60 text-[10px] text-red-200 font-mono break-words">
+                          Last Error Detail: {diag.errorDetails}
+                        </div>
+                      )}
 
                       {/* Provider response preview */}
                       <div className="p-2 rounded bg-slate-900/90 border border-slate-800 text-[10px]">
@@ -1936,89 +2233,260 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       {pendingAgedCharacters.length > 0 && (
         <div className="p-3.5 bg-indigo-950/75 border border-indigo-500/60 rounded-xl text-xs space-y-2.5 shadow-lg">
           {pendingAgedCharacters.map((agedChar) => (
-            <div
-              key={agedChar.id}
-              className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-            >
-              <div className="flex items-start gap-2.5">
-                <Calendar className="w-4 h-4 text-indigo-300 shrink-0 mt-0.5" />
-                <div>
-                  <p className="font-semibold text-indigo-200">
-                    {formatAgeAppearanceNotification(agedChar)}
-                  </p>
-                  <p className="text-[11px] text-slate-300/80">
-                    Showing neutral silhouette until updated. Story generation continues uninterrupted.
-                  </p>
+                <div key={agedChar.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <Calendar className="w-4 h-4 text-indigo-300 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-semibold text-indigo-200">
+                        {formatAgeAppearanceNotification(agedChar)}
+                      </p>
+                      <p className="text-[11px] text-slate-300/80">
+                        Showing neutral silhouette until updated. Story generation continues uninterrupted.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAppearanceModalChar({
+                          char: agedChar,
+                          targetAge: agedChar.pendingAppearanceAge ?? agedChar.currentAge ?? 12,
+                        })
+                      }
+                      className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg cursor-pointer shadow-sm"
+                    >
+                      Initialize New Appearance
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAgePolicyDecision(agedChar, 'keep_previous')}
+                      className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded-lg border border-slate-700 cursor-pointer"
+                    >
+                      Keep Previous Appearance
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAgePolicyDecision(agedChar, 'decide_later')}
+                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-slate-400 text-xs rounded-lg border border-slate-800 cursor-pointer"
+                    >
+                      Decide Later
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setAppearanceModalChar({
-                      char: agedChar,
-                      targetAge: agedChar.pendingAppearanceAge ?? agedChar.currentAge ?? 12,
-                    })
-                  }
-                  className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg cursor-pointer shadow-sm"
-                >
-                  Initialize New Appearance
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleAgePolicyDecision(agedChar, 'keep_previous')}
-                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded-lg border border-slate-700 cursor-pointer"
-                >
-                  Keep Previous Appearance
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleAgePolicyDecision(agedChar, 'decide_later')}
-                  className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-slate-400 text-xs rounded-lg border border-slate-800 cursor-pointer"
-                >
-                  Decide Later
-                </button>
-              </div>
+              ))}
             </div>
-          ))}
-        </div>
+          )}
+        </>
       )}
 
       {generationError && (
-        <div className="p-4 bg-red-950/90 border border-red-700/80 rounded-2xl text-red-200 text-xs shadow-2xl space-y-3">
+        <div
+          className={
+            isFocusMode
+              ? 'mx-3 mt-3 p-3 bg-red-950/95 border border-red-700/80 rounded-xl text-red-200 text-xs shadow-2xl space-y-2 z-[55] shrink-0 max-h-[38vh] overflow-y-auto'
+              : 'p-4 bg-red-950/90 border border-red-700/80 rounded-2xl text-red-200 text-xs shadow-2xl space-y-3'
+          }
+        >
           <div className="flex items-start justify-between gap-3">
-            <div className="flex items-start gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
               <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
-              <div>
-                <p className="font-semibold text-red-100 text-sm">
-                  {generationError.toLowerCase().includes('insufficient balance') || generationError.includes('402')
-                    ? 'DeepSeek Balance Depleted (HTTP 402)'
-                    : 'AI Story Generation Paused'}
-                </p>
-                <p className="text-red-300/90 mt-1 leading-relaxed">
-                  {generationError}
-                </p>
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="font-semibold text-red-100 text-sm">
+                    {generationFailure?.isInsufficientBalance ||
+                    generationError.toLowerCase().includes('insufficient balance') ||
+                    generationError.includes('402')
+                      ? 'DeepSeek Balance Depleted (HTTP 402)'
+                      : generationFailure
+                      ? `AI Story Generation Paused — ${formatFailureCategoryLabel(
+                          generationFailure.category
+                        )}`
+                      : 'AI Story Generation Paused'}
+                  </p>
+                  {generationFailure?.failureState && (
+                    <span className="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-700/70 font-mono text-[10px] text-amber-200">
+                      {formatFailureStateLabel(generationFailure.failureState)}
+                    </span>
+                  )}
+                  {generationFailure?.diagnostics && (
+                    <span className="px-2 py-0.5 rounded bg-red-900/70 border border-red-700/70 font-mono text-[10px] text-red-200">
+                      {generationFailure.diagnostics.provider.toUpperCase()} ·{' '}
+                      {generationFailure.diagnostics.model}
+                    </span>
+                  )}
+                </div>
+                <p className="text-red-200/95 leading-relaxed">{generationError}</p>
+                {generationFailure?.pendingAction && (
+                  <p className="text-[11px] text-amber-200/90 font-mono bg-slate-950/60 border border-red-900/60 rounded-lg px-2.5 py-1.5 break-words">
+                    Pending action preserved: &quot;{generationFailure.pendingAction}&quot;
+                  </p>
+                )}
               </div>
             </div>
             <button
               type="button"
-              onClick={() => setGenerationError(null)}
-              className="text-red-400 hover:text-red-200 p-1 text-base leading-none cursor-pointer"
+              onClick={() => {
+                setGenerationError(null);
+                setGenerationFailure(null);
+                setMinimalDiagnostic(null);
+              }}
+              className="text-red-400 hover:text-red-200 p-1 text-base leading-none cursor-pointer shrink-0"
               title="Dismiss error"
             >
               &times;
             </button>
           </div>
 
+          {/* Performance & First-Token Failure Diagnostics Summary (No secrets or API keys) */}
+          {generationFailure?.diagnostics && (
+            <div className="space-y-2 p-2.5 rounded-xl bg-slate-950/75 border border-red-900/60 text-[10px]">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                <div>
+                  <span className="text-slate-400 block">Provider / Model</span>
+                  <span className="font-mono text-amber-300 font-semibold truncate block">
+                    {generationFailure.diagnostics.provider.toUpperCase()} /{' '}
+                    {generationFailure.diagnostics.model}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">Prep / Opened</span>
+                  <span className="font-mono text-slate-200 block">
+                    {generationFailure.diagnostics.requestPrepDurationMs ?? '—'}ms /{' '}
+                    {generationFailure.diagnostics.responseEstablishedMs ?? '—'}ms
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">1st Chunk Latency</span>
+                  <span className="font-mono text-cyan-300 block">
+                    {generationFailure.diagnostics.timeToFirstChunkMs !== undefined
+                      ? `${generationFailure.diagnostics.timeToFirstChunkMs}ms`
+                      : '0 chunks (none)'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">Elapsed / Limit</span>
+                  <span className="font-mono text-cyan-300 font-semibold block">
+                    {typeof generationFailure.diagnostics.elapsedMs === 'number'
+                      ? `${(generationFailure.diagnostics.elapsedMs / 1000).toFixed(1)}s`
+                      : '—'}{' '}
+                    /{' '}
+                    {generationFailure.diagnostics.timeoutLimitMs
+                      ? `${Math.round(generationFailure.diagnostics.timeoutLimitMs / 1000)}s`
+                      : '180s'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">Stream / Chunks</span>
+                  <span className="font-mono text-slate-200 block">
+                    {generationFailure.diagnostics.streamingActive
+                      ? `Yes (${generationFailure.diagnostics.chunksReceived || 0} + ${
+                          generationFailure.diagnostics.thoughtChunksReceived || 0
+                        }t)`
+                      : 'No (0 chunks)'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-400 block">Failure State</span>
+                  <span className="font-mono text-red-300 font-semibold truncate block">
+                    {formatFailureStateLabel(generationFailure.failureState)}
+                  </span>
+                </div>
+              </div>
+
+              {generationFailure.diagnostics.promptBreakdown && (
+                <div className="pt-1.5 border-t border-red-900/40 font-mono text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                  <span className="text-slate-300 font-semibold">
+                    Prompt ({generationFailure.diagnostics.promptBreakdown.totalPromptChars.toLocaleString()} chars):
+                  </span>
+                  <span>Sys {generationFailure.diagnostics.promptBreakdown.systemChars}</span>
+                  <span>Bible {generationFailure.diagnostics.promptBreakdown.storyBibleChars}</span>
+                  <span>Game {generationFailure.diagnostics.promptBreakdown.gameBibleChars}</span>
+                  <span>Player {generationFailure.diagnostics.promptBreakdown.playerProfileChars}</span>
+                  <span>History {generationFailure.diagnostics.promptBreakdown.historyChars}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Inline Minimal Gemini Diagnostic Result (independent of active story/book) */}
+          {minimalDiagnostic && (
+            <div
+              className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
+                minimalDiagnostic.success
+                  ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-200'
+                  : 'bg-slate-950/80 border-red-800/70 text-red-200'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
+                <span className="font-bold">
+                  {minimalDiagnostic.success
+                    ? '✓ Minimal Gemini Health Check Passed'
+                    : '✗ Minimal Gemini Health Check Failed'}
+                </span>
+                <span>
+                  {minimalDiagnostic.model} · Prep {minimalDiagnostic.requestPrepDurationMs ?? 0}ms · Opened{' '}
+                  {minimalDiagnostic.responseEstablishedMs ?? '—'}ms · 1st Chunk{' '}
+                  {minimalDiagnostic.timeToFirstChunkMs ?? '—'}ms · Chunks {minimalDiagnostic.chunksReceived} ·
+                  Total {minimalDiagnostic.totalDurationMs}ms
+                </span>
+              </div>
+              {minimalDiagnostic.sampleResponseText && (
+                <p className="italic text-emerald-100/90">
+                  &quot;{minimalDiagnostic.sampleResponseText}&quot;
+                </p>
+              )}
+              {minimalDiagnostic.error && (
+                <p className="text-red-200">
+                  {formatFailureStateLabel(minimalDiagnostic.failureState)}: {minimalDiagnostic.error}
+                </p>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-red-900/60">
-            {/* 1-Click Switch to Built-in Gemini & Continue */}
+            {/* Explicit 1-Click Switch to Built-in Gemini & Continue */}
+            {generationFailure?.diagnostics?.provider !== 'gemini' && (
+              <button
+                type="button"
+                disabled={isGenerating}
+                onClick={() =>
+                  handleSwitchToGeminiAndContinue(
+                    generationFailure?.pendingAction || playerInput || 'Continue the scene'
+                  )
+                }
+                className="px-3.5 py-1.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 disabled:opacity-50 text-slate-950 font-bold text-xs rounded-lg transition-all shadow-md flex items-center gap-1.5 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-slate-950" />
+                Switch to Built-in Gemini &amp; Continue
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={() => handleSwitchToGeminiAndContinue(playerInput || 'Continue the scene')}
-              className="px-3.5 py-1.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-xs rounded-lg transition-all shadow-md flex items-center gap-1.5 cursor-pointer"
+              disabled={isGenerating}
+              onClick={() =>
+                handleAdvanceStory(
+                  generationFailure?.pendingAction ||
+                    playerInput ||
+                    'Continue the scene naturally, developing the interaction and atmosphere.',
+                  undefined,
+                  { streamOverride: false }
+                )
+              }
+              className="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-50 text-amber-200 font-semibold text-xs rounded-lg transition-all border border-amber-500/40 cursor-pointer shadow-sm"
             >
-              <Sparkles className="w-3.5 h-3.5 text-slate-950" />
-              Switch to Built-in Gemini &amp; Continue
+              Retry Non-Streaming (Fallback)
+            </button>
+
+            <button
+              type="button"
+              disabled={isMinimalDiagnosticRunning}
+              onClick={handleRunMinimalDiagnostic}
+              className="px-3 py-1.5 bg-cyan-950/60 hover:bg-cyan-900/60 disabled:opacity-50 text-cyan-200 font-medium text-xs rounded-lg transition-all border border-cyan-700/50 cursor-pointer shadow-sm flex items-center gap-1.5"
+            >
+              <Activity className="w-3.5 h-3.5 text-cyan-300" />
+              {isMinimalDiagnosticRunning ? 'Testing Gemini...' : 'Run Minimal Gemini Test'}
             </button>
 
             {onOpenAiSettings && (
@@ -2043,20 +2511,47 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
 
             <button
               type="button"
-              onClick={() => handleAdvanceStory(playerInput || 'Continue the scene')}
-              className="px-3.5 py-1.5 bg-red-800 hover:bg-red-700 text-white rounded-lg text-xs font-semibold cursor-pointer shadow-sm transition-all ml-auto"
+              disabled={isGenerating}
+              onClick={() =>
+                handleAdvanceStory(
+                  generationFailure?.pendingAction ||
+                    playerInput ||
+                    'Continue the scene naturally, developing the interaction and atmosphere.',
+                  undefined,
+                  { streamOverride: true }
+                )
+              }
+              className="px-3.5 py-1.5 bg-red-800 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold cursor-pointer shadow-sm transition-all ml-auto"
             >
-              Retry
+              Retry Streaming
             </button>
           </div>
         </div>
       )}
 
-      {/* Main Visual Novel Presentation Viewport */}
-      <div className="relative rounded-2xl overflow-hidden shadow-2xl border border-slate-800 bg-slate-950">
-        {/* Isolated stage context (z-0 isolate) ensures character sprites can never render in front of dialogue HUD */}
-        <div className="relative z-0 isolate">
-          <StageRenderer
+      {/* Main Visual Novel Presentation Viewport (Single Shared Stage Instance for Normal & Focus Mode) */}
+      <div
+        className={
+          isFocusMode
+            ? 'flex-1 min-h-0 w-full flex items-center justify-center p-1 sm:p-2 overflow-y-auto sm:overflow-hidden'
+            : ''
+        }
+      >
+        <div
+          style={
+            isFocusMode
+              ? { width: 'min(100%, calc((100dvh - 68px) * 16 / 9))' }
+              : undefined
+          }
+          className={
+            isFocusMode
+              ? 'relative w-full aspect-[16/9] rounded-xl sm:rounded-2xl overflow-visible sm:overflow-hidden shadow-2xl border border-slate-800/80 bg-slate-950'
+              : 'relative rounded-2xl overflow-hidden shadow-2xl border border-slate-800 bg-slate-950'
+          }
+        >
+          {/* Isolated stage context (z-0 isolate) ensures character sprites can never render in front of dialogue HUD */}
+          <div className="relative z-0 isolate">
+            <StageRenderer
             background={currentBackground}
             backgroundId={effectiveBackgroundId}
             locationName={currentTurn.locationName || missingForCurrentTurn.missingScene?.name}
@@ -2084,278 +2579,339 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
           />
         </div>
 
-        {/* Top Narrative Panel (z-30, strictly narrative prose only; collapsed when empty) */}
-        {effectiveNarration && (
-          <div className="absolute top-3 sm:top-4 left-4 right-4 z-30 pointer-events-none">
-            <div className="max-w-3xl mx-auto px-5 py-3 rounded-xl bg-slate-950/80 backdrop-blur-md border border-slate-700/60 text-slate-200 text-xs sm:text-[13px] leading-relaxed italic font-serif shadow-lg max-h-[28%] sm:max-h-[145px] md:max-h-[165px] overflow-y-auto novelcraft-dialogue-scroll pointer-events-auto whitespace-pre-line text-center">
-              {effectiveNarration}
+        {/* Stage 1: Centered Cinematic Narrative Overlay (z-40; unmounted outside NARRATIVE stage) */}
+        {isNarrativeStage && effectiveNarration && (
+          <StageNarrationOverlay
+            key={`narrative_card_${turnAudioKey}_${currentSegmentIndex}`}
+            testId="narrative-stage-overlay"
+            narrationText={effectiveNarration}
+            isFadingOut={isNarrativeFadingOut}
+            interactive={true}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              narrativePointerDownRef.current = { x: e.clientX, y: e.clientY };
+            }}
+            onClick={handleNarrativeOverlayClick}
+            narrativeScrollRef={narrativeScrollRef}
+            onNarrativeScroll={() => {
+              lastNarrativeScrollTimeRef.current = Date.now();
+              updateNarrativeScrollMeta();
+            }}
+            onNarrativeWheel={(e) => {
+              lastNarrativeScrollTimeRef.current = Date.now();
+              if (narrativeScrollMeta.canScroll) {
+                e.stopPropagation();
+              }
+            }}
+            canScroll={narrativeScrollMeta.canScroll}
+            isAtBottom={narrativeScrollMeta.isAtBottom}
+            beatLabel={
+              currentTurn.segments && currentTurn.segments.length > 1
+                ? `Scene beat ${currentSegmentIndex + 1} of ${currentTurn.segments.length}`
+                : undefined
+            }
+          />
+        )}
+
+        {/* Stage 0: AI Generation Progress Bar (shown only while GENERATING; dialogue/choices hidden) */}
+        {presentationStage === 'GENERATING' && (
+          <div
+            data-testid="generating-stage-bar"
+            className="relative sm:absolute sm:bottom-2.5 sm:left-3 sm:right-3 md:bottom-3 md:left-4 md:right-4 z-50"
+          >
+            <div className="w-full mx-auto px-3.5 py-2.5 sm:px-5 sm:py-3 rounded-none sm:rounded-xl bg-slate-950/90 backdrop-blur-md border-t sm:border border-slate-700/80 shadow-2xl flex items-center justify-between gap-3 text-xs text-amber-300">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Sparkles className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {generationPhase === 'saving'
+                    ? 'Saving updated scene and story progress...'
+                    : generationPhase === 'parsing'
+                    ? 'Processing narrative and dialogue...'
+                    : liveTelemetry?.statusNote
+                    ? liveTelemetry.statusNote
+                    : liveTelemetry?.phase === 'thinking'
+                    ? `${liveTelemetry.provider.toUpperCase()} (${liveTelemetry.model}) reasoning (${liveTelemetry.thoughtChunksReceived || 0} thought chunks)...`
+                    : liveTelemetry?.streamingActive && (liveTelemetry.chunksReceived > 0 || (liveTelemetry.thoughtChunksReceived || 0) > 0)
+                    ? `Streaming story (${liveTelemetry.chunksReceived} chunks, ${liveTelemetry.charsReceived} chars)...`
+                    : liveTelemetry && !liveTelemetry.streamingActive
+                    ? `Generating buffered response via ${liveTelemetry.provider.toUpperCase()} (${liveTelemetry.model})...`
+                    : liveTelemetry?.phase === 'connecting'
+                    ? `Connecting to ${liveTelemetry.provider.toUpperCase()} (${liveTelemetry.model})...`
+                    : `Waiting for first streamed chunk from ${liveTelemetry?.model || 'AI'}...`}
+                </span>
+              </div>
+              {liveTelemetry && (
+                <span className="font-mono text-[10px] text-cyan-300 shrink-0 whitespace-nowrap">
+                  {(elapsedTickerMs / 1000).toFixed(1)}s /{' '}
+                  {Math.round(liveTelemetry.timeoutLimitMs / 1000)}s
+                  {liveTelemetry.timeToFirstChunkMs !== undefined
+                    ? ` · 1st chunk ${liveTelemetry.timeToFirstChunkMs}ms`
+                    : liveTelemetry.streamingActive
+                    ? ' · Stream Live'
+                    : ' · Buffered'}
+                </span>
+              )}
             </div>
           </div>
         )}
 
-        {/* Fixed-Size, Scrollable Spoken Dialogue Window — or compact action/choice dock when narration-only */}
-        <div
-          onMouseDown={(e) => {
-            pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
-          }}
-          onClick={handleDialogueBoxClick}
-          className={`relative sm:absolute sm:bottom-4 sm:left-4 sm:right-4 z-50 cursor-pointer ${
-            hasSpokenDialogue
-              ? 'h-[220px] sm:h-[200px] md:h-[220px] lg:h-[245px] xl:h-[260px] sm:max-h-[42vh]'
-              : 'h-auto max-h-[175px]'
-          }`}
-        >
-          <div className="max-w-4xl mx-auto h-full px-4 py-3.5 sm:px-5 sm:py-4 rounded-none sm:rounded-2xl bg-slate-950/92 backdrop-blur-md border-t sm:border border-slate-700/80 shadow-2xl flex flex-col gap-2.5 overflow-hidden">
-            {hasSpokenDialogue && (
-              <>
-                {/* Fixed Speaker Nameplate, TTS Play/Stop Control & Beat State Header */}
-                <div className="shrink-0 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    {effectiveSpeaker && (
-                      <div
-                        className={`px-3 py-1 rounded-md border font-serif font-bold text-xs uppercase tracking-wider shadow-sm whitespace-nowrap shrink-0 ${getSpeakerBadgeStyle(
-                          effectiveSpeaker
-                        )}`}
-                      >
-                        {effectiveSpeaker}
-                      </div>
-                    )}
-                    {spokenTtsPreview.length > 0 && (() => {
-                      const isLoadingAudio = ttsState.loadingMessageId === activeAudioMessageId;
-                      const isPlayingAudio = ttsState.playingMessageId === activeAudioMessageId;
-                      return (
-                        <button
-                          type="button"
-                          onMouseDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleToggleDialogueAudio({
-                              messageId: activeAudioMessageId,
-                              speaker: effectiveSpeaker,
-                              dialogueText: effectiveDialogue,
-                            });
-                          }}
-                          aria-label={
-                            isLoadingAudio
-                              ? 'Generating Fish Audio speech'
-                              : isPlayingAudio
-                              ? 'Stop dialogue audio'
-                              : 'Play dialogue audio'
-                          }
-                          title={
-                            isLoadingAudio
-                              ? 'Generating audio...'
-                              : isPlayingAudio
-                              ? 'Stop audio'
-                              : 'Listen to dialogue (Fish Audio TTS)'
-                          }
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors shrink-0 cursor-pointer ${
-                            isPlayingAudio
-                              ? 'bg-amber-500/20 border-amber-400/70 text-amber-200 hover:bg-amber-500/30'
-                              : isLoadingAudio
-                              ? 'bg-slate-800/90 border-amber-500/50 text-amber-300'
-                              : 'bg-slate-900/90 border-slate-700/90 text-slate-300 hover:text-amber-200 hover:border-amber-500/50'
-                          }`}
-                        >
-                          {isLoadingAudio ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
-                          ) : isPlayingAudio ? (
-                            <Square className="w-3 h-3 fill-current text-amber-300" />
-                          ) : (
-                            <Volume2 className="w-3.5 h-3.5 text-amber-400" />
-                          )}
-                          <span>
-                            {isLoadingAudio ? 'Loading' : isPlayingAudio ? 'Stop' : 'Play'}
-                          </span>
-                        </button>
-                      );
-                    })()}
-                    {currentTurn.segments && currentTurn.segments.length > 1 && (
-                      <span className="px-2 py-0.5 rounded-md bg-slate-800 text-[10px] font-mono text-amber-300/90 border border-slate-700 whitespace-nowrap shrink-0">
-                        Beat {currentSegmentIndex + 1} of {currentTurn.segments.length}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2.5 shrink-0">
-                    {scrollMeta.canScroll && !scrollMeta.isAtBottom && (
-                      <span className="text-[10px] font-medium text-amber-300/85 inline-flex items-center gap-0.5 whitespace-nowrap">
-                        Scroll
-                        <ChevronDown className="w-3 h-3" />
-                      </span>
-                    )}
-                    <span className="text-[10px] text-slate-400 whitespace-nowrap">
-                      {isTyping
-                        ? 'Click to skip...'
-                        : !isLastSegment
-                        ? 'Click to advance beat ▶'
-                        : 'Click to advance scene'}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Internally Scrollable Spoken Dialogue Text Area */}
-                <div className="relative flex-1 min-h-0 flex flex-col">
-                  <div
-                    ref={dialogueScrollRef}
-                    onScroll={() => {
-                      lastScrollTimeRef.current = Date.now();
-                      updateScrollMeta();
+        {/* Stage 2: Spoken Dialogue & Player Choices Dock (completely unmounted during NARRATIVE and GENERATING stages) */}
+        {isConversationStage && (
+          <StageDialogueBox
+            testId="dialogue-stage-box"
+            className="novelcraft-stage-fade-in"
+            speaker={effectiveSpeaker}
+            dialogueText={displayedText}
+            hasSpokenDialogue={hasSpokenDialogue}
+            isTyping={isTyping}
+            interactive={true}
+            onMouseDown={(e) => {
+              pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+            }}
+            onClick={handleDialogueBoxClick}
+            dialogueScrollRef={dialogueScrollRef}
+            onDialogueScroll={() => {
+              lastScrollTimeRef.current = Date.now();
+              updateScrollMeta();
+            }}
+            onDialogueWheel={(e) => {
+              lastScrollTimeRef.current = Date.now();
+              if (scrollMeta.canScroll) {
+                e.stopPropagation();
+              }
+            }}
+            canScroll={scrollMeta.canScroll}
+            isAtBottom={scrollMeta.isAtBottom}
+            speakerControls={
+              spokenTtsPreview.length > 0 ? (() => {
+                const isLoadingAudio = ttsState.loadingMessageId === activeAudioMessageId;
+                const isPlayingAudio = ttsState.playingMessageId === activeAudioMessageId;
+                return (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleDialogueAudio({
+                        messageId: activeAudioMessageId,
+                        speaker: effectiveSpeaker,
+                        dialogueText: effectiveDialogue,
+                      });
                     }}
-                    onWheel={(e) => {
-                      lastScrollTimeRef.current = Date.now();
-                      if (scrollMeta.canScroll) {
-                        e.stopPropagation();
-                      }
-                    }}
-                    className="flex-1 min-h-0 overflow-y-auto pr-2 novelcraft-dialogue-scroll select-text cursor-auto"
+                    aria-label={
+                      isLoadingAudio
+                        ? 'Generating Fish Audio speech'
+                        : isPlayingAudio
+                        ? 'Stop dialogue audio'
+                        : 'Play dialogue audio'
+                    }
+                    title={
+                      isLoadingAudio
+                        ? 'Generating audio...'
+                        : isPlayingAudio
+                        ? 'Stop audio'
+                        : 'Listen to dialogue (Fish Audio TTS)'
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium transition-colors shrink-0 cursor-pointer ${
+                      isPlayingAudio
+                        ? 'bg-amber-500/20 border-amber-400/70 text-amber-200 hover:bg-amber-500/30'
+                        : isLoadingAudio
+                        ? 'bg-slate-800/90 border-amber-500/50 text-amber-300'
+                        : 'bg-slate-900/90 border-slate-700/90 text-slate-300 hover:text-amber-200 hover:border-amber-500/50'
+                    }`}
                   >
-                    <p className="text-sm sm:text-base lg:text-[17px] text-slate-100 font-sans leading-relaxed whitespace-pre-line break-words pb-1">
-                      {displayedText}
-                      {isTyping && (
-                        <span className="inline-block w-1.5 h-4 bg-amber-400 ml-1 align-middle animate-pulse" />
-                      )}
-                    </p>
-                  </div>
-                  {scrollMeta.canScroll && !scrollMeta.isAtBottom && (
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute bottom-0 left-0 right-2 h-6 bg-gradient-to-t from-slate-950/95 via-slate-950/60 to-transparent"
-                    />
-                  )}
-                </div>
-              </>
-            )}
-
-            {!hasSpokenDialogue && currentTurn.segments && currentTurn.segments.length > 1 && (
-              <div className="shrink-0 flex items-center justify-between gap-2">
-                <span className="px-2 py-0.5 rounded-md bg-slate-800 text-[10px] font-mono text-amber-300/90 border border-slate-700 whitespace-nowrap">
-                  Beat {currentSegmentIndex + 1} of {currentTurn.segments.length}
-                </span>
-                <span className="text-[10px] text-slate-400 whitespace-nowrap">
-                  {!isLastSegment ? 'Click to advance beat ▶' : 'Scene narration'}
-                </span>
-              </div>
-            )}
-
-            {/* Pinned Controls Footer (Beat Dots, Choices, Continue, AI Spinner) */}
-            {((currentTurn.segments && currentTurn.segments.length > 1) ||
-              (isLastSegment && !isGenerating) ||
-              isGenerating) && (
-              <div className="shrink-0 flex flex-col gap-2">
-                {/* Segment pagination indicators if multiple beats */}
-                {currentTurn.segments && currentTurn.segments.length > 1 && (
-                  <div className="flex items-center gap-1.5">
-                    {currentTurn.segments.map((seg, idx) => (
-                      <button
-                        key={seg.id || idx}
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setCurrentSegmentIndex(idx);
-                          setDisplayedText(seg.text || '');
-                          setIsTyping(false);
-                          if (dialogueScrollRef.current) {
-                            dialogueScrollRef.current.scrollTop = 0;
-                          }
-                        }}
-                        className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                          idx === currentSegmentIndex
-                            ? 'w-6 bg-amber-400'
-                            : idx < currentSegmentIndex
-                            ? 'w-2 bg-slate-500'
-                            : 'w-2 bg-slate-800'
-                        }`}
-                        title={`Beat ${idx + 1}${seg.speaker ? `: ${seg.speaker}` : ' (Narration)'}`}
-                      />
-                    ))}
-                  </div>
-                )}
-
-                {/* Interactive Choices (Pinned outside scrollable text area) */}
-                {isLastSegment && currentTurn.choices && currentTurn.choices.length > 0 && !isGenerating && (
-                  <div className={`${hasSpokenDialogue ? 'pt-2 border-t border-slate-800/80' : ''} flex flex-wrap gap-2 max-h-[68px] overflow-y-auto novelcraft-dialogue-scroll pr-1`}>
-                    {currentTurn.choices.map((choice) => (
-                      <button
-                        key={choice.id}
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleAdvanceStory(choice.promptHint || choice.text);
-                        }}
-                        className="px-3.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-amber-500/15 border border-slate-700 hover:border-amber-400/60 text-xs font-medium text-slate-200 hover:text-amber-300 transition-all flex items-center gap-2 cursor-pointer shadow-sm text-left"
-                      >
-                        <ChevronRight className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        <span>{choice.text}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* Continue button when no explicit choices exist */}
-                {isLastSegment && (!currentTurn.choices || currentTurn.choices.length === 0) && !isGenerating && (
-                  <div className={`${hasSpokenDialogue ? 'pt-2 border-t border-slate-800/80' : ''} flex items-center justify-between gap-2 text-xs text-slate-400`}>
-                    <span className="italic text-[11px] text-slate-400 truncate">
-                      {!isLastSegment
-                        ? 'Click to continue to next beat.'
-                        : 'Novel roleplay flowing — enter your action below or click to advance scene.'}
+                    {isLoadingAudio ? (
+                      <Loader2 className="w-3 h-3 animate-spin text-amber-300" />
+                    ) : isPlayingAudio ? (
+                      <Square className="w-2.5 h-2.5 fill-current text-amber-300" />
+                    ) : (
+                      <Volume2 className="w-3 h-3 text-amber-400" />
+                    )}
+                    <span>
+                      {isLoadingAudio ? 'Loading' : isPlayingAudio ? 'Stop' : 'Play'}
                     </span>
+                  </button>
+                );
+              })() : undefined
+            }
+            beatBadge={
+              currentTurn.segments && currentTurn.segments.length > 1 ? (
+                <span className="text-[10px] font-mono tabular-nums text-amber-300/85 whitespace-nowrap shrink-0">
+                  Beat {currentSegmentIndex + 1}/{currentTurn.segments.length}
+                </span>
+              ) : undefined
+            }
+            headerRight={
+              <span className="text-[10px] text-slate-400 whitespace-nowrap">
+                {isTyping
+                  ? 'Click to skip...'
+                  : !isLastSegment
+                  ? 'Click to advance beat ▶'
+                  : 'Choose an action or enter input'}
+              </span>
+            }
+            nonSpokenHeader={
+              currentTurn.segments && currentTurn.segments.length > 1 ? (
+                <div className="shrink-0 flex items-center justify-between gap-2">
+                  <span className="px-2 py-0.5 rounded-md bg-slate-800 text-[10px] font-mono text-amber-300/90 border border-slate-700 whitespace-nowrap">
+                    Beat {currentSegmentIndex + 1} of {currentTurn.segments.length}
+                  </span>
+                  {!isLastSegment && (
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleAdvanceStory('Continue the scene naturally, developing the interaction and atmosphere.');
+                        resetNarrativePresentation();
+                        setCurrentSegmentIndex((prev) => prev + 1);
                       }}
-                      className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-medium flex items-center gap-1.5 transition-all shrink-0 cursor-pointer"
+                      className="px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-[11px] font-medium cursor-pointer"
                     >
-                      <Sparkles className="w-3 h-3 text-amber-400" />
-                      Continue Scene
+                      Next Beat ▶
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
+              ) : undefined
+            }
+            footer={
+              (currentTurn.segments && currentTurn.segments.length > 1) || isLastSegment ? (
+                <div className="shrink-0 flex flex-col gap-1.5">
+                  {/* Segment pagination indicators if multiple beats */}
+                  {currentTurn.segments && currentTurn.segments.length > 1 && (
+                    <div className="flex items-center gap-1.5">
+                      {currentTurn.segments.map((seg, idx) => (
+                        <button
+                          key={seg.id || idx}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            resetNarrativePresentation();
+                            setCurrentSegmentIndex(idx);
+                            if (dialogueScrollRef.current) {
+                              dialogueScrollRef.current.scrollTop = 0;
+                            }
+                          }}
+                          className={`h-1.5 rounded-full transition-all cursor-pointer ${
+                            idx === currentSegmentIndex
+                              ? 'w-6 bg-amber-400'
+                              : idx < currentSegmentIndex
+                              ? 'w-2 bg-slate-500'
+                              : 'w-2 bg-slate-800'
+                          }`}
+                          title={`Beat ${idx + 1}${seg.speaker ? `: ${seg.speaker}` : ' (Narration)'}`}
+                        />
+                      ))}
+                    </div>
+                  )}
 
-                {/* AI Generation Spinner */}
-                {isGenerating && (
-                  <div className={`${hasSpokenDialogue ? 'pt-2 border-t border-slate-800' : ''} flex items-center gap-2 text-xs text-amber-300`}>
-                    <Sparkles className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
-                    <span className="truncate">
-                      Advancing story scene with rich roleplay dialogue and canon continuity...
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
+                  {/* Interactive Choices (Pinned outside scrollable text area) */}
+                  {isLastSegment && currentTurn.choices && currentTurn.choices.length > 0 && (
+                    <StageDialogueChoicesArea
+                      hasSpokenDialogue={hasSpokenDialogue}
+                      interactive={true}
+                      choices={currentTurn.choices.map((choice) => ({
+                        id: choice.id,
+                        text: choice.text,
+                        onSelect: () => handleAdvanceStory(choice.promptHint || choice.text),
+                      }))}
+                    />
+                  )}
+
+                  {/* Continue button when no explicit choices exist */}
+                  {isLastSegment && (!currentTurn.choices || currentTurn.choices.length === 0) && (
+                    <div
+                      className={`${
+                        hasSpokenDialogue ? 'pt-2 border-t border-slate-800/80' : ''
+                      } flex items-center justify-between gap-2 text-xs text-slate-400`}
+                    >
+                      <span className="italic text-[11px] text-slate-400 truncate">
+                        Enter your action below or continue the scene.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleAdvanceStory(
+                            'Continue the scene naturally, developing the interaction and atmosphere.'
+                          );
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-medium flex items-center gap-1.5 transition-all shrink-0 cursor-pointer"
+                      >
+                        <Sparkles className="w-3 h-3 text-amber-400" />
+                        Continue Scene
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : undefined
+            }
+          />
+        )}
         </div>
       </div>
 
-      {/* Custom Player Action Input Bar */}
-      <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-        <div className="flex-1 relative">
-          <input
-            type="text"
-            value={playerInput}
-            onChange={(e) => setPlayerInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && playerInput.trim() && !isGenerating) {
+      {/* Custom Player Action Input Bar (Single Instance Preserved Across Focus Toggle; inactive while NARRATIVE overlay is open) */}
+      <div
+        className={`${
+          isFocusMode
+            ? 'shrink-0 w-full bg-slate-950/95 border-t border-slate-800/80 px-3 py-2 sm:px-6 sm:py-2.5 z-50'
+            : ''
+        } ${isNarrativeStage || isNarrativeFadingOut ? 'opacity-55 pointer-events-none select-none' : ''}`}
+      >
+        <div
+          className={
+            isFocusMode
+              ? 'max-w-5xl mx-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5'
+              : 'p-4 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center gap-3'
+          }
+        >
+          <div className="flex-1 relative">
+            <input
+              type="text"
+              value={playerInput}
+              disabled={isGenerating || isNarrativeStage || isNarrativeFadingOut}
+              tabIndex={isNarrativeStage || isNarrativeFadingOut ? -1 : undefined}
+              onChange={(e) => setPlayerInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (
+                  e.key === 'Enter' &&
+                  playerInput.trim() &&
+                  !isGenerating &&
+                  !isNarrativeStage &&
+                  !isNarrativeFadingOut
+                ) {
+                  handleAdvanceStory(playerInput.trim());
+                }
+              }}
+              placeholder={
+                isGenerating
+                  ? 'Advancing scene... controls will unlock as soon as the response finishes.'
+                  : isNarrativeStage
+                  ? 'Click anywhere on the scene to dismiss narration first...'
+                  : "Type your own action or dialogue line (e.g., 'I pull up a chair and sit quietly with him')..."
+              }
+              className="w-full px-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-400 disabled:opacity-60"
+            />
+          </div>
+          <button
+            type="button"
+            tabIndex={isNarrativeStage || isNarrativeFadingOut ? -1 : undefined}
+            onClick={() => {
+              if (
+                playerInput.trim() &&
+                !isGenerating &&
+                !isNarrativeStage &&
+                !isNarrativeFadingOut
+              ) {
                 handleAdvanceStory(playerInput.trim());
               }
             }}
-            placeholder="Type your own action or dialogue line (e.g., 'I pull up a chair and sit quietly with him')..."
-            className="w-full px-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
-          />
+            disabled={!playerInput.trim() || isGenerating || isNarrativeStage || isNarrativeFadingOut}
+            className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer shrink-0"
+          >
+            <Send className="w-4 h-4" />
+            Take Action
+          </button>
         </div>
-        <button
-          onClick={() => {
-            if (playerInput.trim() && !isGenerating) {
-              handleAdvanceStory(playerInput.trim());
-            }
-          }}
-          disabled={!playerInput.trim() || isGenerating}
-          className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer shrink-0"
-        >
-          <Send className="w-4 h-4" />
-          Take Action
-        </button>
       </div>
 
       {/* Dialogue Backlog Modal */}
@@ -2464,6 +3020,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
           story={activeStory}
           activeBook={activeBook}
           onUpdateStory={(updated) => onUpdateActiveStory?.(updated)}
+          onUpdateBook={(updatedBook) => onUpdateActiveBook?.(updatedBook)}
           onClose={() => setIsStoryBibleOpen(false)}
         />
       )}
@@ -2643,6 +3200,28 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
             );
           }}
           onClose={() => setIsTimelineModalOpen(false)}
+        />
+      )}
+
+      {/* Player Character Profile (.txt) Editor Modal */}
+      {isPlayerProfileModalOpen && activeStory && activeBook && (
+        <CharacterCreationStudio
+          isModal
+          book={activeBook}
+          story={activeStory}
+          onUpdateStory={async (updatedStory, updatedBook) => {
+            if (onUpdateActiveStory) {
+              onUpdateActiveStory(updatedStory);
+            }
+            await assetRepository.saveImportedStory(updatedStory);
+            await assetRepository.saveBook(updatedBook);
+            await onUpdateActiveBook?.(updatedBook);
+          }}
+          onComplete={() => {
+            setIsPlayerProfileModalOpen(false);
+            setRepairNotice('Player character profile saved and injected into active AI story context.');
+          }}
+          onClose={() => setIsPlayerProfileModalOpen(false)}
         />
       )}
 

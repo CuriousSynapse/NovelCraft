@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx tests/deepseekParser.test.ts && tsx tests/storyPersistence.test.ts && tsx tests/bookManagement.test.ts && tsx tests/unifiedStoryline.test.ts && tsx tests/narrativeAndThinking.test.ts && tsx tests/noSilentFallback.test.ts && tsx tests/globalBookInitialization.test.ts && tsx tests/dynamicAssetInitialization.test.ts && tsx tests/sceneAssetDeletion.test.ts && tsx tests/characterAgeProgression.test.ts && tsx tests/customPositioning.test.ts && tsx tests/narrativeDialogueSeparation.test.ts && tsx tests/fishAudioTts.test.ts"
+    "test": "tsx tests/deepseekParser.test.ts && tsx tests/storyPersistence.test.ts && tsx tests/bookManagement.test.ts && tsx tests/unifiedStoryline.test.ts && tsx tests/narrativeAndThinking.test.ts && tsx tests/noSilentFallback.test.ts && tsx tests/globalBookInitialization.test.ts && tsx tests/dynamicAssetInitialization.test.ts && tsx tests/sceneAssetDeletion.test.ts && tsx tests/characterAgeProgression.test.ts && tsx tests/customPositioning.test.ts && tsx tests/narrativeDialogueSeparation.test.ts && tsx tests/fishAudioTts.test.ts && tsx tests/playerCharacterProfile.test.ts && tsx tests/storyProgressionLifecycle.test.ts && tsx tests/aiTimeoutAndReliability.test.ts && tsx tests/storyBibleAndFocusMode.test.ts && tsx tests/narrativeStagePresentation.test.ts && tsx tests/stagingConsistencyAndDialogueParity.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

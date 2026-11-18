@@ -26,14 +26,25 @@ import {
   revertSceneCharacterToDefault,
   stagingConfigToPlacement,
 } from '../../services/characterStagingService';
-import { clampStageCoordinate, clampStageScale, STAGE_COORD_MIN, STAGE_COORD_MAX } from '../../services/stagePositioning';
+import {
+  clampStageCoordinate,
+  clampStageScale,
+  DEFAULT_CHARACTER_SCALE,
+  DEFAULT_CHARACTER_X,
+  DEFAULT_CHARACTER_Y,
+  STAGE_COORD_MAX,
+  STAGE_COORD_MIN,
+} from '../../services/stagePositioning';
 import { StageRenderer } from '../Stage/StageRenderer';
+import { StageDialogueBox, StageDialogueChoicesArea } from '../Stage/StageDialogueBox';
+import { StageNarrationOverlay } from '../Stage/StageNarrationOverlay';
 import {
   Save,
   Plus,
   Trash2,
   Grid,
   MessageSquare,
+  BookOpen,
   Play,
   Check,
   Move,
@@ -172,6 +183,11 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
   const [expandedFineTuneIndex, setExpandedFineTuneIndex] = useState<number | null>(null);
   const [showGrid, setShowGrid] = useState(false);
   const [showDialogueBox, setShowDialogueBox] = useState(true);
+  const [showNarrationPreview, setShowNarrationPreview] = useState(false);
+  const [narrationSampleText, setNarrationSampleText] = useState(
+    'The afternoon light filtered softly through the high arched windows, casting long amber shadows across the stone floor.'
+  );
+  const [showPreviewChoices, setShowPreviewChoices] = useState(true);
   const [isSaved, setIsSaved] = useState(true);
   const [isAutoSaving, setIsAutoSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -307,25 +323,28 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
   const scheduleGlobalDefaultSave = useCallback(
     (charId: string, patch: Partial<CharacterStagingConfig>) => {
       const canonicalKey = getCanonicalStagingKey(charId, undefined, charactersRef.current);
-      const baseConfig =
-        globalStageOverridesDraft[canonicalKey] ||
-        getCharacterGlobalDefaultStaging(
-          charId,
-          undefined,
-          charactersRef.current,
-          activeBookRef.current
-        );
 
-      const nextLocal: CharacterStagingConfig = {
-        ...baseConfig,
-        ...patch,
-        updatedAt: Date.now(),
-      };
+      setGlobalStageOverridesDraft((prev) => {
+        const baseConfig =
+          prev[canonicalKey] ||
+          getCharacterGlobalDefaultStaging(
+            charId,
+            undefined,
+            charactersRef.current,
+            activeBookRef.current
+          );
 
-      setGlobalStageOverridesDraft((prev) => ({
-        ...prev,
-        [canonicalKey]: nextLocal,
-      }));
+        const nextLocal: CharacterStagingConfig = {
+          ...baseConfig,
+          ...patch,
+          updatedAt: Date.now(),
+        };
+
+        return {
+          ...prev,
+          [canonicalKey]: nextLocal,
+        };
+      });
 
       pendingGlobalPatchesRef.current[charId] = {
         ...(pendingGlobalPatchesRef.current[charId] || {}),
@@ -341,7 +360,7 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
         void flushGlobalDefaultSaves();
       }, 180);
     },
-    [flushGlobalDefaultSaves, globalStageOverridesDraft]
+    [flushGlobalDefaultSaves]
   );
 
   // Flush pending scene override save
@@ -617,17 +636,18 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
       if (typeof updates.expression === 'string') sparsePatch.expression = updates.expression;
       if ('outfitId' in updates) sparsePatch.outfitId = updates.outfitId;
 
-      let nextOverrides = sceneOverrides;
+      const currentOverrides = draftSceneRef.current.characterOverrides || sceneOverrides;
+      let nextOverrides = currentOverrides;
       if (Object.keys(sparsePatch).length > 0) {
         const nextSparseForChar: Partial<CharacterStagingConfig> = {
-          ...(sceneOverrides[canonicalKey] || {}),
+          ...(currentOverrides[canonicalKey] || {}),
           ...sparsePatch,
         };
         if ('outfitId' in sparsePatch && !sparsePatch.outfitId) {
           delete nextSparseForChar.outfitId;
         }
         nextOverrides = {
-          ...sceneOverrides,
+          ...currentOverrides,
           [canonicalKey]: nextSparseForChar,
         };
         setSceneOverrides(nextOverrides);
@@ -767,7 +787,7 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
       if (res.updatedCharacter) {
         onCharacterUpdatedRef.current?.(res.updatedCharacter);
       }
-      setStatusMessage('Reset character global default to center baseline (50%, 61%, 100%).');
+      setStatusMessage('Reset character global default to right-side baseline (78%, 61%, 100%).');
       setTimeout(() => setStatusMessage(null), 2500);
       return;
     }
@@ -807,7 +827,7 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
       onCharacterUpdatedRef.current?.(res.updatedCharacter);
     }
     setIsSaved(true);
-    setStatusMessage('Reset character Global Default to neutral center baseline (50%, 61%, 100%).');
+    setStatusMessage('Reset character Global Default to right-side baseline (78%, 61%, 100%).');
     setTimeout(() => setStatusMessage(null), 2500);
   };
 
@@ -967,15 +987,36 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
 
           <button
             type="button"
-            onClick={() => setShowDialogueBox(!showDialogueBox)}
+            onClick={() => {
+              const next = !showDialogueBox;
+              setShowDialogueBox(next);
+              if (next) setShowNarrationPreview(false);
+            }}
             className={`p-2 rounded-lg border text-xs flex items-center gap-1.5 cursor-pointer ${
-              showDialogueBox
+              showDialogueBox && !showNarrationPreview
                 ? 'bg-amber-500/20 border-amber-500 text-amber-300'
                 : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
             }`}
             title="Toggle Dialogue Box Layer Preview"
           >
             <MessageSquare className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const next = !showNarrationPreview;
+              setShowNarrationPreview(next);
+              if (next) setShowDialogueBox(false);
+            }}
+            className={`p-2 rounded-lg border text-xs flex items-center gap-1.5 cursor-pointer ${
+              showNarrationPreview
+                ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
+            }`}
+            title="Toggle Narration Overlay Preview"
+          >
+            <BookOpen className="w-4 h-4" />
           </button>
 
           <button
@@ -1198,9 +1239,9 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
         {selectedCharIndex !== null && selectedViewportPlacement ? (
           (() => {
             const selDef = characters.find((c) => c.id === selectedViewportPlacement.characterId);
-            const xVal = selectedViewportPlacement.x ?? 50;
-            const yVal = selectedViewportPlacement.y ?? 61;
-            const scalePct = Math.round((selectedViewportPlacement.scale ?? 1.0) * 100);
+            const xVal = selectedViewportPlacement.x ?? DEFAULT_CHARACTER_X;
+            const yVal = selectedViewportPlacement.y ?? DEFAULT_CHARACTER_Y;
+            const scalePct = Math.round((selectedViewportPlacement.scale ?? DEFAULT_CHARACTER_SCALE) * 100);
 
             return (
               <div className="flex items-center flex-wrap gap-2">
@@ -1307,19 +1348,49 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
           />
         </div>
 
-        {/* Optional Dialogue Box Layer Preview (z-50 strictly above sprites) */}
-        {showDialogueBox && (
-          <div className="absolute bottom-6 left-6 right-6 z-50 pointer-events-none">
-            <div className="max-w-4xl mx-auto p-4 rounded-xl bg-slate-950/88 backdrop-blur-md border border-slate-700/80 shadow-2xl">
-              <div className="inline-block px-3 py-1 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-300 font-serif font-bold text-xs uppercase tracking-wider mb-2">
-                {dialogueSpeaker || 'Speaker Name'}
-              </div>
-              <p className="text-sm text-slate-200 leading-relaxed font-sans">
-                {dialogueText ||
-                  'Dialogue preview stays permanently above every character sprite at any X, Y, or scale.'}
-              </p>
-            </div>
-          </div>
+        {/* Optional Narration Overlay Preview (Shared StageNarrationOverlay at z-40 identical to StoryPlay) */}
+        {showNarrationPreview && (
+          <StageNarrationOverlay
+            testId="scene-editor-narration-preview"
+            narrationText={
+              narrationSampleText ||
+              'The afternoon light filtered softly through the high arched windows, casting long amber shadows across the stone floor.'
+            }
+            interactive={false}
+          />
+        )}
+
+        {/* Optional Dialogue Box Layer Preview (Shared StageDialogueBox at z-50 identical to StoryPlay) */}
+        {showDialogueBox && !showNarrationPreview && (
+          <StageDialogueBox
+            testId="scene-editor-dialogue-preview"
+            speaker={dialogueSpeaker || 'Speaker Name'}
+            dialogueText={
+              dialogueText ||
+              'Dialogue preview stays permanently above every character sprite at any X, Y, or scale.'
+            }
+            hasSpokenDialogue={true}
+            interactive={false}
+            headerRight={
+              <span className="text-[10px] text-slate-400 whitespace-nowrap">
+                StoryPlay Dialogue Preview
+              </span>
+            }
+            footer={
+              showPreviewChoices ? (
+                <div className="shrink-0 flex flex-col gap-1.5">
+                  <StageDialogueChoicesArea
+                    interactive={false}
+                    hasSpokenDialogue={true}
+                    choices={[
+                      { id: 'preview_choice_1', text: 'Sample Choice Option A' },
+                      { id: 'preview_choice_2', text: 'Sample Choice Option B' },
+                    ]}
+                  />
+                </div>
+              ) : undefined
+            }
+          />
         )}
       </div>
 
@@ -1418,9 +1489,9 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
                   const sceneEntry =
                     editorMode === 'scene' ? resolvedSceneEntries[index] : null;
                   const hasOverride = Boolean(sceneEntry?.hasSceneOverride);
-                  const xVal = placement.x ?? 50;
-                  const yVal = placement.y ?? 61;
-                  const scaleVal = placement.scale ?? 1.0;
+                  const xVal = placement.x ?? DEFAULT_CHARACTER_X;
+                  const yVal = placement.y ?? DEFAULT_CHARACTER_Y;
+                  const scaleVal = placement.scale ?? DEFAULT_CHARACTER_SCALE;
 
                   return (
                     <div
@@ -1769,49 +1840,120 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
           </div>
 
           <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3">
-            <h4 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
-              Dialogue Box Layer Test
-            </h4>
-            <div className="space-y-2.5">
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Speaker Name</label>
-                <input
-                  type="text"
-                  value={dialogueSpeaker}
-                  onChange={(e) => {
-                    const nextSpeaker = e.target.value;
-                    setDialogueSpeaker(nextSpeaker);
-                    if (editorMode === 'scene') {
-                      scheduleSceneAutoSave({
-                        ...draftSceneRef.current,
-                        dialogue: { speaker: nextSpeaker, text: dialogueText },
-                      });
-                    }
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold text-slate-200 uppercase tracking-wider">
+                Stage Overlay Preview
+              </h4>
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDialogueBox(true);
+                    setShowNarrationPreview(false);
                   }}
-                  placeholder="e.g. Draco"
-                  className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100 font-serif font-bold"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">Preview Line</label>
-                <input
-                  type="text"
-                  value={dialogueText}
-                  onChange={(e) => {
-                    const nextText = e.target.value;
-                    setDialogueText(nextText);
-                    if (editorMode === 'scene') {
-                      scheduleSceneAutoSave({
-                        ...draftSceneRef.current,
-                        dialogue: { speaker: dialogueSpeaker, text: nextText },
-                      });
-                    }
+                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                    showDialogueBox && !showNarrationPreview
+                      ? 'bg-amber-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Dialogue
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNarrationPreview(true);
+                    setShowDialogueBox(false);
                   }}
-                  placeholder="Type sample line..."
-                  className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
-                />
+                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                    showNarrationPreview
+                      ? 'bg-amber-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Narration
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDialogueBox(false);
+                    setShowNarrationPreview(false);
+                  }}
+                  className={`px-2 py-0.5 rounded transition-colors cursor-pointer ${
+                    !showDialogueBox && !showNarrationPreview
+                      ? 'bg-slate-700 text-slate-100 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Off
+                </button>
               </div>
             </div>
+
+            {showNarrationPreview ? (
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  Sample Narration Text
+                </label>
+                <textarea
+                  rows={3}
+                  value={narrationSampleText}
+                  onChange={(e) => setNarrationSampleText(e.target.value)}
+                  placeholder="Type sample narration..."
+                  className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100 leading-relaxed resize-none"
+                />
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Speaker Name</label>
+                  <input
+                    type="text"
+                    value={dialogueSpeaker}
+                    onChange={(e) => {
+                      const nextSpeaker = e.target.value;
+                      setDialogueSpeaker(nextSpeaker);
+                      if (editorMode === 'scene') {
+                        scheduleSceneAutoSave({
+                          ...draftSceneRef.current,
+                          dialogue: { speaker: nextSpeaker, text: dialogueText },
+                        });
+                      }
+                    }}
+                    placeholder="e.g. Draco"
+                    className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100 font-serif font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Preview Line</label>
+                  <input
+                    type="text"
+                    value={dialogueText}
+                    onChange={(e) => {
+                      const nextText = e.target.value;
+                      setDialogueText(nextText);
+                      if (editorMode === 'scene') {
+                        scheduleSceneAutoSave({
+                          ...draftSceneRef.current,
+                          dialogue: { speaker: dialogueSpeaker, text: nextText },
+                        });
+                      }
+                    }}
+                    placeholder="Type sample line..."
+                    className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={showPreviewChoices}
+                    onChange={(e) => setShowPreviewChoices(e.target.checked)}
+                    className="accent-amber-500 rounded"
+                  />
+                  <span>Include sample choice buttons in preview</span>
+                </label>
+              </div>
+            )}
           </div>
         </div>
       </div>
