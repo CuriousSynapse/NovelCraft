@@ -64,6 +64,7 @@ interface SceneEditorProps {
   characters: CharacterAsset[];
   savedScenes: SceneConfig[];
   activeBook?: BookRecord | null;
+  allBooks?: BookRecord[];
   onRefreshScenes: () => Promise<void>;
   onSceneSaved?: (savedScene: SceneConfig, updatedBook?: BookRecord | null) => void;
   onSceneDeleted?: (deletedId: string, updatedBook?: BookRecord | null) => void;
@@ -119,6 +120,7 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
   characters,
   savedScenes,
   activeBook,
+  allBooks,
   onRefreshScenes,
   onSceneSaved,
   onSceneDeleted,
@@ -1331,6 +1333,8 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
             backgroundId={editorMode === 'global' ? previewBgId : selectedBgId}
             characters={stagePlacementsForViewport}
             allCharacters={characters}
+            activeBook={activeBook}
+            allBooks={allBooks}
             lighting={lighting}
             editable={true}
             interactiveSelect={(idx) => setSelectedCharIndex(idx)}
@@ -1476,7 +1480,8 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
                   const resolvedStage = resolveCharacterSpriteForStage(
                     charDef,
                     placement.expression,
-                    placement.outfitId
+                    placement.outfitId,
+                    { book: activeBook, allBooks }
                   );
                   const availableExpressions =
                     resolvedStage.availableExpressionsForActiveAge.length > 0

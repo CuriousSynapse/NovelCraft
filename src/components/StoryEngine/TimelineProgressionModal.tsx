@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { BookRecord, CharacterAsset } from '../../types/vn';
 import {
   advanceTimelineForBook,
+  getBookCharacterAgeState,
   parseNumericAge,
 } from '../../services/characterAgeService';
 import { assetRepository } from '../../services/storage/assetRepository';
@@ -41,8 +42,9 @@ export const TimelineProgressionModal: React.FC<TimelineProgressionModalProps> =
   const [selectedCharIds, setSelectedCharIds] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
     for (const c of characters) {
+      const bookState = getBookCharacterAgeState(book, c);
       const hasKnownAge =
-        typeof c.currentAge === 'number' ||
+        bookState.currentAge !== undefined ||
         parseNumericAge(c.age) !== undefined ||
         c.birthYear !== undefined;
       init[c.id] = hasKnownAge;
@@ -233,9 +235,10 @@ export const TimelineProgressionModal: React.FC<TimelineProgressionModalProps> =
             ) : (
               <div className="max-h-64 overflow-y-auto space-y-2 pr-1">
                 {characters.map((char) => {
+                  const bookState = getBookCharacterAgeState(book, char);
                   const currentNumAge =
-                    typeof char.currentAge === 'number'
-                      ? char.currentAge
+                    bookState.currentAge !== undefined
+                      ? bookState.currentAge
                       : parseNumericAge(char.age);
                   const projectedAge =
                     customAges[char.id]?.trim()
@@ -270,18 +273,18 @@ export const TimelineProgressionModal: React.FC<TimelineProgressionModalProps> =
                               {char.name}
                             </span>
                             <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-300">
-                              Policy: {char.ageProgressionPolicy || 'require_new'}
+                              Policy: {bookState.ageProgressionPolicy || 'require_new'}
                             </span>
                           </div>
                           <p className="text-[11px] text-slate-400">
-                            Current Age:{' '}
+                            Current Age ({book.title}):{' '}
                             <strong className="text-slate-200">
                               {currentNumAge !== undefined ? currentNumAge : 'Unknown'}
                             </strong>
                             {' · '}Appearance Age:{' '}
                             <strong className="text-indigo-300">
-                              {char.currentAppearanceAge !== undefined
-                                ? char.currentAppearanceAge
+                              {bookState.currentAppearanceAge !== undefined
+                                ? bookState.currentAppearanceAge
                                 : currentNumAge ?? 'Base'}
                             </strong>
                             {projectedAge !== undefined && checked && (

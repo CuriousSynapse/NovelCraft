@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   BackgroundAsset,
+  BookRecord,
   CharacterAsset,
   SceneCharacterPlacement,
   LightingMood,
@@ -8,6 +9,7 @@ import {
 import { assetRepository } from '../../services/storage/assetRepository';
 import { resolveCharacterAsset } from '../../services/assetMatcher';
 import {
+  getBookCharacterAgeState,
   resolveCharacterSpriteForStage,
   ResolvedCharacterSprite,
 } from '../../services/characterAgeService';
@@ -29,6 +31,8 @@ interface StageRendererProps {
   locationDescription?: string;
   characters: SceneCharacterPlacement[];
   allCharacters: CharacterAsset[];
+  activeBook?: BookRecord | null;
+  allBooks?: BookRecord[];
   lighting?: LightingMood;
   interactiveSelect?: (charIndex: number) => void;
   selectedCharIndex?: number | null;
@@ -74,6 +78,8 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
   locationDescription,
   characters,
   allCharacters,
+  activeBook,
+  allBooks,
   lighting = 'day',
   interactiveSelect,
   selectedCharIndex,
@@ -118,12 +124,21 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     };
   }, [background?.blobId]);
 
-  // Stable string key of character placements to avoid re-running on new array reference
+  // Stable string key of character placements + book-specific age/appearance state
   const characterKey = (characters || [])
     .map((c) => `${c.characterId}_${c.characterName || ''}_${c.expression}_${c.outfitId || ''}`)
     .join('|');
 
-  // Load character sprite URLs using age-based appearance resolution + alias matching
+  const ageStateKey = `${activeBook?.id || 'global'}:${(characters || [])
+    .map((c) => {
+      const charDef = resolveCharacterAsset(c.characterId, c.characterName, allCharacters);
+      if (!charDef) return `${c.characterId}:missing`;
+      const bookState = getBookCharacterAgeState(activeBook, charDef, allBooks);
+      return `${charDef.id}:${bookState.ageStatus}:${bookState.currentAge ?? 'na'}:${bookState.currentAppearanceAge ?? 'na'}:${bookState.activeAppearanceId || ''}:${bookState.activeOutfitId || ''}:${bookState.ageProgressionPolicy}`;
+    })
+    .join('|')}`;
+
+  // Load character sprite URLs using book-specific age + appearance variant resolution + alias matching
   useEffect(() => {
     let isMounted = true;
     const loadSprites = async () => {
@@ -139,13 +154,14 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
         const resolved: ResolvedCharacterSprite = resolveCharacterSpriteForStage(
           charDef,
           charPlacement.expression,
-          charPlacement.outfitId
+          charPlacement.outfitId,
+          { book: activeBook, allBooks }
         );
 
         if (resolved.status === 'resolved' && resolved.imageBlobId) {
           const url = await assetRepository.getBlobUrl(resolved.imageBlobId);
           if (url) {
-            const key = `${charPlacement.characterId}_${charPlacement.expression}_${charPlacement.outfitId || ''}`;
+            const key = `${charPlacement.characterId}_${charPlacement.expression}_${charPlacement.outfitId || ''}_${resolved.displayAppearanceAge ?? ''}_${resolved.displayAppearanceVariantId || ''}`;
             urls[key] = url;
           }
         }
@@ -166,7 +182,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [characterKey, allCharacters]);
+  }, [characterKey, ageStateKey, allCharacters, activeBook, allBooks]);
 
   // Window-level pointer move/up listeners:
   // - Move ONLY updates { x, y } canvas coordinates (scale is untouched)
@@ -395,21 +411,24 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
             placement.characterName,
             allCharacters
           );
-          const scale = clampStageScale(placement.scale ?? 1.0);
-          const stageLayout = getCharacterStageLayout(placement, scale);
-          const spriteKey = `${placement.characterId}_${placement.expression}_${placement.outfitId || ''}`;
-          const spriteUrl = spriteUrls[spriteKey];
           const resolvedAgeInfo = resolveCharacterSpriteForStage(
             charDef,
             placement.expression,
-            placement.outfitId
+            placement.outfitId,
+            { book: activeBook, allBooks }
           );
+          const scale = clampStageScale(placement.scale ?? 1.0);
+          const stageLayout = getCharacterStageLayout(placement, scale);
+          const spriteKey = `${placement.characterId}_${placement.expression}_${placement.outfitId || ''}_${resolvedAgeInfo.displayAppearanceAge ?? ''}_${resolvedAgeInfo.displayAppearanceVariantId || ''}`;
+          const spriteUrl = spriteUrls[spriteKey];
           const isSelected = selectedCharIndex === index;
           const isSpeaking = placement.isSpeaking;
           const isActivelyInteracting = activeInteractionIndex === index;
           const isFlipped = Boolean(placement.flipped);
           const displayName = charDef?.name || placement.characterName || placement.characterId;
 
+          const isAmbiguousAge =
+            Boolean(charDef) && resolvedAgeInfo.reason === 'ambiguous_review';
           const isMissingAgedSprite =
             Boolean(charDef) &&
             resolvedAgeInfo.status === 'silhouette' &&
@@ -446,7 +465,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                 className={`absolute top-0 left-0 h-[78%] w-auto max-w-none flex items-end justify-center ${
                   isActivelyInteracting
                     ? 'transition-none'
-                    : 'transition-[transform,opacity,filter] duration-300 ease-out'
+                    : 'transition-[transform,filter] duration-300 ease-out'
                 } pointer-events-auto ${editable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} ${
                   editable && isSelected
                     ? 'ring-2 ring-amber-400 bg-amber-400/[0.03]'
@@ -460,9 +479,9 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                   transformOrigin: '50% 50%',
                   transform: `translate(-50%, -50%) scale(${scale})${isFlipped ? ' scaleX(-1)' : ''}`,
                   filter: isSpeaking
-                    ? 'drop-shadow(0 0 16px rgba(251, 191, 36, 0.4))'
+                    ? 'drop-shadow(0 0 16px rgba(var(--accent-primary-rgb), 0.4))'
                     : 'drop-shadow(0 10px 20px rgba(0, 0, 0, 0.6))',
-                  opacity: isSpeaking ? 1 : 0.92,
+                  opacity: 1,
                   touchAction: editable ? 'none' : undefined,
                 }}
               >
@@ -480,7 +499,18 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                     expression={placement.expression}
                     currentAge={resolvedAgeInfo.targetCurrentAge}
                     appearanceAge={resolvedAgeInfo.displayAppearanceAge}
-                    actionLabel={isMissingAgedSprite ? 'Initialize New Appearance' : 'Initialize Character'}
+                    subtitle={
+                      isAmbiguousAge
+                        ? 'Shared character needs age confirmation for this book'
+                        : undefined
+                    }
+                    actionLabel={
+                      isAmbiguousAge
+                        ? 'Confirm Age for Book'
+                        : isMissingAgedSprite
+                        ? 'Initialize New Appearance'
+                        : 'Initialize Character'
+                    }
                     onInitializeClick={
                       onInitializeCharacter
                         ? () => onInitializeCharacter(placement)

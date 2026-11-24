@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { assetRepository } from '../../services/storage/assetRepository';
 import { forceSeedStarterPack } from '../../services/seedData';
+import { BookRecord } from '../../types/vn';
+import { WorkspaceBackupPanel } from '../Backup/WorkspaceBackupPanel';
 import {
   HardDrive,
   Download,
@@ -14,10 +16,11 @@ import {
 } from 'lucide-react';
 
 interface StorageManagerProps {
+  books?: BookRecord[];
   onRefresh: () => Promise<void>;
 }
 
-export const StorageManager: React.FC<StorageManagerProps> = ({ onRefresh }) => {
+export const StorageManager: React.FC<StorageManagerProps> = ({ books = [], onRefresh }) => {
   const [stats, setStats] = useState<{ usedBytes: number; quotaBytes: number; percent: number }>({
     usedBytes: 0,
     quotaBytes: 1024 * 1024 * 500,
@@ -216,7 +219,10 @@ export const StorageManager: React.FC<StorageManagerProps> = ({ onRefresh }) => 
         </div>
       </div>
 
-      {/* Export & Import Action Cards */}
+      {/* Full Workspace Backup & Restore System */}
+      <WorkspaceBackupPanel books={books} onRefresh={onRefresh} />
+
+      {/* Legacy Asset-Only Export & Import Action Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         {/* Export Card */}
         <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-col justify-between">

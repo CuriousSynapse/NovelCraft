@@ -217,16 +217,19 @@ export function isLikelyNetworkError(err: any): boolean {
 
 /**
  * Bounds recent conversation turns for prompt generation without stripping recent emotional/plot detail.
+ * Preserves turn/message IDs and roles so multi-turn request builders and diagnostics stay accurate.
  */
-export function boundedHistorySlice(
-  history: { speaker: string; dialogue: string; narration?: string }[],
+export function boundedHistorySlice<
+  T extends { id?: string; role?: 'user' | 'assistant'; turnId?: string; speaker: string; dialogue: string; narration?: string }
+>(
+  history: T[],
   maxTurns: number = 10,
   maxCharsPerTurn: number = 1200,
   maxTotalHistoryChars: number = 9000
-): { speaker: string; dialogue: string; narration?: string }[] {
+): T[] {
   if (!Array.isArray(history) || history.length === 0) return [];
   const recent = history.slice(-maxTurns);
-  const clippedReversed: { speaker: string; dialogue: string; narration?: string }[] = [];
+  const clippedReversed: T[] = [];
   let runningTotal = 0;
 
   for (let i = recent.length - 1; i >= 0; i--) {
@@ -243,10 +246,13 @@ export function boundedHistorySlice(
     }
 
     clippedReversed.push({
+      ...(turn.id ? { id: turn.id } : {}),
+      ...(turn.role ? { role: turn.role } : {}),
+      ...(turn.turnId ? { turnId: turn.turnId } : {}),
       speaker: turn.speaker || '',
       dialogue: cleanDialogue,
       ...(cleanNarration ? { narration: cleanNarration } : {}),
-    });
+    } as T);
     runningTotal += itemSize;
   }
 
@@ -708,7 +714,9 @@ export async function executeTimedStreamRequest(
         if (typeof data?.charsReceived === 'number') {
           charsReceived = data.charsReceived;
         }
-        completedPayload = data?.payload ?? data;
+        if (!completedPayload) {
+          completedPayload = data?.payload ?? data;
+        }
         resetInactivityTimer();
       } else if (eventName === 'error') {
         streamErrorPayload = data;

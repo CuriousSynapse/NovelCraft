@@ -7,6 +7,23 @@ import {
   loadFishAudioSettings,
   resolveCharacterVoiceId,
 } from '../config/characterVoices';
+import { CharacterAsset } from '../types/vn';
+import {
+  PreviousTtsToneContext,
+  RecentDialogueTurnContext,
+  TtsManualToneSelection,
+  TtsToneResolution,
+  prepareFishAudioDialogue,
+  stripStageDirectionsForTts,
+} from './ttsEmotionService';
+
+export { stripStageDirectionsForTts };
+export type {
+  PreviousTtsToneContext,
+  RecentDialogueTurnContext,
+  TtsManualToneSelection,
+  TtsToneResolution,
+};
 
 export const FISH_AUDIO_TTS_ENDPOINT = 'https://api.fish.audio/v1/tts';
 export const FISH_AUDIO_MODEL: FishAudioModel = DEFAULT_FISH_AUDIO_MODEL;
@@ -43,47 +60,6 @@ export class FishAudioTtsError extends Error {
     this.isAuthOrCreditError = Boolean(options?.isAuthOrCreditError);
     this.isNetworkError = Boolean(options?.isNetworkError);
   }
-}
-
-/**
- * Strips non-spoken stage directions (*smiles*, [whispers], (pause)) and markdown formatting
- * before sending dialogue text to Fish Audio TTS.
- */
-export function stripStageDirectionsForTts(rawText: string): string {
-  if (!rawText) return '';
-
-  let cleaned = rawText
-    // Unwrap bold / underline emphasis (**word** / __word__) so emphasis stays spoken
-    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
-    .replace(/__([^_\n]+)__/g, '$1')
-    // Strip markdown inline code backticks while keeping spoken text inside
-    .replace(/`([^`\n]+)`/g, '$1')
-    // Strip bracketed and parenthetical stage directions: [whispers], (sighs softly)
-    .replace(/\[[^\]]+\]/g, ' ')
-    .replace(/\([^)]+\)/g, ' ')
-    // Strip asterisk-enclosed stage directions/actions: *smiles*, *steps forward*
-    .replace(/\*[^*\n]+\*/g, ' ')
-    // Strip remaining markdown formatting tokens (*, _, # headings)
-    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
-    .replace(/[*_]/g, '')
-    // Normalize whitespace cleanly
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\s+([,.;!?])/g, '$1')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-
-  // If the entire dialogue line is wrapped in outer quotation marks, unwrap for natural TTS cadence
-  if (
-    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
-    (cleaned.startsWith('“') && cleaned.endsWith('”'))
-  ) {
-    const inner = cleaned.slice(1, -1).trim();
-    if (inner.length > 0 && !inner.includes('"') && !inner.includes('”')) {
-      cleaned = inner;
-    }
-  }
-
-  return cleaned;
 }
 
 /**
@@ -130,6 +106,7 @@ interface CacheEntry {
   voiceId: string;
   model: FishAudioModel;
   text: string;
+  resolution?: TtsToneResolution;
 }
 
 export interface FishAudioServiceDeps {
@@ -151,6 +128,18 @@ export interface PlayDialogueOptions {
   voiceIdOverride?: string;
   defaultVoiceIdOverride?: string;
   customVoiceMap?: Record<string, string>;
+  // Optional emotional delivery context (never mutates visible dialogue or history)
+  narrationText?: string;
+  character?: CharacterAsset | null;
+  allCharacters?: CharacterAsset[];
+  isProtagonist?: boolean;
+  aiEmotion?: string | null;
+  aiExpression?: string | null;
+  recentHistory?: RecentDialogueTurnContext[];
+  previousTtsTone?: PreviousTtsToneContext | null;
+  relationshipHints?: string[];
+  autoToneEnabled?: boolean;
+  toneOverride?: TtsManualToneSelection | null;
 }
 
 export class FishAudioService {
@@ -335,7 +324,9 @@ export class FishAudioService {
    * - Clicking on a different line immediately stops the previous line.
    * - Reuses cached MP3 Blob on repeated clicks for the same messageId + text + voice + model.
    */
-  async togglePlayDialogue(options: PlayDialogueOptions): Promise<{ action: 'playing' | 'stopped' }> {
+  async togglePlayDialogue(
+    options: PlayDialogueOptions
+  ): Promise<{ action: 'playing' | 'stopped'; appliedTone?: TtsToneResolution }> {
     const {
       messageId,
       speaker,
@@ -345,6 +336,17 @@ export class FishAudioService {
       voiceIdOverride,
       defaultVoiceIdOverride,
       customVoiceMap,
+      narrationText,
+      character,
+      allCharacters,
+      isProtagonist,
+      aiEmotion,
+      aiExpression,
+      recentHistory,
+      previousTtsTone,
+      relationshipHints,
+      autoToneEnabled,
+      toneOverride,
     } = options;
 
     // Toggle off if already playing or loading this exact message
@@ -361,20 +363,43 @@ export class FishAudioService {
       this.setMuted(false);
     }
 
-    const spokenText = stripStageDirectionsForTts(text);
-    if (!spokenText) {
-      throw new FishAudioTtsError('No spoken dialogue text found in this beat.', {
-        isAuthOrCreditError: false,
-        isNetworkError: false,
-      });
-    }
-
     const storedSettings = this.loadSettingsFn();
     const effectiveModel: FishAudioModel = isValidFishAudioModel(model)
       ? model
       : isValidFishAudioModel(storedSettings.model)
       ? storedSettings.model
       : DEFAULT_FISH_AUDIO_MODEL;
+
+    const effectiveAutoTone =
+      typeof autoToneEnabled === 'boolean'
+        ? autoToneEnabled
+        : storedSettings.autoEmotionEnabled !== false;
+
+    const prepared = prepareFishAudioDialogue({
+      dialogueText: text,
+      speaker,
+      narrationText,
+      character,
+      allCharacters,
+      isProtagonist,
+      aiEmotion,
+      aiExpression,
+      recentHistory,
+      previousTtsTone,
+      relationshipHints,
+      model: effectiveModel,
+      autoToneEnabled: effectiveAutoTone,
+      manualToneOverride: toneOverride,
+    });
+
+    if (!prepared.cleanSpokenText) {
+      throw new FishAudioTtsError('No spoken dialogue text found in this beat.', {
+        isAuthOrCreditError: false,
+        isNetworkError: false,
+      });
+    }
+
+    const ttsDirectedText = prepared.ttsText;
 
     const mergedVoiceMap = {
       ...storedSettings.characterVoices,
@@ -391,16 +416,16 @@ export class FishAudioService {
     this.cleanupActiveAudioOnly();
     const requestToken = ++this.requestCounter;
 
-    // Check in-memory Blob cache first (validating text, voiceId, AND model)
+    // Check in-memory Blob cache first (validating TTS-directed text, voiceId, AND model)
     const cached = this.audioCache.get(messageId);
     if (
       cached &&
-      cached.text === spokenText &&
+      cached.text === ttsDirectedText &&
       cached.voiceId === referenceId &&
       cached.model === effectiveModel
     ) {
       await this.playBlob(messageId, cached.blob, requestToken);
-      return { action: 'playing' };
+      return { action: 'playing', appliedTone: cached.resolution || prepared.resolution };
     }
 
     this.updateState({ loadingMessageId: messageId, playingMessageId: null });
@@ -408,7 +433,7 @@ export class FishAudioService {
     let response: Response;
     try {
       const requestBody = buildFishAudioRequestBody({
-        text: spokenText,
+        text: ttsDirectedText,
         referenceId,
         format: 'mp3',
       });
@@ -504,11 +529,12 @@ export class FishAudioService {
       blob: audioBlob,
       voiceId: referenceId,
       model: effectiveModel,
-      text: spokenText,
+      text: ttsDirectedText,
+      resolution: prepared.resolution,
     });
 
     await this.playBlob(messageId, audioBlob, requestToken);
-    return { action: 'playing' };
+    return { action: 'playing', appliedTone: prepared.resolution };
   }
 }
 

@@ -1,5 +1,42 @@
 @import "tailwindcss";
 
+:root {
+  --accent-primary: #a5dbfa;
+  --accent-primary-hover: #b6e3fc;
+  --accent-primary-rgb: 165, 219, 250;
+  --accent-primary-soft: rgba(165, 219, 250, 0.15);
+  --accent-primary-border: rgba(165, 219, 250, 0.35);
+}
+
+@theme {
+  --color-accent: #a5dbfa;
+  --color-accent-hover: #b6e3fc;
+  --color-accent-50: #f2faff;
+  --color-accent-100: #e3f4fe;
+  --color-accent-200: #d5eefe;
+  --color-accent-300: #c3e8fd;
+  --color-accent-400: #b6e3fc;
+  --color-accent-500: #a5dbfa;
+  --color-accent-600: #7cc5f2;
+  --color-accent-700: #4ba3db;
+  --color-accent-800: #296b96;
+  --color-accent-900: #1b4461;
+  --color-accent-950: #0d2436;
+
+  /* Map existing amber highlight palette to the #A5DBFA primary accent scale */
+  --color-amber-50: #f2faff;
+  --color-amber-100: #e3f4fe;
+  --color-amber-200: #d5eefe;
+  --color-amber-300: #c3e8fd;
+  --color-amber-400: #b6e3fc;
+  --color-amber-500: #a5dbfa;
+  --color-amber-600: #7cc5f2;
+  --color-amber-700: #4ba3db;
+  --color-amber-800: #296b96;
+  --color-amber-900: #1b4461;
+  --color-amber-950: #0d2436;
+}
+
 /* Subtle dark-theme custom scrollbar for Story Play dialogue box */
 .novelcraft-dialogue-scroll {
   scrollbar-width: thin;
@@ -22,7 +59,7 @@
 }
 
 .novelcraft-dialogue-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(251, 191, 36, 0.55);
+  background: rgba(var(--accent-primary-rgb), 0.55);
 }
 
 @keyframes novelcraftFadeIn {

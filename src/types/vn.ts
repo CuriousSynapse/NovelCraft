@@ -57,6 +57,18 @@ export interface AgeOutfitAsset {
   updatedAt: number;
 }
 
+export interface AgeAppearanceVariant {
+  id: string;
+  name: string;
+  appearanceDescription?: string;
+  expressions: Record<string, CharacterExpression>;
+  defaultExpression: string;
+  outfits?: Record<string, AgeOutfitAsset>;
+  activeOutfitId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface AgeAppearanceEntry {
   age: number;
   label?: string; // Optional display label e.g. "Year 1 (Hogwarts)", "Fourth Year"
@@ -65,7 +77,32 @@ export interface AgeAppearanceEntry {
   defaultExpression: string;
   outfits?: Record<string, AgeOutfitAsset>;
   activeOutfitId?: string;
+  defaultVariantId?: string; // Which appearance variant is default for this age
+  variants?: Record<string, AgeAppearanceVariant>; // Support multiple appearances per age
   createdAt: number;
+  updatedAt: number;
+}
+
+export type BookCharacterAgeStatus = 'known' | 'unspecified' | 'ambiguous_review';
+
+export interface BookDetectedAgeSuggestion {
+  suggestedAge: number;
+  reason: string;
+  source?: string;
+  detectedAt: number;
+}
+
+export interface BookCharacterAgeState {
+  characterId: string;
+  currentAge?: number;
+  ageStatus?: BookCharacterAgeStatus;
+  activeAppearanceId?: string; // Variant ID within currentAge's AgeAppearanceEntry
+  activeOutfitId?: string; // Book-specific outfit selection for active age appearance
+  currentAppearanceAge?: number; // Age represented by displayed sprite in this book
+  pendingAppearanceAge?: number;
+  pendingAppearanceStatus?: AgePendingResolutionStatus;
+  ageProgressionPolicy?: AgeProgressionPolicy;
+  detectedAgeSuggestion?: BookDetectedAgeSuggestion;
   updatedAt: number;
 }
 
@@ -224,6 +261,9 @@ export interface StructuredDialogueLine {
   narrative?: string;
   characterId?: string;
   expression?: string;
+  emotion?: string;
+  protagonistExpression?: string;
+  protagonistEmotion?: string;
 }
 
 export interface StructuredStoryBlock {
@@ -232,6 +272,27 @@ export interface StructuredStoryBlock {
   speaker?: string;
   characterId?: string;
   expression?: string;
+  emotion?: string;
+  protagonistExpression?: string;
+  protagonistEmotion?: string;
+}
+
+export type SceneTransitionReason =
+  | 'physical_arrival'
+  | 'within_same_location'
+  | 'dialogue_mention'
+  | 'memory_recall'
+  | 'manual_override'
+  | 'scene_continuity';
+
+export interface SceneTransitionUpdate {
+  transition: boolean;
+  location: string;
+  previousLocation?: string;
+  locationId?: string;
+  sceneDescription?: string;
+  reason?: SceneTransitionReason;
+  arrivalSegmentIndex?: number;
 }
 
 export interface StoryBeatSegment {
@@ -241,6 +302,14 @@ export interface StoryBeatSegment {
   narration?: string;
   characterId?: string;
   expression?: string;
+  emotion?: string;
+  protagonistExpression?: string;
+  protagonistEmotion?: string;
+  sceneId?: string;
+  backgroundId?: string;
+  locationName?: string;
+  locationDescription?: string;
+  sceneUpdate?: SceneTransitionUpdate;
 }
 
 export interface StoryTurn {
@@ -249,10 +318,13 @@ export interface StoryTurn {
   lighting?: LightingMood;
   locationName?: string;
   locationDescription?: string;
+  sceneUpdate?: SceneTransitionUpdate;
+  manualLocationOverride?: boolean;
   characters: {
     characterId: string;
     characterName?: string;
     expression: string;
+    emotion?: string;
     outfitId?: string;
     position: CharacterPosition;
     customX?: number;
@@ -265,6 +337,8 @@ export interface StoryTurn {
   speaker: string;
   dialogue: string;
   narration?: string;
+  protagonistExpression?: string;
+  protagonistEmotion?: string;
   choices?: StoryChoice[];
   soundCue?: string;
   fallbackWarnings?: string[];
@@ -274,6 +348,401 @@ export interface StoryTurn {
   currentSegmentIndex?: number;
   narrativeMode?: NarrativeMode;
   isDecisionPoint?: boolean;
+  // Turn/request idempotency tracking
+  turnId?: string;
+  requestId?: string;
+  playerActionId?: string;
+  providerResponseId?: string;
+  // Structured continuity updates extracted from this beat
+  memoryUpdates?: TurnMemoryUpdatePayload;
+}
+
+export type MemoryConfidenceStatus = 'confirmed' | 'inferred' | 'needs_review';
+export type HistoricalMemoryBackfillStatus = 'not_started' | 'in_progress' | 'completed' | 'paused';
+
+export type MemoryAgreementStatus = 'proposed' | 'active' | 'fulfilled' | 'broken' | 'rejected';
+
+export interface MemoryAgreementHistoryEntry {
+  status: MemoryAgreementStatus;
+  reason?: string;
+  turnId?: string;
+  timestamp: number;
+}
+
+export interface StoryAgreementMemory {
+  id: string;
+  participants: string[];
+  proposer?: string;
+  accepter?: string;
+  summary: string;
+  conditions: string[];
+  obligations: string[];
+  consequences?: string;
+  status: MemoryAgreementStatus;
+  statusHistory: MemoryAgreementHistoryEntry[];
+  sourceTurnIds: string[];
+  sourceMessageIds: string[];
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+  chronologicalOrder?: number;
+  sourceTurnIndex?: number;
+  extractedFromLegacy?: boolean;
+  needsReview?: boolean;
+  manualOverride?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type StoryFactCategory =
+  | 'revealed_info'
+  | 'secret'
+  | 'discovery'
+  | 'decision'
+  | 'settled_fact';
+
+export interface StoryFactMemory {
+  id: string;
+  category: StoryFactCategory;
+  summary: string;
+  details?: string;
+  subjects: string[];
+  knownBy: string[];
+  unawareCharacters?: string[];
+  doNotRequestion?: boolean;
+  sourceTurnIds: string[];
+  sourceMessageIds: string[];
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+  chronologicalOrder?: number;
+  sourceTurnIndex?: number;
+  extractedFromLegacy?: boolean;
+  needsReview?: boolean;
+  manualOverride?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type StoryEventCategory = 'event' | 'consequence' | 'conflict' | 'unresolved_task';
+
+export interface StoryEventMemory {
+  id: string;
+  category: StoryEventCategory;
+  summary: string;
+  consequences?: string[];
+  participants: string[];
+  witnessedBy: string[];
+  resolved: boolean;
+  resolutionNote?: string;
+  sourceTurnIds: string[];
+  sourceMessageIds: string[];
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+  chronologicalOrder?: number;
+  sourceTurnIndex?: number;
+  extractedFromLegacy?: boolean;
+  needsReview?: boolean;
+  manualOverride?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type CharacterKnowledgeAcquisition = 'witnessed' | 'told' | 'inferred' | 'experienced';
+
+export interface CharacterKnowledgeItem {
+  id: string;
+  factId?: string;
+  summary: string;
+  acquisition: CharacterKnowledgeAcquisition;
+  sourceCharacter?: string;
+  turnId?: string;
+  sourceMessageIds?: string[];
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+  chronologicalOrder?: number;
+  extractedFromLegacy?: boolean;
+  needsReview?: boolean;
+  manualOverride?: boolean;
+  timestamp: number;
+}
+
+export interface CharacterKnowledgeState {
+  characterKey: string;
+  characterId?: string;
+  characterName: string;
+  knownFacts: CharacterKnowledgeItem[];
+  beliefs: string[];
+  unawareOf: string[];
+  obligations: string[];
+  updatedAt: number;
+}
+
+export type RelationshipDevelopmentType =
+  | 'trust'
+  | 'conflict'
+  | 'alliance'
+  | 'betrayal'
+  | 'romantic'
+  | 'shared_experience'
+  | 'other';
+
+export interface RelationshipDevelopmentMemory {
+  id: string;
+  participants: [string, string];
+  type: RelationshipDevelopmentType;
+  summary: string;
+  impact?: string;
+  sourceTurnIds: string[];
+  sourceMessageIds: string[];
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+  chronologicalOrder?: number;
+  sourceTurnIndex?: number;
+  extractedFromLegacy?: boolean;
+  needsReview?: boolean;
+  manualOverride?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TurnMemoryAgreementUpdateInput {
+  participants?: string[];
+  proposer?: string;
+  accepter?: string;
+  summary: string;
+  conditions?: string[];
+  obligations?: string[];
+  consequences?: string;
+  status: MemoryAgreementStatus;
+  reason?: string;
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+}
+
+export interface TurnMemoryFactUpdateInput {
+  category?: StoryFactCategory;
+  summary: string;
+  details?: string;
+  subjects?: string[];
+  knownBy?: string[];
+  unawareCharacters?: string[];
+  doNotRequestion?: boolean;
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+}
+
+export interface TurnMemoryEventUpdateInput {
+  category?: StoryEventCategory;
+  summary: string;
+  consequences?: string[];
+  participants?: string[];
+  witnessedBy?: string[];
+  resolved?: boolean;
+  resolutionNote?: string;
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+}
+
+export interface TurnMemoryCharacterKnowledgeInput {
+  character: string;
+  knownFact?: string;
+  acquisition?: CharacterKnowledgeAcquisition;
+  sourceCharacter?: string;
+  belief?: string;
+  unawareOf?: string;
+  obligation?: string;
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+}
+
+export interface TurnMemoryRelationshipUpdateInput {
+  participants: string[];
+  type?: RelationshipDevelopmentType;
+  summary: string;
+  impact?: string;
+  confidence?: MemoryConfidenceStatus;
+  evidenceQuote?: string;
+}
+
+export interface TurnMemoryUpdatePayload {
+  agreements?: TurnMemoryAgreementUpdateInput[];
+  facts?: TurnMemoryFactUpdateInput[];
+  events?: TurnMemoryEventUpdateInput[];
+  characterKnowledge?: TurnMemoryCharacterKnowledgeInput[];
+  relationships?: TurnMemoryRelationshipUpdateInput[];
+}
+
+export interface StoryLocationTransitionEntry {
+  location: string;
+  locationId?: string;
+  previousLocation?: string;
+  turnId: string;
+  timestamp: number;
+}
+
+export interface HistoricalMemoryBackfillState {
+  status: HistoricalMemoryBackfillStatus;
+  mode?: 'conservative' | 'ai_assisted';
+  totalEligibleMessages: number;
+  totalTurnGroups?: number;
+  processedMessageIds: string[];
+  lastProcessedIndex: number;
+  batchSize: number;
+  recoveredCount: number;
+  needsReviewCount: number;
+  lastBatchAt?: number;
+  completedAt?: number;
+  preBackfillSnapshotSavedAt?: number;
+  lastError?: string;
+}
+
+export interface StoryMemoryState {
+  version: number;
+  lastProcessedMessageId?: string;
+  lastProcessedTurnId?: string;
+  updatedAt: number;
+  currentLocation?: string;
+  currentLocationId?: string;
+  locationHistory?: StoryLocationTransitionEntry[];
+  agreements: StoryAgreementMemory[];
+  facts: StoryFactMemory[];
+  events: StoryEventMemory[];
+  characterKnowledge: Record<string, CharacterKnowledgeState>;
+  relationships: RelationshipDevelopmentMemory[];
+  historicalBackfill?: HistoricalMemoryBackfillState;
+  preBackfillBackup?: Omit<StoryMemoryState, 'preBackfillBackup'>;
+}
+
+// =========================================================================
+// Canon Knowledge & Universe Reference Architecture
+// (Strictly separated from Book-Specific Story Memory & AU Overrides)
+// =========================================================================
+
+export type CanonEntityCategory =
+  | 'character'
+  | 'house'
+  | 'family'
+  | 'location'
+  | 'object_spell'
+  | 'historical_event'
+  | 'timeline';
+
+export type CanonVerificationStatus =
+  | 'verified_canon'
+  | 'external_cached'
+  | 'user_custom'
+  | 'uncertain_needs_review';
+
+export type CanonSourceType =
+  | 'curated_canon'
+  | 'wizarding_world'
+  | 'hp_lexicon'
+  | 'web_search'
+  | 'user_imported';
+
+export interface CanonSourceReference {
+  title: string;
+  url?: string;
+  publisher?: string;
+  sourceType: CanonSourceType;
+  reliability: 'authoritative' | 'secondary' | 'community_uncertain';
+  retrievedAt?: number;
+}
+
+export interface CanonEntityRelationship {
+  targetId?: string;
+  targetName: string;
+  relation: string;
+}
+
+export interface CanonEntityEntry {
+  id: string;
+  universeId: string;
+  category: CanonEntityCategory;
+  canonicalName: string;
+  aliases: string[];
+  attributes: Record<string, string>;
+  description: string;
+  keyTraits?: string[];
+  relationships?: CanonEntityRelationship[];
+  timePeriod?: string;
+  sourceReferences: CanonSourceReference[];
+  verificationStatus: CanonVerificationStatus;
+  isCustomOrEdited?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CanonCollection {
+  id: string;
+  name: string;
+  universeSlug: string;
+  description: string;
+  authoritativeSources: string[];
+  entries: CanonEntityEntry[];
+  isBuiltInSeed?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type CanonAdherenceMode = 'strict_canon' | 'flexible_canon' | 'disabled';
+
+export interface BookCanonDeviation {
+  id: string;
+  entityId?: string;
+  entityName: string;
+  attributeKey: string;
+  canonicalValue?: string;
+  bookOverrideValue: string;
+  reason?: string;
+  createdAt: number;
+}
+
+export interface BookCanonConfig {
+  enabled: boolean;
+  collectionId?: string;
+  adherenceMode: CanonAdherenceMode;
+  enableExternalSearch?: boolean;
+  deviations: BookCanonDeviation[];
+  updatedAt?: number;
+}
+
+export interface CanonContradictionItem {
+  id: string;
+  entityId: string;
+  entityName: string;
+  category: CanonEntityCategory;
+  attributeKey: string;
+  canonicalValue: string;
+  detectedValue: string;
+  detectedExcerpt: string;
+  severity: 'unambiguous_error' | 'ambiguous_review';
+  isIntentionalAuOverride: boolean;
+  autoCorrected: boolean;
+  reason: string;
+  sourceReference?: string;
+}
+
+export interface CanonValidationReport {
+  checkedAt: number;
+  adherenceMode: CanonAdherenceMode;
+  contradictions: CanonContradictionItem[];
+  autoCorrectedCount: number;
+  unresolvedAmbiguousCount: number;
+  auOverridesRespectedCount: number;
+}
+
+export interface CanonExternalLookupCacheEntry {
+  cacheKey: string;
+  universeSlug: string;
+  query: string;
+  summary: string;
+  attributes: Record<string, string>;
+  category: CanonEntityCategory;
+  canonicalName: string;
+  sourceReferences: CanonSourceReference[];
+  verificationStatus: CanonVerificationStatus;
+  uncertainNotes?: string;
+  cachedAt: number;
 }
 
 export interface SerializedCharacterExpression extends Omit<CharacterExpression, 'blobId'> {
@@ -289,6 +758,18 @@ export interface SerializedAgeOutfitAsset {
   updatedAt: number;
 }
 
+export interface SerializedAgeAppearanceVariant {
+  id: string;
+  name: string;
+  appearanceDescription?: string;
+  expressions: Record<string, SerializedCharacterExpression>;
+  defaultExpression: string;
+  outfits?: Record<string, SerializedAgeOutfitAsset>;
+  activeOutfitId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface SerializedAgeAppearanceEntry {
   age: number;
   label?: string;
@@ -297,6 +778,8 @@ export interface SerializedAgeAppearanceEntry {
   defaultExpression: string;
   outfits?: Record<string, SerializedAgeOutfitAsset>;
   activeOutfitId?: string;
+  defaultVariantId?: string;
+  variants?: Record<string, SerializedAgeAppearanceVariant>;
   createdAt: number;
   updatedAt: number;
 }
@@ -366,6 +849,10 @@ export interface ImportedMessage {
   classification?: MessageClassification;
   sourceId?: string; // Tracks the imported source origin for selective deletion
   choices?: StoryChoice[];
+  requestId?: string;
+  playerActionId?: string;
+  turnId?: string;
+  providerResponseId?: string;
 }
 
 export type SourceType = 'transcript' | 'story_bible' | 'combined';
@@ -397,11 +884,14 @@ export interface StoryContinuationPoint {
   lastSpeaker: string;
   lastDialogue: string;
   narration?: string;
+  protagonistExpression?: string;
   segments?: StoryBeatSegment[];
   backgroundId: string;
   lighting?: LightingMood;
   locationName?: string;
   locationDescription?: string;
+  sceneUpdate?: SceneTransitionUpdate;
+  manualLocationOverride?: boolean;
   characters: {
     characterId: string;
     characterName?: string;
@@ -416,6 +906,10 @@ export interface StoryContinuationPoint {
     isSpeaking?: boolean;
   }[];
   choices?: StoryChoice[];
+  turnId?: string;
+  lastRequestId?: string;
+  lastPlayerActionId?: string;
+  lastProviderResponseId?: string;
 }
 
 export type AiFailureCategory =
@@ -451,6 +945,9 @@ export interface PromptSizeBreakdown {
   historyChars: number;
   sceneChars: number;
   playerActionChars: number;
+  aiDirectionChars?: number;
+  storyMemoryChars?: number;
+  canonKnowledgeChars?: number;
   totalPromptChars: number;
 }
 
@@ -522,12 +1019,27 @@ export interface AiRequestDiagnostics {
 
   // Real Generation, First-Token & Stream Performance Diagnostics (Section 3, 5 & 6)
   requestId?: string;
+  playerActionId?: string;
+  providerResponseId?: string;
+  isRetry?: boolean;
   bookId?: string;
   realApiCalled?: boolean;
   apiStatus?: number | string;
   isMock?: boolean;
   isFallback?: boolean;
   isCached?: boolean;
+  messagesSentCount?: number;
+  historyTurnsCount?: number;
+  includedTurnIds?: string[];
+  responseCommitted?: boolean;
+  duplicateDetected?: boolean;
+  duplicateReason?: string;
+  redactedRequestPreview?: {
+    model: string;
+    messageCount: number;
+    messages: { role: string; content: string }[];
+  };
+  rawResponsePreview?: string;
   providerResponsePreview?: string; // First 100 characters of the actual provider response
   startedAt?: number;
   submittedAt?: number;
@@ -546,6 +1058,17 @@ export interface AiRequestDiagnostics {
   chunkTimings?: ChunkTimingMetrics;
   promptChars?: number;
   promptBreakdown?: PromptSizeBreakdown;
+  retrievedMemoryCount?: number;
+  memoryCharactersScoped?: string[];
+  memorySectionChars?: number;
+  memorySummaryPreview?: string;
+  memoryUpdatesAppliedCount?: number;
+  retrievedCanonCount?: number;
+  canonEntitiesRetrieved?: string[];
+  canonSectionChars?: number;
+  canonContradictionsDetected?: number;
+  canonAutoCorrectedCount?: number;
+  canonAuOverridesAppliedCount?: number;
   failureCategory?: AiFailureCategory;
   failureState?: AiFailureState;
   errorDetails?: string; // Safe, key-redacted error explanation
@@ -558,6 +1081,8 @@ export interface GenerationFailureInfo {
   diagnostics: AiRequestDiagnostics;
   isInsufficientBalance?: boolean;
   pendingAction: string;
+  pendingPlayerActionId?: string;
+  pendingAiDirection?: AiDirectionConfig | null;
 }
 
 export interface PendingAssetsRegistry {
@@ -617,6 +1142,15 @@ export interface ImportedStoryRecord {
   // Persistence of active continuation session
   lastPlayerAction?: string;
   lastAiRequestDiagnostics?: AiRequestDiagnostics;
+  committedRequestIds?: string[];
+  committedPlayerActionIds?: string[];
+  committedProviderResponseIds?: string[];
+
+  // Structured persistent story memory (scoped strictly to this story/book)
+  storyMemory?: StoryMemoryState;
+
+  // Book-specific canon adherence & alternate-universe overrides (fallback when no BookRecord exists)
+  canonSettings?: BookCanonConfig;
 }
 
 export interface GameBibleConfig {
@@ -689,6 +1223,21 @@ export interface NarrativeSettings {
   tone?: string;
 }
 
+export type AiDirectionScope = 'this_turn' | 'until_disabled';
+
+export interface AiDirectionPreset {
+  id: string;
+  label: string;
+  instruction: string;
+}
+
+export interface AiDirectionConfig {
+  scope: AiDirectionScope;
+  selectedPresetIds: string[];
+  customInstruction: string;
+  updatedAt?: number;
+}
+
 export interface BookRecord {
   id: string;
   title: string;
@@ -738,9 +1287,17 @@ export interface BookRecord {
   // Independent AI & narrative configuration
   aiConfiguration?: AiProviderConfig;
   narrativeSettings?: NarrativeSettings;
+  // Persistent per-book AI Direction preference (ONLY saved when scope === 'until_disabled')
+  aiDirection?: AiDirectionConfig;
 
   // Optional Story Timeline configuration for age-based character progression
   storyTimeline?: StoryTimelineConfig;
+
+  // Book-specific character age & appearance resolution states (strictly isolated per book)
+  characterAgeStates?: Record<string, BookCharacterAgeState>;
+
+  // Book-specific canon knowledge enforcement & AU override settings
+  canonSettings?: BookCanonConfig;
 }
 
 export interface BookExportPackage {
@@ -754,4 +1311,128 @@ export interface BookExportPackage {
   characters?: SerializedCharacterExport[];
 }
 
+export interface WorkspaceBackupCounts {
+  books: number;
+  stories: number;
+  importedSources: number;
+  backgrounds: number;
+  characters: number;
+  scenes: number;
+  blobs: number;
+  settingsKeys: number;
+  localStorageKeys: number;
+}
 
+export interface EncryptedWorkspaceCredentials {
+  algorithm: 'AES-256-GCM';
+  kdf: 'PBKDF2-SHA256';
+  iterations: number;
+  saltBase64: string;
+  ivBase64: string;
+  ciphertextBase64: string;
+}
+
+export interface WorkspaceBackupCredentialPayload {
+  global?: {
+    deepseekApiKey?: string;
+    fishAudioApiKey?: string;
+  };
+  books?: Record<
+    string,
+    {
+      deepseekApiKey?: string;
+      fishAudioApiKey?: string;
+    }
+  >;
+}
+
+export interface WorkspaceBackupHeader {
+  format: 'novelcraft_workspace_backup';
+  type: 'novelcraft_workspace_backup';
+  formatVersion: number;
+  appVersion: string;
+  exportedAt: string;
+  includesCredentials: boolean;
+  hasEncryptedCredentials: boolean;
+  counts: WorkspaceBackupCounts;
+  bookTitles: string[];
+  excludedItems: string[];
+}
+
+export interface WorkspaceBackupBlobRecord {
+  blobId: string;
+  mimeType: string;
+  size: number;
+  sha256: string;
+  base64Data: string;
+}
+
+export interface WorkspaceBackupFooter {
+  recordType: 'checksum';
+  algorithm: 'SHA-256';
+  payloadSha256: string;
+  recordCount: number;
+}
+
+export interface WorkspaceBackupPreview {
+  fileName?: string;
+  fileSize: number;
+  formatVersion: number;
+  appVersion: string;
+  exportedAt: string;
+  counts: WorkspaceBackupCounts;
+  bookTitles: string[];
+  checksumValid: boolean;
+  includesCredentials: boolean;
+  hasEncryptedCredentials: boolean;
+  warnings: string[];
+}
+
+export interface WorkspaceBackupProgress {
+  phase:
+    | 'preparing'
+    | 'reading'
+    | 'exporting_blobs'
+    | 'hashing'
+    | 'validating'
+    | 'snapshotting'
+    | 'restoring_records'
+    | 'restoring_blobs'
+    | 'rolling_back'
+    | 'complete';
+  percent: number;
+  message: string;
+  current?: number;
+  total?: number;
+}
+
+export interface WorkspaceRestoreCategoryCounts {
+  books: number;
+  stories: number;
+  importedSources: number;
+  backgrounds: number;
+  characters: number;
+  scenes: number;
+  blobs: number;
+  settingsKeys: number;
+  localStorageKeys: number;
+}
+
+export interface WorkspaceRestoreResult {
+  mode: 'merge' | 'replace';
+  imported: WorkspaceRestoreCategoryCounts;
+  merged: WorkspaceRestoreCategoryCounts;
+  duplicated: WorkspaceRestoreCategoryCounts;
+  skipped: WorkspaceRestoreCategoryCounts;
+  credentialsRestored: boolean;
+  safetyBackupCreated: boolean;
+  warnings: string[];
+}
+
+export interface WorkspaceBackupMetadata {
+  lastExportedAt: string;
+  fileName: string;
+  fileSize: number;
+  counts: WorkspaceBackupCounts;
+  hasEncryptedCredentials: boolean;
+}

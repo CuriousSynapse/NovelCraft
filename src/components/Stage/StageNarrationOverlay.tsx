@@ -21,11 +21,12 @@ export interface StageNarrationOverlayProps {
  * Shared Stage 1 Cinematic Narration Overlay used identically in StoryPlay and Scene Editor.
  *
  * Design traits:
- * - Centered horizontally in the upper-middle scenic zone so character sprites and the lower
- *   background remain unobstructed.
- * - Soft-edged, borderless translucent blurred band (radial feathered mask) instead of a solid
- *   rectangular dialogue card.
- * - Centered literary serif prose with generous leading and clean unboxed navigation cues.
+ * - Spacious horizontal width (~75–85% of available scene width on desktop, responsive on mobile)
+ *   positioned cleanly in the upper-middle scenic zone above character silhouettes.
+ * - Completely frameless & borderless: zero rectangular card edges, borders, or inner boxes.
+ * - Softly diffused, feathered dark atmospheric shadow mist fading smoothly to transparent
+ *   well before container edges so narration integrates organically over bright or dark artwork.
+ * - Centered literary serif typography with generous line spacing and strong text contrast.
  */
 export const StageNarrationOverlay: React.FC<StageNarrationOverlayProps> = ({
   narrationText,
@@ -47,48 +48,50 @@ export const StageNarrationOverlay: React.FC<StageNarrationOverlayProps> = ({
       data-testid={testId}
       onMouseDown={interactive ? onMouseDown : undefined}
       onClick={interactive ? onClick : undefined}
-      className={`absolute inset-0 z-40 flex flex-col items-center justify-center sm:justify-start sm:pt-[7%] md:pt-[9%] px-3 py-3 sm:px-8 select-none transition-opacity duration-200 motion-reduce:transition-none ${
+      className={`absolute inset-0 z-40 flex flex-col items-center justify-center sm:justify-start sm:pt-[6.5%] md:pt-[8.5%] px-2 py-3 sm:px-4 select-none transition-opacity duration-200 motion-reduce:transition-none ${
         interactive ? 'cursor-pointer' : 'pointer-events-none'
       } ${isFadingOut ? 'opacity-0' : 'opacity-100 novelcraft-stage-fade-in'}`}
     >
-      {/* Light atmospheric veil keeping the background artwork & character sprites clearly visible */}
+      {/* Subtle scenic dimming veil so artwork & sprites stay clearly visible while boosting contrast */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 bg-slate-950/15"
+        className="pointer-events-none absolute inset-0 bg-slate-950/12"
       />
 
-      {/* Centered, borderless feathered blur band */}
+      {/* Wide, completely frameless narration zone (~80-84% of scene width on desktop) */}
       <div
         data-testid="narrative-stage-band"
-        className="relative w-full max-w-3xl max-h-[78%] sm:max-h-[48%] flex flex-col items-center px-5 py-4 sm:px-14 sm:py-7"
+        className="relative w-[92%] sm:w-[86%] md:w-[82%] lg:w-[80%] max-w-6xl max-h-[78%] sm:max-h-[50%] flex flex-col items-center px-3 py-4 sm:px-8 sm:py-6"
       >
-        {/* Softly blurred, radially feathered atmospheric mist (no hard box border) */}
+        {/* Ultra-feathered diffused atmospheric shadow & soft blur (no borders, no rectangular edges) */}
         <div
           aria-hidden="true"
           data-testid="narrative-stage-feather"
-          className="pointer-events-none absolute -inset-x-4 -inset-y-3 rounded-[48px] bg-slate-950/68 backdrop-blur-md"
+          className="pointer-events-none absolute -inset-x-8 -inset-y-8 sm:-inset-x-14 sm:-inset-y-10 backdrop-blur-md"
           style={{
+            background:
+              'radial-gradient(ellipse 52% 50% at 50% 50%, rgba(2, 6, 23, 0.72) 0%, rgba(2, 6, 23, 0.56) 38%, rgba(2, 6, 23, 0.28) 64%, rgba(2, 6, 23, 0.08) 82%, rgba(2, 6, 23, 0) 100%)',
             maskImage:
-              'radial-gradient(ellipse 88% 80% at 50% 50%, rgba(0,0,0,1) 48%, rgba(0,0,0,0.76) 69%, rgba(0,0,0,0.22) 86%, rgba(0,0,0,0) 100%)',
+              'radial-gradient(ellipse 52% 50% at 50% 50%, rgba(0,0,0,1) 0%, rgba(0,0,0,0.82) 44%, rgba(0,0,0,0.28) 74%, rgba(0,0,0,0) 100%)',
             WebkitMaskImage:
-              'radial-gradient(ellipse 88% 80% at 50% 50%, rgba(0,0,0,1) 48%, rgba(0,0,0,0.76) 69%, rgba(0,0,0,0.22) 86%, rgba(0,0,0,0) 100%)',
+              'radial-gradient(ellipse 52% 50% at 50% 50%, rgba(0,0,0,1) 0%, rgba(0,0,0,0.82) 44%, rgba(0,0,0,0.28) 74%, rgba(0,0,0,0) 100%)',
           }}
         />
 
-        {/* Centered scrollable narration prose */}
+        {/* Wide centered scrollable narration prose */}
         <div className="relative z-10 w-full flex-1 min-h-0 flex flex-col items-center">
           <div
             ref={narrativeScrollRef}
             onScroll={onNarrativeScroll}
             onWheel={onNarrativeWheel}
             data-testid="narrative-stage-scroll"
-            className={`w-full flex-1 min-h-0 overflow-y-auto px-2 novelcraft-dialogue-scroll ${
+            className={`w-full flex-1 min-h-0 overflow-y-auto px-2 sm:px-4 novelcraft-dialogue-scroll ${
               interactive ? 'select-text cursor-auto' : ''
             }`}
           >
             <p
               data-testid="narrative-stage-text"
-              className="font-serif text-center text-white/95 text-[14px] sm:text-[16.5px] md:text-[17.5px] leading-[1.7] sm:leading-[1.82] tracking-[0.012em] whitespace-pre-line break-words max-w-[56ch] mx-auto [text-shadow:0_1px_12px_rgba(2,6,23,0.92)]"
+              className="font-serif text-center text-white/95 text-[15px] sm:text-[17.5px] md:text-[19px] leading-[1.75] sm:leading-[1.86] tracking-[0.012em] whitespace-pre-line break-words w-full max-w-[78ch] mx-auto [text-shadow:0_1px_14px_rgba(2,6,23,0.96),0_2px_28px_rgba(2,6,23,0.84)]"
             >
               {narrationText}
             </p>
@@ -97,16 +100,16 @@ export const StageNarrationOverlay: React.FC<StageNarrationOverlayProps> = ({
           {canScroll && !isAtBottom && (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute bottom-0 left-6 right-6 h-7 bg-gradient-to-t from-slate-950/75 via-slate-950/35 to-transparent"
+              className="pointer-events-none absolute bottom-0 left-8 right-8 h-7 bg-gradient-to-t from-slate-950/60 via-slate-950/20 to-transparent"
             />
           )}
         </div>
 
         {/* Quiet unboxed typographic cue */}
-        <div className="relative z-10 shrink-0 pt-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-[11px] text-slate-200/80 [text-shadow:0_1px_6px_rgba(2,6,23,0.92)]">
+        <div className="relative z-10 shrink-0 pt-2.5 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-[11px] text-slate-200/85 [text-shadow:0_1px_8px_rgba(2,6,23,0.95)]">
           {beatLabel && (
             <>
-              <span className="font-medium text-slate-300/85 tabular-nums">{beatLabel}</span>
+              <span className="font-medium text-slate-200/90 tabular-nums">{beatLabel}</span>
               <span aria-hidden="true" className="text-slate-400/70">
                 ·
               </span>
@@ -114,7 +117,7 @@ export const StageNarrationOverlay: React.FC<StageNarrationOverlayProps> = ({
           )}
           {canScroll && !isAtBottom && (
             <>
-              <span className="text-amber-300/90 inline-flex items-center gap-0.5 font-medium">
+              <span className="text-amber-300/95 inline-flex items-center gap-0.5 font-medium">
                 Scroll
                 <ChevronDown className="w-3 h-3" />
               </span>

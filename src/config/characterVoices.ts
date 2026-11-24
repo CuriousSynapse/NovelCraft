@@ -6,7 +6,7 @@
  * Any character without a saved override falls back to the static defaults below.
  */
 
-export const FISH_AUDIO_MODELS = ['s2-pro', 's2.1-pro-free'] as const;
+export const FISH_AUDIO_MODELS = ['s2-pro', 's2.1-pro-free', 'drama-3'] as const;
 export type FishAudioModel = (typeof FISH_AUDIO_MODELS)[number];
 
 export const DEFAULT_FISH_AUDIO_MODEL: FishAudioModel = 's2-pro';
@@ -36,6 +36,7 @@ export interface FishAudioStoredSettings {
   model: FishAudioModel;
   defaultVoiceId: string;
   characterVoices: Record<string, string>;
+  autoEmotionEnabled?: boolean;
 }
 
 export interface StorageLike {
@@ -45,7 +46,7 @@ export interface StorageLike {
 }
 
 export function isValidFishAudioModel(value: unknown): value is FishAudioModel {
-  return value === 's2-pro' || value === 's2.1-pro-free';
+  return value === 's2-pro' || value === 's2.1-pro-free' || value === 'drama-3';
 }
 
 export function loadFishAudioSettings(storage?: StorageLike | null): FishAudioStoredSettings {
@@ -90,6 +91,9 @@ export function loadFishAudioSettings(storage?: StorageLike | null): FishAudioSt
       defaultVoiceId:
         typeof parsed.defaultVoiceId === 'string' ? parsed.defaultVoiceId.trim() : '',
       characterVoices: cleanVoices,
+      ...(typeof parsed.autoEmotionEnabled === 'boolean'
+        ? { autoEmotionEnabled: parsed.autoEmotionEnabled }
+        : {}),
     };
   } catch {
     return defaults;
@@ -114,6 +118,9 @@ export function saveFishAudioSettings(
     defaultVoiceId:
       typeof settings.defaultVoiceId === 'string' ? settings.defaultVoiceId.trim() : '',
     characterVoices: cleanVoices,
+    ...(typeof settings.autoEmotionEnabled === 'boolean'
+      ? { autoEmotionEnabled: settings.autoEmotionEnabled }
+      : {}),
   };
 
   const targetStorage =
@@ -130,6 +137,14 @@ export function saveFishAudioSettings(
       targetStorage.setItem(FISH_AUDIO_SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
     } catch {
       // Ignore storage quota / private-browsing errors cleanly
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    try {
+      window.dispatchEvent(new Event('novelcraft:fish-audio-settings-updated'));
+    } catch {
+      // ignore
     }
   }
 
@@ -160,6 +175,14 @@ export function clearFishAudioSettings(storage?: StorageLike | null): void {
           })
         );
       }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    try {
+      window.dispatchEvent(new Event('novelcraft:fish-audio-settings-updated'));
     } catch {
       // ignore
     }

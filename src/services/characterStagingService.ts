@@ -336,17 +336,28 @@ export function resolveStagePlacementsForPlay(params: {
   };
 
   const scenePlacements = authoritativeScene?.characters || [];
+  const hasEditedSceneAfterStory =
+    Boolean(authoritativeScene?.bookId) &&
+    (authoritativeScene?.updatedAt || 0) > (storyUpdatedAt || 0);
+  const hasTurnRoster = Array.isArray(turnCharacters) && turnCharacters.length > 0;
   const sceneIsNewerThanStory =
     Boolean(authoritativeScene) &&
-    (explicitSceneMatch ||
-      (Boolean(authoritativeScene?.bookId) &&
-        (authoritativeScene?.updatedAt || 0) > (storyUpdatedAt || 0)));
+    (!hasTurnRoster || hasEditedSceneAfterStory);
 
-  // If entering StoryPlay directly from a scene edited in Scene Editor (or explicit scene match),
-  // adopt that scene's roster & layer ordering, then run every character through resolveCharacterStaging.
+  // If entering StoryPlay with an empty turn roster or directly from a scene edited AFTER the last story update,
+  // adopt that scene's roster & layer ordering, while STILL honoring any matching live turn expression when available.
   if (sceneIsNewerThanStory && authoritativeScene && scenePlacements.length > 0) {
+    const turnExprByKey = new Map<string, string>();
+    for (const tc of turnCharacters || []) {
+      const k = getCanonicalStagingKey(tc.characterId, tc.characterName, allCharacters);
+      if (k && tc.expression) {
+        turnExprByKey.set(k, tc.expression);
+      }
+    }
+
     return scenePlacements.map((sp) => {
       const charObj = resolveCharacterAsset(sp.characterId, sp.characterName, allCharacters);
+      const key = getCanonicalStagingKey(sp.characterId, sp.characterName, allCharacters);
       const resolved = resolveCharacterStaging({
         characterId: sp.characterId,
         characterName: sp.characterName || charObj?.name,
@@ -355,7 +366,12 @@ export function resolveStagePlacementsForPlay(params: {
         activeBook,
       });
 
-      const finalExpression = resolved.config.expression || sp.expression || 'neutral';
+      const liveTurnExpr = key ? turnExprByKey.get(key) : undefined;
+      const finalExpression =
+        (hasTurnRoster ? liveTurnExpr : undefined) ||
+        resolved.config.expression ||
+        sp.expression ||
+        'neutral';
       return {
         characterId: sp.characterId,
         characterName: sp.characterName || charObj?.name,
@@ -403,10 +419,10 @@ export function resolveStagePlacementsForPlay(params: {
       allCharacters
     );
 
-    // Preserve dynamic AI dialogue expression unless the scene explicitly overrode expression
+    // Preserve dynamic AI / StoryPlay beat expression first; only fall back to static scene defaults if absent
     const finalExpression =
-      sparseOverride?.expression ||
       tc.expression ||
+      sparseOverride?.expression ||
       resolved.config.expression ||
       charObj?.defaultExpression ||
       'neutral';

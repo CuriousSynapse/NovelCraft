@@ -4,6 +4,8 @@ import { CreateBookModal } from './CreateBookModal';
 import { EditBookModal } from './EditBookModal';
 import { DeleteBookModal } from './DeleteBookModal';
 import { ManageSourcesModal } from './ManageSourcesModal';
+import { StoryMemoryModal } from '../StoryEngine/StoryMemoryModal';
+import { WorkspaceBackupModal } from '../Backup/WorkspaceBackupModal';
 import { BookManagerService } from '../../services/bookManager';
 import { assetRepository } from '../../services/storage/assetRepository';
 import {
@@ -26,6 +28,8 @@ import {
   RefreshCw,
   FolderOpen,
   FolderArchive,
+  FileArchive,
+  Brain,
 } from 'lucide-react';
 
 interface BookLibraryProps {
@@ -53,6 +57,9 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
   const [deletingBook, setDeletingBook] = useState<BookRecord | null>(null);
   const [managingSourcesBook, setManagingSourcesBook] = useState<BookRecord | null>(null);
   const [managingSourcesStory, setManagingSourcesStory] = useState<ImportedStoryRecord | null>(null);
+  const [memoryModalBook, setMemoryModalBook] = useState<BookRecord | null>(null);
+  const [memoryModalStory, setMemoryModalStory] = useState<ImportedStoryRecord | null>(null);
+  const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isExporting, setIsExporting] = useState<string | null>(null);
 
@@ -148,6 +155,21 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
       setManagingSourcesBook(b);
     } catch (err) {
       console.error('Failed to open manage sources:', err);
+    }
+  };
+
+  // Handle Open Story Memory
+  const handleOpenStoryMemory = async (b: BookRecord) => {
+    try {
+      setActiveMenuBookId(null);
+      if (!b.activeStoryId) return;
+      const story = await assetRepository.getImportedStory(b.activeStoryId);
+      if (story) {
+        setMemoryModalStory(story);
+        setMemoryModalBook(b);
+      }
+    } catch (err) {
+      console.error('Failed to open story memory:', err);
     }
   };
 
@@ -274,7 +296,15 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setIsBackupModalOpen(true)}
+            className="px-3.5 py-2.5 bg-slate-900 hover:bg-slate-800 text-slate-200 font-semibold rounded-xl text-xs sm:text-sm border border-slate-700 transition-colors cursor-pointer flex items-center gap-2"
+          >
+            <FileArchive className="w-4 h-4 text-cyan-400" />
+            <span>Backup &amp; Restore</span>
+          </button>
           <button
             onClick={() => setIsCreateModalOpen(true)}
             className="px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs sm:text-sm shadow-md transition-colors cursor-pointer flex items-center gap-2"
@@ -388,7 +418,7 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
                   } p-4 flex flex-col justify-between rounded-t-2xl border-b border-slate-800`}
                 >
                   {/* Subtle Ornamental Background Pattern */}
-                  <div className="absolute inset-0 rounded-t-2xl opacity-15 pointer-events-none bg-[radial-gradient(#d4af37_1px,transparent_1px)] [background-size:16px_16px]" />
+                  <div className="absolute inset-0 rounded-t-2xl opacity-15 pointer-events-none bg-[radial-gradient(#A5DBFA_1px,transparent_1px)] [background-size:16px_16px]" />
 
                   {/* Top Badges & Actions Menu */}
                   <div className="relative z-10 flex items-center justify-between">
@@ -449,6 +479,14 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
                             >
                               <FolderArchive className="w-3.5 h-3.5 text-amber-400" />
                               <span>Manage Sources</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenStoryMemory(book)}
+                              className="w-full px-3 py-2 text-left text-slate-200 hover:bg-slate-800/80 flex items-center gap-2 cursor-pointer transition-colors"
+                            >
+                              <Brain className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Story Memory</span>
                             </button>
                             <button
                               type="button"
@@ -657,6 +695,29 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
             setManagingSourcesBook(null);
             setManagingSourcesStory(null);
           }}
+        />
+      )}
+
+      {memoryModalBook && memoryModalStory && (
+        <StoryMemoryModal
+          story={memoryModalStory}
+          activeBook={memoryModalBook}
+          onUpdateStory={async (updated) => {
+            setMemoryModalStory(updated);
+            await onRefreshBooks();
+          }}
+          onClose={() => {
+            setMemoryModalBook(null);
+            setMemoryModalStory(null);
+          }}
+        />
+      )}
+
+      {isBackupModalOpen && (
+        <WorkspaceBackupModal
+          books={books}
+          onRefresh={onRefreshBooks}
+          onClose={() => setIsBackupModalOpen(false)}
         />
       )}
     </div>

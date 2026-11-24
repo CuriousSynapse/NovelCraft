@@ -748,6 +748,8 @@ export default function App() {
             playSceneTrigger={playSceneTrigger}
             activeStory={activeStory}
             activeBook={activeBook}
+            allBooks={books}
+            onSelectBook={handleSelectBook}
             onUpdateActiveStory={handleUpdateActiveStory}
             onUpdateActiveBook={handleUpdateActiveBook}
             onCommitStoryProgress={handleCommitStoryProgress}
@@ -774,6 +776,7 @@ export default function App() {
             characters={characters}
             savedScenes={bookScopedScenes}
             activeBook={activeBook}
+            allBooks={books}
             onRefreshScenes={reloadData}
             onSceneSaved={handleSceneSaved}
             onSceneDeleted={handleSceneDeleted}
@@ -789,8 +792,12 @@ export default function App() {
           <AssetManager
             backgrounds={backgrounds}
             characters={characters}
+            books={books}
             activeBook={activeBook}
+            scenes={savedScenes}
+            stories={importedStories}
             onRefresh={reloadData}
+            onBookUpdated={handleUpdateActiveBook}
             onSelectForScene={handleSelectBackgroundForScene}
           />
         )}

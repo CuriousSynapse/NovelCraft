@@ -22,6 +22,11 @@ const NON_SPRITE_SPEAKERS = new Set([
   'ai',
   'bot',
   'you',
+  'speaker',
+  'unknown',
+  'unknown_speaker',
+  'voice',
+  'protagonist',
 ]);
 
 const GENERIC_PLACEHOLDER_BG_IDS = new Set(['', 'default_bg', 'none', 'unknown', 'unknown_location']);
@@ -30,9 +35,16 @@ const GENERIC_PLACEHOLDER_BG_IDS = new Set(['', 'default_bg', 'none', 'unknown',
  * Normalizes an arbitrary name or ID into a stable snake_case identifier.
  * Example: "King's Cross Station" -> "kings_cross_station"
  */
+function replaceFractionSymbols(input: string): string {
+  return input
+    .replace(/¾/g, ' 3 4 ')
+    .replace(/½/g, ' 1 2 ')
+    .replace(/¼/g, ' 1 4 ');
+}
+
 export function normalizeAssetSlug(input?: string | null): string {
   if (!input || typeof input !== 'string') return '';
-  return input
+  return replaceFractionSymbols(input)
     .trim()
     .toLowerCase()
     .replace(/['’`]/g, '')
@@ -46,7 +58,7 @@ export function normalizeAssetSlug(input?: string | null): string {
  */
 export function normalizeComparisonKey(input?: string | null): string {
   if (!input || typeof input !== 'string') return '';
-  return input
+  return replaceFractionSymbols(input)
     .trim()
     .toLowerCase()
     .replace(/['’`]/g, '')

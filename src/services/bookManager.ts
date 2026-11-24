@@ -389,6 +389,10 @@ export class BookManagerService {
         : 'optional',
       characterIds: params.inheritAssets ? [...(sourceBook.characterIds || [])] : [],
       backgroundIds: params.inheritAssets ? [...(sourceBook.backgroundIds || [])] : [],
+      characterAgeStates:
+        params.inheritAssets && sourceBook.characterAgeStates
+          ? JSON.parse(JSON.stringify(sourceBook.characterAgeStates))
+          : undefined,
       hasGameBible,
       gameBibleFileName: hasGameBible ? sourceStory.gameBibleFileName : '',
       gameBibleConfig: hasGameBible ? sourceStory.gameBibleConfig : undefined,
@@ -448,6 +452,9 @@ export class BookManagerService {
         extractedContinuityRules: [...(sourceStory.extractedContinuityRules || [])],
         extractedCharacterProfiles: JSON.parse(JSON.stringify(sourceStory.extractedCharacterProfiles || [])),
         continuationPoint: JSON.parse(JSON.stringify(sourceStory.continuationPoint || {})),
+        ...(sourceStory.storyMemory
+          ? { storyMemory: JSON.parse(JSON.stringify(sourceStory.storyMemory)) }
+          : {}),
       };
     } else {
       // Fallback if story missing
@@ -489,6 +496,9 @@ export class BookManagerService {
       sceneIds: [...(sourceBook.sceneIds || [])],
       characterStagingDefaults: sourceBook.characterStagingDefaults
         ? JSON.parse(JSON.stringify(sourceBook.characterStagingDefaults))
+        : undefined,
+      characterAgeStates: sourceBook.characterAgeStates
+        ? JSON.parse(JSON.stringify(sourceBook.characterAgeStates))
         : undefined,
     };
 
@@ -661,9 +671,45 @@ export class BookManagerService {
               char.name,
             ])
           );
+
+          // Non-destructively deserialize missing ageAppearances/variants into matchedExisting without overwriting existing entries
+          let mergedAgeAppearances = matchedExisting.ageAppearances
+            ? { ...matchedExisting.ageAppearances }
+            : undefined;
+          if (char.ageAppearances && Object.keys(char.ageAppearances).length > 0) {
+            const incomingDeserialized = await deserializeCharacterFromImport(
+              char,
+              matchedExisting.id,
+              timestamp,
+              repo,
+              base64ToBlobUniversal
+            );
+            mergedAgeAppearances = mergedAgeAppearances || {};
+            for (const [ageKey, incomingEntry] of Object.entries(
+              incomingDeserialized.ageAppearances || {}
+            )) {
+              const existingEntry = mergedAgeAppearances[ageKey];
+              if (!existingEntry) {
+                mergedAgeAppearances[ageKey] = incomingEntry;
+              } else if (incomingEntry.variants) {
+                const nextVariants = { ...(existingEntry.variants || {}) };
+                for (const [varId, variant] of Object.entries(incomingEntry.variants)) {
+                  if (!nextVariants[varId]) {
+                    nextVariants[varId] = variant;
+                  }
+                }
+                mergedAgeAppearances[ageKey] = {
+                  ...existingEntry,
+                  variants: nextVariants,
+                };
+              }
+            }
+          }
+
           await repo.saveCharacter({
             ...matchedExisting,
             aliases: mergedAliases,
+            ...(mergedAgeAppearances ? { ageAppearances: mergedAgeAppearances } : {}),
             updatedAt: timestamp,
           });
           continue;
@@ -787,6 +833,22 @@ export class BookManagerService {
         )
       : undefined;
 
+    const remappedAgeStates = pkg.book.characterAgeStates
+      ? Object.fromEntries(
+          Object.entries(pkg.book.characterAgeStates).map(([k, state]) => {
+            const mappedCharId = charIdMap[state.characterId] || charIdMap[k] || state.characterId || k;
+            const targetKey = charIdMap[k] || mappedCharId;
+            return [
+              targetKey,
+              {
+                ...state,
+                characterId: mappedCharId,
+              },
+            ];
+          })
+        )
+      : undefined;
+
     // Prepare restored book
     const restoredBook: BookRecord = {
       ...pkg.book,
@@ -799,6 +861,9 @@ export class BookManagerService {
       lastEditedSceneId: nextLastEditedSceneId,
       ...(remappedStagingDefaults !== undefined
         ? { characterStagingDefaults: remappedStagingDefaults }
+        : {}),
+      ...(remappedAgeStates !== undefined
+        ? { characterAgeStates: remappedAgeStates }
         : {}),
       createdAt: shouldRename ? timestamp : pkg.book.createdAt || timestamp,
       updatedAt: timestamp,

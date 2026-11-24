@@ -1,14 +1,19 @@
 import {
   AgeAppearanceEntry,
   AgeAppearanceHistoryEntry,
+  AgeAppearanceVariant,
   AgeOutfitAsset,
   AgePendingResolutionStatus,
   AgeProgressionPolicy,
+  BookCharacterAgeState,
+  BookCharacterAgeStatus,
+  BookDetectedAgeSuggestion,
   BookRecord,
   CharacterAsset,
   CharacterExpression,
   SerializedAgeAppearanceEntry,
   SerializedAgeAppearanceHistoryEntry,
+  SerializedAgeAppearanceVariant,
   SerializedAgeOutfitAsset,
   SerializedCharacterExport,
   SerializedCharacterExpression,
@@ -24,6 +29,7 @@ export interface ResolvedCharacterSprite {
   expressionUsed: string | null;
   outfitUsed?: string;
   displayAppearanceAge: number | null;
+  displayAppearanceVariantId?: string | null;
   targetCurrentAge: number | null;
   availableExpressionsForActiveAge: string[];
   availableOutfitsForActiveAge: AgeOutfitAsset[];
@@ -33,7 +39,37 @@ export interface ResolvedCharacterSprite {
     | 'no_sprite_for_age'
     | 'pending_initialization'
     | 'ask_user'
-    | 'decide_later';
+    | 'decide_later'
+    | 'ambiguous_review';
+}
+
+export interface ResolvedBookCharacterAgeState {
+  characterId: string;
+  currentAge?: number;
+  ageStatus: BookCharacterAgeStatus;
+  activeAppearanceId?: string;
+  activeOutfitId?: string;
+  currentAppearanceAge?: number;
+  pendingAppearanceAge?: number;
+  pendingAppearanceStatus: AgePendingResolutionStatus;
+  ageProgressionPolicy: AgeProgressionPolicy;
+  detectedAgeSuggestion?: BookDetectedAgeSuggestion;
+  source: 'book_state' | 'book_private' | 'legacy_global' | 'ambiguous_shared' | 'unspecified';
+}
+
+export interface SpriteResolutionContext {
+  book?: BookRecord | null;
+  bookAgeState?: BookCharacterAgeState | null;
+  appearanceId?: string;
+  allBooks?: BookRecord[];
+}
+
+function normalizeAgeKeySlug(raw: string): string {
+  return (raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
 }
 
 /**
@@ -80,8 +116,23 @@ export function getAgeAppearanceEntries(char: CharacterAsset): AgeAppearanceEntr
     .filter(Boolean);
 }
 
+function hasVariantSprites(variant?: AgeAppearanceVariant | null): boolean {
+  if (!variant) return false;
+  if (variant.expressions && Object.values(variant.expressions).some((e) => Boolean(e?.blobId))) {
+    return true;
+  }
+  if (variant.outfits) {
+    for (const outfit of Object.values(variant.outfits)) {
+      if (outfit?.expressions && Object.values(outfit.expressions).some((e) => Boolean(e?.blobId))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Returns true when an AgeAppearanceEntry has at least one usable expression or outfit sprite.
+ * Returns true when an AgeAppearanceEntry has at least one usable expression, variant, or outfit sprite.
  */
 export function hasEntrySprites(entry?: AgeAppearanceEntry | null): boolean {
   if (!entry) return false;
@@ -95,12 +146,282 @@ export function hasEntrySprites(entry?: AgeAppearanceEntry | null): boolean {
       }
     }
   }
+  if (entry.variants) {
+    for (const variant of Object.values(entry.variants)) {
+      if (hasVariantSprites(variant)) return true;
+    }
+  }
   return false;
 }
 
 /**
+ * Returns normalized list of appearance variants for an AgeAppearanceEntry.
+ * Preserves backward compatibility with legacy single-appearance entries by exposing
+ * the primary entry expressions/outfits as the 'default' variant when needed.
+ */
+export function getAppearanceVariantsForAge(
+  entry?: AgeAppearanceEntry | null
+): AgeAppearanceVariant[] {
+  if (!entry) return [];
+  const variantsMap: Record<string, AgeAppearanceVariant> = { ...(entry.variants || {}) };
+
+  const hasTopLevelPrimary =
+    Object.values(entry.expressions || {}).some((e) => Boolean(e?.blobId)) ||
+    Object.values(entry.outfits || {}).some((o) =>
+      Object.values(o?.expressions || {}).some((e) => Boolean(e?.blobId))
+    );
+
+  if (Object.keys(variantsMap).length === 0) {
+    if (!hasTopLevelPrimary) return [];
+    return [
+      {
+        id: entry.defaultVariantId || 'default',
+        name: entry.label || `Default (Age ${entry.age})`,
+        appearanceDescription: entry.appearanceDescription,
+        expressions: entry.expressions || {},
+        defaultExpression: entry.defaultExpression || Object.keys(entry.expressions || {})[0] || 'neutral',
+        outfits: entry.outfits,
+        activeOutfitId: entry.activeOutfitId,
+        createdAt: entry.createdAt,
+        updatedAt: entry.updatedAt,
+      },
+    ];
+  }
+
+  return Object.values(variantsMap).sort((a, b) => {
+    const defId = entry.defaultVariantId || 'default';
+    if (a.id === defId && b.id !== defId) return -1;
+    if (b.id === defId && a.id !== defId) return 1;
+    return (a.createdAt || 0) - (b.createdAt || 0);
+  });
+}
+
+/**
+ * Resolves the effective AgeAppearanceVariant for a specific age entry,
+ * honoring book-selected appearanceId first, then the age's defaultVariantId.
+ */
+export function resolveActiveVariantForAgeEntry(
+  entry?: AgeAppearanceEntry | null,
+  preferredAppearanceId?: string
+): AgeAppearanceVariant | null {
+  if (!entry) return null;
+  const variants = getAppearanceVariantsForAge(entry);
+  if (variants.length === 0) return null;
+
+  if (preferredAppearanceId) {
+    const exact =
+      entry.variants?.[preferredAppearanceId] ||
+      variants.find((v) => v.id === preferredAppearanceId);
+    if (exact && hasVariantSprites(exact)) {
+      return exact;
+    }
+  }
+
+  if (entry.defaultVariantId) {
+    const defVar =
+      entry.variants?.[entry.defaultVariantId] ||
+      variants.find((v) => v.id === entry.defaultVariantId);
+    if (defVar && hasVariantSprites(defVar)) {
+      return defVar;
+    }
+  }
+
+  if (entry.variants?.default && hasVariantSprites(entry.variants.default)) {
+    return entry.variants.default;
+  }
+
+  return variants.find((v) => hasVariantSprites(v)) || variants[0] || null;
+}
+
+/**
+ * Finds a character's stored BookCharacterAgeState in a BookRecord (matching raw ID or canonical slug).
+ */
+export function findBookCharacterAgeState(
+  book: BookRecord | null | undefined,
+  char: CharacterAsset | string | null | undefined
+): BookCharacterAgeState | undefined {
+  if (!book?.characterAgeStates || !char) return undefined;
+  const charId = typeof char === 'string' ? char : char.id;
+  if (book.characterAgeStates[charId]) {
+    return book.characterAgeStates[charId];
+  }
+  const canonicalId = normalizeAgeKeySlug(charId);
+  if (canonicalId && book.characterAgeStates[canonicalId]) {
+    return book.characterAgeStates[canonicalId];
+  }
+  for (const [key, val] of Object.entries(book.characterAgeStates)) {
+    if (
+      normalizeAgeKeySlug(key) === canonicalId ||
+      normalizeAgeKeySlug(val.characterId) === canonicalId
+    ) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function getStorageAgeStateKey(
+  book: BookRecord | null | undefined,
+  char: CharacterAsset
+): string {
+  if (book?.characterAgeStates?.[char.id]) return char.id;
+  const canonicalId = normalizeAgeKeySlug(char.id);
+  if (book?.characterAgeStates) {
+    for (const key of Object.keys(book.characterAgeStates)) {
+      if (normalizeAgeKeySlug(key) === canonicalId) return key;
+    }
+  }
+  return char.id;
+}
+
+function doesBookReferenceOrAccessCharacter(book: BookRecord, char: CharacterAsset): boolean {
+  if (char.bookId && char.bookId === book.id) return true;
+  if (findBookCharacterAgeState(book, char)) return true;
+  if (book.characterIds?.includes(char.id)) return true;
+  if (book.characterIds?.some((id) => normalizeAgeKeySlug(id) === normalizeAgeKeySlug(char.id))) {
+    return true;
+  }
+  // Shared characters without book characterIds restrictions are accessible to other books
+  if (char.isShared !== false && (!book.characterIds || book.characterIds.length === 0)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves a character's effective age state specifically for `book`.
+ * - Strictly prefers `book.characterAgeStates[char.id]` when present.
+ * - Uses book-private `char.currentAge` safely when `char.isShared === false && char.bookId === book.id`.
+ * - Flags unmigrated shared characters across multiple books as `ambiguous_review` instead of guessing.
+ * - Falls back to global `char` fields only when `book` is omitted (legacy bookless calls) or single-book unambiguous legacy data.
+ */
+export function getBookCharacterAgeState(
+  book: BookRecord | null | undefined,
+  char: CharacterAsset | null | undefined,
+  allBooks?: BookRecord[]
+): ResolvedBookCharacterAgeState {
+  if (!char) {
+    return {
+      characterId: '',
+      currentAge: undefined,
+      ageStatus: 'unspecified',
+      pendingAppearanceStatus: 'none',
+      ageProgressionPolicy: 'require_new',
+      source: 'unspecified',
+    };
+  }
+
+  const globalNumericAge =
+    typeof char.currentAge === 'number' ? char.currentAge : parseNumericAge(char.age);
+
+  if (!book) {
+    return {
+      characterId: char.id,
+      currentAge: globalNumericAge,
+      ageStatus: globalNumericAge !== undefined ? 'known' : 'unspecified',
+      currentAppearanceAge: char.currentAppearanceAge,
+      pendingAppearanceAge: char.pendingAppearanceAge,
+      pendingAppearanceStatus: char.pendingAppearanceStatus || 'none',
+      ageProgressionPolicy: char.ageProgressionPolicy || 'require_new',
+      source: globalNumericAge !== undefined ? 'legacy_global' : 'unspecified',
+    };
+  }
+
+  const explicit = findBookCharacterAgeState(book, char);
+  if (explicit) {
+    const resolvedAge =
+      typeof explicit.currentAge === 'number' ? explicit.currentAge : undefined;
+    const status: BookCharacterAgeStatus =
+      explicit.ageStatus ||
+      (resolvedAge !== undefined ? 'known' : 'unspecified');
+    return {
+      characterId: char.id,
+      currentAge: resolvedAge,
+      ageStatus: status,
+      activeAppearanceId: explicit.activeAppearanceId,
+      activeOutfitId: explicit.activeOutfitId,
+      currentAppearanceAge: explicit.currentAppearanceAge,
+      pendingAppearanceAge: explicit.pendingAppearanceAge,
+      pendingAppearanceStatus: explicit.pendingAppearanceStatus || 'none',
+      ageProgressionPolicy: explicit.ageProgressionPolicy || char.ageProgressionPolicy || 'require_new',
+      detectedAgeSuggestion: explicit.detectedAgeSuggestion,
+      source: 'book_state',
+    };
+  }
+
+  // Book-private character: safely derive from its own CharacterAsset fields
+  if (char.isShared === false && char.bookId === book.id) {
+    return {
+      characterId: char.id,
+      currentAge: globalNumericAge,
+      ageStatus: globalNumericAge !== undefined ? 'known' : 'unspecified',
+      currentAppearanceAge: char.currentAppearanceAge,
+      pendingAppearanceAge: char.pendingAppearanceAge,
+      pendingAppearanceStatus: char.pendingAppearanceStatus || 'none',
+      ageProgressionPolicy: char.ageProgressionPolicy || 'require_new',
+      source: 'book_private',
+    };
+  }
+
+  // Shared character without a book-specific record yet:
+  const appearanceAges = getSortedAppearanceAges(char);
+  const hasAnyGlobalAgeSignal =
+    globalNumericAge !== undefined || appearanceAges.length > 0;
+
+  if (!hasAnyGlobalAgeSignal) {
+    return {
+      characterId: char.id,
+      currentAge: undefined,
+      ageStatus: 'unspecified',
+      pendingAppearanceStatus: 'none',
+      ageProgressionPolicy: char.ageProgressionPolicy || 'require_new',
+      source: 'unspecified',
+    };
+  }
+
+  // Check if multiple books exist or another book already holds an explicit age state
+  // or if the character has multiple ageAppearances on a shared character record with no book state
+  const otherBooks = (allBooks || []).filter((b) => b.id !== book.id);
+  const anotherBookHasExplicitState = otherBooks.some((b) =>
+    Boolean(findBookCharacterAgeState(b, char))
+  );
+  const multipleBooksUseChar =
+    otherBooks.filter((b) => doesBookReferenceOrAccessCharacter(b, char)).length > 0 ||
+    otherBooks.some((b) => (b.characterIds || []).includes(char.id));
+  const hasMultipleAgesWithoutBookState = appearanceAges.length > 1;
+
+  if (
+    char.isShared !== false &&
+    (anotherBookHasExplicitState || multipleBooksUseChar || hasMultipleAgesWithoutBookState)
+  ) {
+    return {
+      characterId: char.id,
+      currentAge: undefined,
+      ageStatus: 'ambiguous_review',
+      currentAppearanceAge: undefined,
+      pendingAppearanceAge: undefined,
+      pendingAppearanceStatus: 'none',
+      ageProgressionPolicy: char.ageProgressionPolicy || 'require_new',
+      source: 'ambiguous_shared',
+    };
+  }
+
+  // Single-book legacy shared character (unambiguous): read legacy global age safely
+  return {
+    characterId: char.id,
+    currentAge: globalNumericAge,
+    ageStatus: globalNumericAge !== undefined ? 'known' : 'unspecified',
+    currentAppearanceAge: char.currentAppearanceAge,
+    pendingAppearanceAge: char.pendingAppearanceAge,
+    pendingAppearanceStatus: char.pendingAppearanceStatus || 'none',
+    ageProgressionPolicy: char.ageProgressionPolicy || 'require_new',
+    source: globalNumericAge !== undefined ? 'legacy_global' : 'unspecified',
+  };
+}
+
+/**
  * Checks whether a blobId is still referenced anywhere inside a CharacterAsset
- * (top-level expressions, any ageAppearances entry/outfit, or any appearanceHistory snapshot).
+ * (top-level expressions, any ageAppearances entry/variant/outfit, or any appearanceHistory snapshot).
  */
 export function isBlobReferencedByCharacter(
   char: CharacterAsset,
@@ -124,6 +445,16 @@ export function isBlobReferencedByCharacter(
     for (const outfit of Object.values(entry.outfits || {})) {
       for (const expr of Object.values(outfit.expressions || {})) {
         if (expr?.blobId === blobId) return true;
+      }
+    }
+    for (const variant of Object.values(entry.variants || {})) {
+      for (const expr of Object.values(variant.expressions || {})) {
+        if (expr?.blobId === blobId) return true;
+      }
+      for (const outfit of Object.values(variant.outfits || {})) {
+        for (const expr of Object.values(outfit.expressions || {})) {
+          if (expr?.blobId === blobId) return true;
+        }
       }
     }
   }
@@ -181,11 +512,17 @@ function resolveFromAgeEntry(
   entry: AgeAppearanceEntry,
   requestedExpression?: string,
   requestedOutfitId?: string,
-  targetCurrentAge: number | null = null
+  targetCurrentAge: number | null = null,
+  preferredAppearanceId?: string
 ): ResolvedCharacterSprite | null {
-  const outfitsList = Object.values(entry.outfits || {});
-  const targetOutfitId = requestedOutfitId || entry.activeOutfitId;
-  const activeOutfit = targetOutfitId ? entry.outfits?.[targetOutfitId] : undefined;
+  const activeVariant = resolveActiveVariantForAgeEntry(entry, preferredAppearanceId);
+  const effectiveExpressions = activeVariant?.expressions || entry.expressions;
+  const effectiveDefaultExpr = activeVariant?.defaultExpression || entry.defaultExpression;
+  const effectiveOutfitsMap = activeVariant?.outfits || entry.outfits || {};
+  const outfitsList = Object.values(effectiveOutfitsMap);
+  const targetOutfitId =
+    requestedOutfitId || activeVariant?.activeOutfitId || entry.activeOutfitId;
+  const activeOutfit = targetOutfitId ? effectiveOutfitsMap[targetOutfitId] : undefined;
 
   if (activeOutfit) {
     const pickedOutfitExpr = pickExpressionFromMap(
@@ -200,16 +537,19 @@ function resolveFromAgeEntry(
         expressionUsed: pickedOutfitExpr.slug,
         outfitUsed: activeOutfit.id,
         displayAppearanceAge: entry.age,
+        displayAppearanceVariantId: activeVariant?.id || null,
         targetCurrentAge,
-        availableExpressionsForActiveAge: Object.keys(activeOutfit.expressions),
+        availableExpressionsForActiveAge: Object.keys(activeOutfit.expressions).filter((k) =>
+          Boolean(activeOutfit.expressions[k]?.blobId)
+        ),
         availableOutfitsForActiveAge: outfitsList,
       };
     }
   }
 
   const pickedBase = pickExpressionFromMap(
-    entry.expressions,
-    entry.defaultExpression,
+    effectiveExpressions,
+    effectiveDefaultExpr,
     requestedExpression
   );
   if (pickedBase.expr?.blobId) {
@@ -218,13 +558,16 @@ function resolveFromAgeEntry(
       imageBlobId: pickedBase.expr.blobId,
       expressionUsed: pickedBase.slug,
       displayAppearanceAge: entry.age,
+      displayAppearanceVariantId: activeVariant?.id || null,
       targetCurrentAge,
-      availableExpressionsForActiveAge: Object.keys(entry.expressions),
+      availableExpressionsForActiveAge: Object.keys(effectiveExpressions || {}).filter((k) =>
+        Boolean(effectiveExpressions?.[k]?.blobId)
+      ),
       availableOutfitsForActiveAge: outfitsList,
     };
   }
 
-  // Fallback to first populated outfit within the SAME age entry if base expressions map is empty
+  // Fallback to first populated outfit within the SAME variant/age entry if base expressions map is empty
   for (const outfit of outfitsList) {
     const picked = pickExpressionFromMap(
       outfit.expressions,
@@ -238,8 +581,11 @@ function resolveFromAgeEntry(
         expressionUsed: picked.slug,
         outfitUsed: outfit.id,
         displayAppearanceAge: entry.age,
+        displayAppearanceVariantId: activeVariant?.id || null,
         targetCurrentAge,
-        availableExpressionsForActiveAge: Object.keys(outfit.expressions),
+        availableExpressionsForActiveAge: Object.keys(outfit.expressions).filter((k) =>
+          Boolean(outfit.expressions[k]?.blobId)
+        ),
         availableOutfitsForActiveAge: outfitsList,
       };
     }
@@ -253,16 +599,22 @@ function resolveFromAgeEntry(
  */
 export function findPreviousAppearanceEntry(
   char: CharacterAsset,
-  maxAge?: number
+  maxAge?: number,
+  explicitCurrentAppearanceAge?: number | null
 ): AgeAppearanceEntry | null {
   if (!char.ageAppearances) return null;
 
+  const activeAppearanceAge =
+    explicitCurrentAppearanceAge !== undefined
+      ? explicitCurrentAppearanceAge
+      : char.currentAppearanceAge;
+
   if (
-    char.currentAppearanceAge !== undefined &&
-    char.currentAppearanceAge !== null &&
-    hasEntrySprites(char.ageAppearances[String(char.currentAppearanceAge)])
+    activeAppearanceAge !== undefined &&
+    activeAppearanceAge !== null &&
+    hasEntrySprites(char.ageAppearances[String(activeAppearanceAge)])
   ) {
-    return char.ageAppearances[String(char.currentAppearanceAge)];
+    return char.ageAppearances[String(activeAppearanceAge)];
   }
 
   const sortedAges = getSortedAppearanceAges(char).filter((age) =>
@@ -281,20 +633,28 @@ export function findPreviousAppearanceEntry(
 }
 
 /**
- * Deterministic sprite resolver used by StageRenderer, SceneEditor, CharacterLibrary preview, and tests.
+ * Deterministic book-aware sprite resolver used by StageRenderer, SceneEditor, StoryStageDirector,
+ * AiOrchestrator, CharacterLibrary preview, and tests.
+ *
  * Rules enforced:
- *  - Unaged character (currentAge unspecified & legacy age empty/non-numeric): renders base expressions cleanly.
- *  - Aged character: checks ageAppearances[currentAge].
- *    - If present with sprites: renders ONLY from that age (expression fallback stays strictly within that age).
- *    - If missing for currentAge:
- *      - 'keep_previous' decision/policy -> renders from currentAppearanceAge / previous age entry (never fails).
- *      - 'require_new' (default) / 'ask' / 'decide_later' -> returns status: 'silhouette'.
- *  - Never substitutes another character's sprite or another age's expression/outfit.
+ *  - When `context.book` or `context.bookAgeState` is provided, reads character age & selected
+ *    appearance/outfit strictly from that book's isolated state (`book.characterAgeStates`).
+ *  - Unaged character (currentAge unspecified & not ambiguous): renders base expressions cleanly.
+ *  - Ambiguous legacy shared character across books without book state: renders neutral silhouette
+ *    with reason `'ambiguous_review'` instead of guessing another book's age.
+ *  - Aged character: checks `ageAppearances[bookCurrentAge]`.
+ *    - If present with sprites: renders ONLY from that age (+ selected/default variant & outfit).
+ *      Expression fallback stays strictly within that age appearance.
+ *    - If missing for bookCurrentAge:
+ *      - Never automatically falls back to another age's sprite!
+ *      - Only uses previous age sprite when explicitly confirmed via `'keep_previous'` decision/policy.
+ *      - Otherwise returns `status: 'silhouette'`.
  */
 export function resolveCharacterSpriteForStage(
   char: CharacterAsset | null | undefined,
   requestedExpression?: string,
-  requestedOutfitId?: string
+  requestedOutfitId?: string,
+  context?: SpriteResolutionContext
 ): ResolvedCharacterSprite {
   if (!char) {
     return {
@@ -302,6 +662,7 @@ export function resolveCharacterSpriteForStage(
       imageBlobId: null,
       expressionUsed: null,
       displayAppearanceAge: null,
+      displayAppearanceVariantId: null,
       targetCurrentAge: null,
       availableExpressionsForActiveAge: [],
       availableOutfitsForActiveAge: [],
@@ -309,21 +670,57 @@ export function resolveCharacterSpriteForStage(
     };
   }
 
-  const targetAge =
-    typeof char.currentAge === 'number' ? char.currentAge : parseNumericAge(char.age) ?? null;
+  const bookState: ResolvedBookCharacterAgeState = context?.bookAgeState
+    ? {
+        characterId: char.id,
+        currentAge: context.bookAgeState.currentAge,
+        ageStatus:
+          context.bookAgeState.ageStatus ||
+          (context.bookAgeState.currentAge !== undefined ? 'known' : 'unspecified'),
+        activeAppearanceId: context.bookAgeState.activeAppearanceId,
+        activeOutfitId: context.bookAgeState.activeOutfitId,
+        currentAppearanceAge: context.bookAgeState.currentAppearanceAge,
+        pendingAppearanceAge: context.bookAgeState.pendingAppearanceAge,
+        pendingAppearanceStatus: context.bookAgeState.pendingAppearanceStatus || 'none',
+        ageProgressionPolicy:
+          context.bookAgeState.ageProgressionPolicy || char.ageProgressionPolicy || 'require_new',
+        detectedAgeSuggestion: context.bookAgeState.detectedAgeSuggestion,
+        source: 'book_state',
+      }
+    : getBookCharacterAgeState(context?.book, char, context?.allBooks);
 
-  // Case 1: Character without a known numeric age -> seamless backward-compatible rendering
+  // Ambiguous shared character without book age confirmation -> silhouette review
+  if (bookState.ageStatus === 'ambiguous_review') {
+    return {
+      status: 'silhouette',
+      imageBlobId: null,
+      expressionUsed: null,
+      displayAppearanceAge: null,
+      displayAppearanceVariantId: null,
+      targetCurrentAge: null,
+      availableExpressionsForActiveAge: [],
+      availableOutfitsForActiveAge: [],
+      reason: 'ambiguous_review',
+    };
+  }
+
+  const targetAge = typeof bookState.currentAge === 'number' ? bookState.currentAge : null;
+  const effectiveOutfitId = requestedOutfitId || bookState.activeOutfitId;
+  const effectiveAppearanceId = context?.appearanceId || bookState.activeAppearanceId;
+
+  // Case 1: Character without a known numeric age in this book -> seamless unaged rendering
   if (targetAge === null) {
     if (
-      char.currentAppearanceAge !== undefined &&
-      char.currentAppearanceAge !== null &&
-      char.ageAppearances?.[String(char.currentAppearanceAge)]
+      bookState.currentAppearanceAge !== undefined &&
+      bookState.currentAppearanceAge !== null &&
+      char.ageAppearances?.[String(bookState.currentAppearanceAge)]
     ) {
       const fromEntry = resolveFromAgeEntry(
-        char.ageAppearances[String(char.currentAppearanceAge)],
+        char.ageAppearances[String(bookState.currentAppearanceAge)],
         requestedExpression,
-        requestedOutfitId,
-        null
+        effectiveOutfitId,
+        null,
+        effectiveAppearanceId
       );
       if (fromEntry) return fromEntry;
     }
@@ -338,7 +735,8 @@ export function resolveCharacterSpriteForStage(
         status: 'resolved',
         imageBlobId: basePicked.expr.blobId,
         expressionUsed: basePicked.slug,
-        displayAppearanceAge: char.currentAppearanceAge ?? null,
+        displayAppearanceAge: bookState.currentAppearanceAge ?? null,
+        displayAppearanceVariantId: null,
         targetCurrentAge: null,
         availableExpressionsForActiveAge: Object.keys(char.expressions || {}),
         availableOutfitsForActiveAge: [],
@@ -350,6 +748,7 @@ export function resolveCharacterSpriteForStage(
       imageBlobId: null,
       expressionUsed: null,
       displayAppearanceAge: null,
+      displayAppearanceVariantId: null,
       targetCurrentAge: null,
       availableExpressionsForActiveAge: [],
       availableOutfitsForActiveAge: [],
@@ -357,26 +756,32 @@ export function resolveCharacterSpriteForStage(
     };
   }
 
-  // Case 2: Character WITH a known numeric currentAge
+  // Case 2: Character WITH a known numeric age in this book
   const ageEntry = char.ageAppearances?.[String(targetAge)];
   if (hasEntrySprites(ageEntry)) {
-    const resolved = resolveFromAgeEntry(ageEntry!, requestedExpression, requestedOutfitId, targetAge);
+    const resolved = resolveFromAgeEntry(
+      ageEntry!,
+      requestedExpression,
+      effectiveOutfitId,
+      targetAge,
+      effectiveAppearanceId
+    );
     if (resolved) return resolved;
   }
 
   // Backward compatibility ONLY when a legacy character has base expressions, no ageAppearances map yet,
-  // and has not entered a pending/aged-up state (no sprite duplication needed).
+  // and has not entered a pending/aged-up state (never duplicates blobs or crosses ages).
   const hasAnyAgeEntries = getSortedAppearanceAges(char).length > 0;
   const isUnmigratedLegacyBase =
     !hasAnyAgeEntries &&
     Object.keys(char.expressions || {}).length > 0 &&
-    char.pendingAppearanceAge !== targetAge &&
-    char.pendingAppearanceStatus !== 'needs_initialization' &&
-    char.pendingAppearanceStatus !== 'ask_user' &&
-    char.pendingAppearanceStatus !== 'decide_later' &&
-    (char.currentAppearanceAge === undefined ||
-      char.currentAppearanceAge === null ||
-      char.currentAppearanceAge === targetAge);
+    bookState.pendingAppearanceAge !== targetAge &&
+    bookState.pendingAppearanceStatus !== 'needs_initialization' &&
+    bookState.pendingAppearanceStatus !== 'ask_user' &&
+    bookState.pendingAppearanceStatus !== 'decide_later' &&
+    (bookState.currentAppearanceAge === undefined ||
+      bookState.currentAppearanceAge === null ||
+      bookState.currentAppearanceAge === targetAge);
 
   if (isUnmigratedLegacyBase) {
     const basePicked = pickExpressionFromMap(
@@ -390,6 +795,7 @@ export function resolveCharacterSpriteForStage(
         imageBlobId: basePicked.expr.blobId,
         expressionUsed: basePicked.slug,
         displayAppearanceAge: targetAge,
+        displayAppearanceVariantId: null,
         targetCurrentAge: targetAge,
         availableExpressionsForActiveAge: Object.keys(char.expressions || {}),
         availableOutfitsForActiveAge: [],
@@ -397,9 +803,9 @@ export function resolveCharacterSpriteForStage(
     }
   }
 
-  // No sprite initialized specifically for targetAge -> evaluate policy / resolution decision
-  const policy: AgeProgressionPolicy = char.ageProgressionPolicy || 'require_new';
-  const pendingStatus = char.pendingAppearanceStatus;
+  // No sprite initialized specifically for targetAge -> evaluate policy / explicit user decision
+  const policy: AgeProgressionPolicy = bookState.ageProgressionPolicy || 'require_new';
+  const pendingStatus = bookState.pendingAppearanceStatus;
   const shouldKeepPrevious =
     pendingStatus === 'keep_previous' ||
     (policy === 'keep_previous' &&
@@ -408,18 +814,22 @@ export function resolveCharacterSpriteForStage(
       pendingStatus !== 'ask_user');
 
   if (shouldKeepPrevious) {
-    const prevEntry = findPreviousAppearanceEntry(char, targetAge);
+    const prevEntry = findPreviousAppearanceEntry(
+      char,
+      targetAge,
+      bookState.currentAppearanceAge
+    );
     if (prevEntry) {
       const resolvedPrev = resolveFromAgeEntry(
         prevEntry,
         requestedExpression,
-        requestedOutfitId,
-        targetAge
+        effectiveOutfitId,
+        targetAge,
+        effectiveAppearanceId
       );
       if (resolvedPrev) return resolvedPrev;
     }
 
-    // Legacy base fallback if user chose keep_previous on a legacy-seeded character
     const basePicked = pickExpressionFromMap(
       char.expressions,
       char.defaultExpression,
@@ -430,7 +840,8 @@ export function resolveCharacterSpriteForStage(
         status: 'resolved',
         imageBlobId: basePicked.expr.blobId,
         expressionUsed: basePicked.slug,
-        displayAppearanceAge: char.currentAppearanceAge ?? null,
+        displayAppearanceAge: bookState.currentAppearanceAge ?? null,
+        displayAppearanceVariantId: null,
         targetCurrentAge: targetAge,
         availableExpressionsForActiveAge: Object.keys(char.expressions || {}),
         availableOutfitsForActiveAge: [],
@@ -451,7 +862,8 @@ export function resolveCharacterSpriteForStage(
     status: 'silhouette',
     imageBlobId: null,
     expressionUsed: null,
-    displayAppearanceAge: char.currentAppearanceAge ?? null,
+    displayAppearanceAge: bookState.currentAppearanceAge ?? null,
+    displayAppearanceVariantId: null,
     targetCurrentAge: targetAge,
     availableExpressionsForActiveAge: [],
     availableOutfitsForActiveAge: [],
@@ -486,12 +898,25 @@ export function ensureBaseSpritesLinkedToAge(
   }
 
   const now = Date.now();
+  const defExpr = char.defaultExpression || Object.keys(char.expressions)[0] || 'neutral';
+  const defaultVariant: AgeAppearanceVariant = {
+    id: 'default',
+    name: `Default (Age ${age})`,
+    appearanceDescription: char.appearance,
+    expressions: { ...char.expressions },
+    defaultExpression: defExpr,
+    createdAt: char.createdAt || now,
+    updatedAt: now,
+  };
+
   const nextEntry: AgeAppearanceEntry = {
     age,
     label: `Age ${age}`,
     appearanceDescription: char.appearance,
     expressions: { ...char.expressions },
-    defaultExpression: char.defaultExpression || Object.keys(char.expressions)[0] || 'neutral',
+    defaultExpression: defExpr,
+    defaultVariantId: 'default',
+    variants: { default: defaultVariant },
     createdAt: char.createdAt || now,
     updatedAt: now,
   };
@@ -512,19 +937,22 @@ export function ensureBaseSpritesLinkedToAge(
  */
 function buildHistorySnapshot(
   char: CharacterAsset,
-  reason: AgeAppearanceHistoryEntry['reason']
+  reason: AgeAppearanceHistoryEntry['reason'],
+  explicitSourceAge?: number | null
 ): AgeAppearanceHistoryEntry | null {
   const sourceAge =
-    char.currentAppearanceAge ??
-    char.currentAge ??
-    parseNumericAge(char.age) ??
-    null;
+    explicitSourceAge !== undefined
+      ? explicitSourceAge
+      : char.currentAppearanceAge ??
+        char.currentAge ??
+        parseNumericAge(char.age) ??
+        null;
 
   const entry =
     sourceAge !== null ? char.ageAppearances?.[String(sourceAge)] : undefined;
 
   const exprs = hasEntrySprites(entry)
-    ? { ...entry!.expressions }
+    ? { ...(resolveActiveVariantForAgeEntry(entry)?.expressions || entry!.expressions) }
     : Object.keys(char.expressions || {}).length > 0
     ? { ...char.expressions }
     : null;
@@ -572,8 +1000,75 @@ function appendHistorySafely(
 }
 
 /**
+ * Computes a BookCharacterAgeState transition for a single book without mutating other books
+ * or deleting old age sprites.
+ */
+export function computeNextBookCharacterAgeState(
+  book: BookRecord,
+  char: CharacterAsset,
+  newAgeRaw: number,
+  options?: { policyOverride?: AgeProgressionPolicy; preserveBookAppearanceId?: boolean },
+  allBooks?: BookRecord[]
+): BookCharacterAgeState {
+  const newAge = Math.max(0, Math.floor(newAgeRaw));
+  const currentState = getBookCharacterAgeState(book, char, allBooks);
+  const previousAge = currentState.currentAge;
+  const now = Date.now();
+  const policy: AgeProgressionPolicy =
+    options?.policyOverride || currentState.ageProgressionPolicy || 'require_new';
+
+  const targetEntry = char.ageAppearances?.[String(newAge)];
+  const hasNewAgeSprite = hasEntrySprites(targetEntry);
+
+  if (hasNewAgeSprite && targetEntry) {
+    const defaultVariant = resolveActiveVariantForAgeEntry(targetEntry);
+    return {
+      characterId: char.id,
+      currentAge: newAge,
+      ageStatus: 'known',
+      activeAppearanceId:
+        options?.preserveBookAppearanceId && previousAge === newAge
+          ? currentState.activeAppearanceId || defaultVariant?.id || targetEntry.defaultVariantId || 'default'
+          : defaultVariant?.id || targetEntry.defaultVariantId || 'default',
+      activeOutfitId:
+        previousAge === newAge ? currentState.activeOutfitId : targetEntry.activeOutfitId,
+      currentAppearanceAge: newAge,
+      pendingAppearanceAge: undefined,
+      pendingAppearanceStatus: 'none',
+      ageProgressionPolicy: policy,
+      updatedAt: now,
+    };
+  }
+
+  // No sprite for newAge in character library
+  const preservedAppearanceAge =
+    currentState.currentAppearanceAge ??
+    findPreviousAppearanceEntry(char, previousAge, currentState.currentAppearanceAge)?.age ??
+    previousAge;
+
+  let nextPendingStatus: AgePendingResolutionStatus = 'needs_initialization';
+  if (policy === 'keep_previous') {
+    nextPendingStatus = 'keep_previous';
+  } else if (policy === 'ask') {
+    nextPendingStatus = 'ask_user';
+  }
+
+  return {
+    characterId: char.id,
+    currentAge: newAge,
+    ageStatus: 'known',
+    currentAppearanceAge: preservedAppearanceAge,
+    pendingAppearanceAge: newAge,
+    pendingAppearanceStatus: nextPendingStatus,
+    ageProgressionPolicy: policy,
+    updatedAt: now,
+  };
+}
+
+/**
  * Transitions a character to a new chronological age without deleting old sprites.
- * Stores currentAge separately from currentAppearanceAge when no sprite exists for newAge.
+ * Used directly for single/book-private CharacterAsset mutations and backward-compatible unit calls.
+ * For book-isolated age changes, prefer `setBookCharacterAge`!
  */
 export function advanceCharacterAge(
   char: CharacterAsset,
@@ -584,8 +1079,6 @@ export function advanceCharacterAge(
   const previousCurrentAge =
     typeof char.currentAge === 'number' ? char.currentAge : parseNumericAge(char.age);
 
-  // If transitioning from a legacy age with base sprites not yet indexed under previousCurrentAge,
-  // link them cleanly first (zero blob duplication) so previous appearance stays intact!
   let working = char;
   if (
     previousCurrentAge !== undefined &&
@@ -596,7 +1089,6 @@ export function advanceCharacterAge(
     working = ensureBaseSpritesLinkedToAge(working, previousCurrentAge);
   }
 
-  // No-op if age didn't actually change and status is already consistent
   if (previousCurrentAge === newAge && working.currentAge === newAge) {
     return working;
   }
@@ -605,7 +1097,6 @@ export function advanceCharacterAge(
   const policy: AgeProgressionPolicy =
     options?.policyOverride || working.ageProgressionPolicy || 'require_new';
 
-  // Archive the previous active appearance in history (never removes blobs or old ageAppearances!)
   const snapshot = buildHistorySnapshot(working, 'aged_up');
   const nextHistory = appendHistorySafely(working.appearanceHistory, snapshot);
 
@@ -613,6 +1104,9 @@ export function advanceCharacterAge(
   const hasNewAgeSprite = hasEntrySprites(targetEntry);
 
   if (hasNewAgeSprite && targetEntry) {
+    const activeVar = resolveActiveVariantForAgeEntry(targetEntry);
+    const exprs = activeVar?.expressions || targetEntry.expressions;
+    const defExpr = activeVar?.defaultExpression || targetEntry.defaultExpression;
     return {
       ...working,
       currentAge: newAge,
@@ -622,13 +1116,12 @@ export function advanceCharacterAge(
       pendingAppearanceStatus: 'none',
       ageProgressionPolicy: working.ageProgressionPolicy || policy,
       appearanceHistory: nextHistory,
-      expressions: { ...targetEntry.expressions },
-      defaultExpression: targetEntry.defaultExpression,
+      expressions: { ...exprs },
+      defaultExpression: defExpr,
       updatedAt: now,
     };
   }
 
-  // No sprite yet for newAge: keep currentAppearanceAge separate from currentAge!
   const preservedAppearanceAge =
     working.currentAppearanceAge ??
     findPreviousAppearanceEntry(working, previousCurrentAge)?.age ??
@@ -655,6 +1148,167 @@ export function advanceCharacterAge(
 }
 
 /**
+ * Sets or updates a character's age strictly within `book` without altering other books.
+ * Shared characters keep their identity & ageAppearances map shared while storing currentAge strictly on `book.characterAgeStates`.
+ */
+export async function setBookCharacterAge(
+  book: BookRecord,
+  char: CharacterAsset,
+  newAgeRaw: number,
+  repo: IAssetRepository = assetRepository,
+  options?: { policyOverride?: AgeProgressionPolicy }
+): Promise<{ book: BookRecord; character: CharacterAsset; state: BookCharacterAgeState }> {
+  const newAge = Math.max(0, Math.floor(newAgeRaw));
+  const allBooks = await repo.getBooks();
+  const prevBookState = getBookCharacterAgeState(book, char, allBooks);
+  const previousAge = prevBookState.currentAge;
+
+  // Preserve unlinked base sprites on prior age if migrating from unaged legacy
+  let updatedChar = char;
+  if (
+    previousAge !== undefined &&
+    previousAge !== newAge &&
+    getSortedAppearanceAges(updatedChar).length === 0 &&
+    Object.keys(updatedChar.expressions || {}).length > 0
+  ) {
+    updatedChar = ensureBaseSpritesLinkedToAge(updatedChar, previousAge);
+    await repo.saveCharacter(updatedChar);
+  }
+
+  const nextState = computeNextBookCharacterAgeState(
+    book,
+    updatedChar,
+    newAge,
+    options,
+    allBooks
+  );
+
+  // If book-private, also keep CharacterAsset fields in sync
+  if (updatedChar.isShared === false && updatedChar.bookId === book.id) {
+    updatedChar = advanceCharacterAge(updatedChar, newAge, options);
+    await repo.saveCharacter(updatedChar);
+  }
+
+  const stateKey = getStorageAgeStateKey(book, updatedChar);
+  const now = Date.now();
+  const updatedBook: BookRecord = {
+    ...book,
+    characterAgeStates: {
+      ...(book.characterAgeStates || {}),
+      [stateKey]: nextState,
+    },
+    updatedAt: now,
+  };
+  await repo.saveBook(updatedBook);
+
+  return { book: updatedBook, character: updatedChar, state: nextState };
+}
+
+/**
+ * Selects a specific appearance variant and/or outfit for a character in `book` only.
+ */
+export async function selectBookCharacterAppearance(
+  book: BookRecord,
+  char: CharacterAsset,
+  selection: { appearanceId?: string; outfitId?: string },
+  repo: IAssetRepository = assetRepository
+): Promise<{ book: BookRecord; state: BookCharacterAgeState }> {
+  const allBooks = await repo.getBooks();
+  const cur = getBookCharacterAgeState(book, char, allBooks);
+  const now = Date.now();
+  const stateKey = getStorageAgeStateKey(book, char);
+
+  const nextState: BookCharacterAgeState = {
+    characterId: char.id,
+    currentAge: cur.currentAge,
+    ageStatus: cur.ageStatus,
+    activeAppearanceId:
+      selection.appearanceId !== undefined ? selection.appearanceId : cur.activeAppearanceId,
+    activeOutfitId:
+      selection.outfitId !== undefined
+        ? selection.outfitId || undefined
+        : cur.activeOutfitId,
+    currentAppearanceAge: cur.currentAge ?? cur.currentAppearanceAge,
+    pendingAppearanceAge: cur.pendingAppearanceAge,
+    pendingAppearanceStatus: cur.pendingAppearanceStatus,
+    ageProgressionPolicy: cur.ageProgressionPolicy,
+    detectedAgeSuggestion: cur.detectedAgeSuggestion,
+    updatedAt: now,
+  };
+
+  const updatedBook: BookRecord = {
+    ...book,
+    characterAgeStates: {
+      ...(book.characterAgeStates || {}),
+      [stateKey]: nextState,
+    },
+    updatedAt: now,
+  };
+  await repo.saveBook(updatedBook);
+  return { book: updatedBook, state: nextState };
+}
+
+/**
+ * Updates a character's age progression policy strictly for `book` (and private char if applicable).
+ */
+export async function updateBookCharacterAgePolicy(
+  book: BookRecord,
+  char: CharacterAsset,
+  policy: AgeProgressionPolicy,
+  repo: IAssetRepository = assetRepository
+): Promise<{ book: BookRecord; character: CharacterAsset; state: BookCharacterAgeState }> {
+  const allBooks = await repo.getBooks();
+  const cur = getBookCharacterAgeState(book, char, allBooks);
+  const now = Date.now();
+  const stateKey = getStorageAgeStateKey(book, char);
+
+  const nextPendingStatus: AgePendingResolutionStatus =
+    cur.pendingAppearanceAge !== undefined
+      ? policy === 'keep_previous'
+        ? 'keep_previous'
+        : policy === 'ask'
+        ? 'ask_user'
+        : 'needs_initialization'
+      : cur.pendingAppearanceStatus;
+
+  const nextState: BookCharacterAgeState = {
+    characterId: char.id,
+    currentAge: cur.currentAge,
+    ageStatus: cur.ageStatus,
+    activeAppearanceId: cur.activeAppearanceId,
+    activeOutfitId: cur.activeOutfitId,
+    currentAppearanceAge: cur.currentAppearanceAge,
+    pendingAppearanceAge: cur.pendingAppearanceAge,
+    pendingAppearanceStatus: nextPendingStatus,
+    ageProgressionPolicy: policy,
+    detectedAgeSuggestion: cur.detectedAgeSuggestion,
+    updatedAt: now,
+  };
+
+  let updatedChar = char;
+  if (char.isShared === false && char.bookId === book.id) {
+    updatedChar = {
+      ...char,
+      ageProgressionPolicy: policy,
+      pendingAppearanceStatus: nextPendingStatus,
+      updatedAt: now,
+    };
+    await repo.saveCharacter(updatedChar);
+  }
+
+  const updatedBook: BookRecord = {
+    ...book,
+    characterAgeStates: {
+      ...(book.characterAgeStates || {}),
+      [stateKey]: nextState,
+    },
+    updatedAt: now,
+  };
+  await repo.saveBook(updatedBook);
+  return { book: updatedBook, character: updatedChar, state: nextState };
+}
+
+/**
  * Resolves a pending age appearance prompt (e.g. "Keep Previous Appearance" or "Decide Later").
  */
 export function applyCharacterAgePolicyDecision(
@@ -674,28 +1328,90 @@ export function applyCharacterAgePolicyDecision(
 }
 
 /**
- * Checks whether a character should surface an age appearance notification in Story Play or Character Studio.
+ * Book-isolated version of `applyCharacterAgePolicyDecision`.
  */
-export function hasPendingAgeAppearanceNotification(char: CharacterAsset): boolean {
-  const targetAge =
-    typeof char.currentAge === 'number' ? char.currentAge : parseNumericAge(char.age);
+export async function applyBookCharacterAgePolicyDecision(
+  book: BookRecord,
+  char: CharacterAsset,
+  decision: 'keep_previous' | 'decide_later',
+  repo: IAssetRepository = assetRepository
+): Promise<{ book: BookRecord; character: CharacterAsset; state: BookCharacterAgeState }> {
+  const allBooks = await repo.getBooks();
+  const cur = getBookCharacterAgeState(book, char, allBooks);
+  const prevEntry = findPreviousAppearanceEntry(char, cur.currentAge, cur.currentAppearanceAge);
+  const nextAppearanceAge = cur.currentAppearanceAge ?? prevEntry?.age;
+  const now = Date.now();
+  const stateKey = getStorageAgeStateKey(book, char);
+
+  const nextState: BookCharacterAgeState = {
+    characterId: char.id,
+    currentAge: cur.currentAge,
+    ageStatus: cur.ageStatus,
+    activeAppearanceId: cur.activeAppearanceId,
+    activeOutfitId: cur.activeOutfitId,
+    currentAppearanceAge: nextAppearanceAge,
+    pendingAppearanceAge: cur.currentAge ?? cur.pendingAppearanceAge,
+    pendingAppearanceStatus: decision,
+    ageProgressionPolicy: cur.ageProgressionPolicy,
+    detectedAgeSuggestion: cur.detectedAgeSuggestion,
+    updatedAt: now,
+  };
+
+  let updatedChar = char;
+  if (char.isShared === false && char.bookId === book.id) {
+    updatedChar = applyCharacterAgePolicyDecision(char, decision);
+    await repo.saveCharacter(updatedChar);
+  }
+
+  const updatedBook: BookRecord = {
+    ...book,
+    characterAgeStates: {
+      ...(book.characterAgeStates || {}),
+      [stateKey]: nextState,
+    },
+    updatedAt: now,
+  };
+  await repo.saveBook(updatedBook);
+  return { book: updatedBook, character: updatedChar, state: nextState };
+}
+
+/**
+ * Checks whether a character should surface an age appearance notification in Story Play or Character Studio.
+ * Respects active book's isolated age state when `book` is supplied.
+ */
+export function hasPendingAgeAppearanceNotification(
+  char: CharacterAsset,
+  book?: BookRecord | null,
+  allBooks?: BookRecord[]
+): boolean {
+  const state = book
+    ? getBookCharacterAgeState(book, char, allBooks)
+    : getBookCharacterAgeState(null, char);
+
+  if (state.ageStatus === 'ambiguous_review') return true;
+
+  const targetAge = state.currentAge;
   if (targetAge === undefined) return false;
   if (hasEntrySprites(char.ageAppearances?.[String(targetAge)])) return false;
-  if (char.pendingAppearanceStatus === 'keep_previous') return false;
-  if (char.pendingAppearanceStatus === 'decide_later') return false;
+  if (state.pendingAppearanceStatus === 'keep_previous') return false;
+  if (state.pendingAppearanceStatus === 'decide_later') return false;
   if (
-    char.pendingAppearanceStatus === 'needs_initialization' ||
-    char.pendingAppearanceStatus === 'ask_user'
+    state.pendingAppearanceStatus === 'needs_initialization' ||
+    state.pendingAppearanceStatus === 'ask_user'
   ) {
     return true;
   }
-  const policy = char.ageProgressionPolicy || 'require_new';
+  const policy = state.ageProgressionPolicy || 'require_new';
   if (
     policy !== 'keep_previous' &&
-    char.currentAppearanceAge !== undefined &&
-    char.currentAppearanceAge !== null &&
-    char.currentAppearanceAge !== targetAge
+    state.currentAppearanceAge !== undefined &&
+    state.currentAppearanceAge !== null &&
+    state.currentAppearanceAge !== targetAge
   ) {
+    return true;
+  }
+  // Also notify when book sets an explicit age that has no appearance entry while other ages exist
+  if (policy !== 'keep_previous' && getSortedAppearanceAges(char).length > 0) {
     return true;
   }
   return false;
@@ -716,10 +1432,18 @@ export function getCharacterPossessivePronoun(char: CharacterAsset): 'His' | 'He
   if (hasShe && !hasHe) return 'Her';
 
   const firstName = char.name.trim().split(/\s+/)[0]?.toLowerCase() || '';
-  if (['draco', 'harry', 'ron', 'ronald', 'neville', 'severus', 'albus', 'lucius', 'sirius', 'remus', 'james', 'cedric', 'tom'].includes(firstName)) {
+  if (
+    ['draco', 'harry', 'ron', 'ronald', 'neville', 'severus', 'albus', 'lucius', 'sirius', 'remus', 'james', 'cedric', 'tom'].includes(
+      firstName
+    )
+  ) {
     return 'His';
   }
-  if (['hermione', 'ginny', 'luna', 'cho', 'minerva', 'bellatrix', 'lily', 'molly', 'fleur'].includes(firstName)) {
+  if (
+    ['hermione', 'ginny', 'luna', 'cho', 'minerva', 'bellatrix', 'lily', 'molly', 'fleur', 'fiona'].includes(
+      firstName
+    )
+  ) {
     return 'Her';
   }
   return 'Their';
@@ -727,10 +1451,22 @@ export function getCharacterPossessivePronoun(char: CharacterAsset): 'His' | 'He
 
 /**
  * Formats the exact non-disruptive age notification message for Story Play.
- * Example: "Draco Malfoy has aged to 12. His new appearance has not been initialized."
+ * Book-aware when `book` is passed.
  */
-export function formatAgeAppearanceNotification(char: CharacterAsset): string {
-  const age = char.pendingAppearanceAge ?? char.currentAge ?? '?';
+export function formatAgeAppearanceNotification(
+  char: CharacterAsset,
+  book?: BookRecord | null,
+  allBooks?: BookRecord[]
+): string {
+  const state = book
+    ? getBookCharacterAgeState(book, char, allBooks)
+    : getBookCharacterAgeState(null, char);
+
+  if (state.ageStatus === 'ambiguous_review') {
+    return `${char.name} has multiple ages across books. Confirm ${getCharacterPossessivePronoun(char).toLowerCase()} age for "${book?.title || 'this book'}".`;
+  }
+
+  const age = state.pendingAppearanceAge ?? state.currentAge ?? '?';
   const pronoun = getCharacterPossessivePronoun(char);
   return `${char.name} has aged to ${age}. ${pronoun} new appearance has not been initialized.`;
 }
@@ -758,11 +1494,17 @@ export interface SaveAgeAppearanceParams {
   }[];
   activeOutfitId?: string;
   makeActive?: boolean;
+  // Multi-appearance per age & book-isolation options
+  variantId?: string;
+  variantName?: string;
+  setAsDefaultForAge?: boolean;
+  bookId?: string;
 }
 
 /**
- * Registers or updates sprites/outfits for a specific character age, saving blobs cleanly,
- * archiving overwritten appearances if needed, and updating active appearance pointers.
+ * Registers or updates sprites/outfits for a specific character age (and optional appearance variant),
+ * saving blobs cleanly, archiving overwritten appearances if needed, and updating book-isolated state
+ * when `bookId` is supplied without overwriting other books' ages.
  */
 export async function saveCharacterAgeAppearance(
   characterId: string,
@@ -779,10 +1521,20 @@ export async function saveCharacterAgeAppearance(
   const ageKey = String(targetAge);
   let working: CharacterAsset = { ...existing };
 
-  // If character had legacy base sprites and a prior age with no ageAppearances entry yet,
-  // link prior base sprites to that prior age so nothing is lost when adding a new age!
-  const priorAge =
-    typeof working.currentAge === 'number' ? working.currentAge : parseNumericAge(working.age);
+  // Check if any book is explicitly scoped
+  const targetBook = params.bookId ? await repo.getBook(params.bookId) : null;
+  const allBooks = params.bookId ? await repo.getBooks() : [];
+  const otherBooksUsingSharedChar =
+    existing.isShared !== false &&
+    allBooks.filter((b) => b.id !== params.bookId && doesBookReferenceOrAccessCharacter(b, existing)).length > 0;
+
+  // Link legacy base sprites to prior age if needed so nothing is lost when adding a new age
+  const priorAge = targetBook
+    ? getBookCharacterAgeState(targetBook, working, allBooks).currentAge
+    : typeof working.currentAge === 'number'
+    ? working.currentAge
+    : parseNumericAge(working.age);
+
   if (
     priorAge !== undefined &&
     priorAge !== targetAge &&
@@ -793,8 +1545,44 @@ export async function saveCharacterAgeAppearance(
   }
 
   const existingEntry = working.ageAppearances?.[ageKey];
+
+  // Ensure legacy entry expressions/outfits are represented in variants map before updating a variant
+  const normalizedVariants: Record<string, AgeAppearanceVariant> = {
+    ...(existingEntry?.variants || {}),
+  };
+  if (
+    existingEntry &&
+    Object.keys(normalizedVariants).length === 0 &&
+    hasEntrySprites(existingEntry)
+  ) {
+    const legacyDefId = existingEntry.defaultVariantId || 'default';
+    normalizedVariants[legacyDefId] = {
+      id: legacyDefId,
+      name: existingEntry.label || `Default (Age ${targetAge})`,
+      appearanceDescription: existingEntry.appearanceDescription,
+      expressions: { ...(existingEntry.expressions || {}) },
+      defaultExpression:
+        existingEntry.defaultExpression || Object.keys(existingEntry.expressions || {})[0] || 'neutral',
+      outfits: existingEntry.outfits ? { ...existingEntry.outfits } : undefined,
+      activeOutfitId: existingEntry.activeOutfitId,
+      createdAt: existingEntry.createdAt || now,
+      updatedAt: existingEntry.updatedAt || now,
+    };
+  }
+
+  const requestedVariantId = params.variantId
+    ? normalizeAgeKeySlug(params.variantId) || 'default'
+    : existingEntry?.defaultVariantId || 'default';
+  const existingVariant = normalizedVariants[requestedVariantId];
+
+  const baseExprSource =
+    existingVariant?.expressions ||
+    (requestedVariantId === (existingEntry?.defaultVariantId || 'default')
+      ? existingEntry?.expressions
+      : undefined) ||
+    {};
   const mergedExpressions: Record<string, CharacterExpression> = {
-    ...(existingEntry?.expressions || {}),
+    ...baseExprSource,
     ...(params.expressions || {}),
     ...(params.reusedExpressions || {}),
   };
@@ -802,7 +1590,8 @@ export async function saveCharacterAgeAppearance(
   if (params.newSpriteUploads?.length) {
     for (const upload of params.newSpriteUploads) {
       const cleanSlug = upload.slug.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'neutral';
-      const blobId = `char_${characterId}_age${ageKey}_${cleanSlug}_${now}_${Math.random().toString(36).slice(2, 6)}`;
+      const variantTag = requestedVariantId !== 'default' ? `_${requestedVariantId}` : '';
+      const blobId = `char_${characterId}_age${ageKey}${variantTag}_${cleanSlug}_${now}_${Math.random().toString(36).slice(2, 6)}`;
       await repo.saveBlob(blobId, upload.blob);
       mergedExpressions[cleanSlug] = {
         expression: cleanSlug,
@@ -814,8 +1603,14 @@ export async function saveCharacterAgeAppearance(
     }
   }
 
+  const baseOutfitSource =
+    existingVariant?.outfits ||
+    (requestedVariantId === (existingEntry?.defaultVariantId || 'default')
+      ? existingEntry?.outfits
+      : undefined) ||
+    {};
   const mergedOutfits: Record<string, AgeOutfitAsset> = {
-    ...(existingEntry?.outfits || {}),
+    ...baseOutfitSource,
     ...(params.outfits || {}),
   };
 
@@ -823,7 +1618,7 @@ export async function saveCharacterAgeAppearance(
     for (const ou of params.newOutfitUploads) {
       const cleanOutfitId = ou.outfitId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'outfit';
       const cleanExprSlug = ou.expressionSlug.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'neutral';
-      const blobId = `char_${characterId}_age${ageKey}_outfit_${cleanOutfitId}_${cleanExprSlug}_${now}_${Math.random().toString(36).slice(2, 6)}`;
+      const blobId = `char_${characterId}_age${ageKey}_${requestedVariantId}_outfit_${cleanOutfitId}_${cleanExprSlug}_${now}_${Math.random().toString(36).slice(2, 6)}`;
       await repo.saveBlob(blobId, ou.blob);
 
       const prevOutfit = mergedOutfits[cleanOutfitId];
@@ -854,28 +1649,54 @@ export async function saveCharacterAgeAppearance(
   const resolvedDefaultExpr =
     params.defaultExpression && mergedExpressions[params.defaultExpression]
       ? params.defaultExpression
+      : existingVariant?.defaultExpression && mergedExpressions[existingVariant.defaultExpression]
+      ? existingVariant.defaultExpression
       : existingEntry?.defaultExpression && mergedExpressions[existingEntry.defaultExpression]
       ? existingEntry.defaultExpression
       : mergedExpressions.neutral
       ? 'neutral'
       : exprKeys[0] || 'neutral';
 
-  const nextEntry: AgeAppearanceEntry = {
-    age: targetAge,
-    label: params.label ?? existingEntry?.label ?? `Age ${targetAge}`,
+  const updatedVariant: AgeAppearanceVariant = {
+    id: requestedVariantId,
+    name:
+      params.variantName?.trim() ||
+      existingVariant?.name ||
+      (requestedVariantId === 'default' ? params.label?.trim() || `Default (Age ${targetAge})` : requestedVariantId),
     appearanceDescription:
       params.appearanceDescription !== undefined
         ? params.appearanceDescription
-        : existingEntry?.appearanceDescription,
+        : existingVariant?.appearanceDescription ?? existingEntry?.appearanceDescription,
     expressions: mergedExpressions,
     defaultExpression: resolvedDefaultExpr,
     outfits: Object.keys(mergedOutfits).length > 0 ? mergedOutfits : undefined,
-    activeOutfitId: params.activeOutfitId ?? existingEntry?.activeOutfitId,
+    activeOutfitId: params.activeOutfitId ?? existingVariant?.activeOutfitId,
+    createdAt: existingVariant?.createdAt || now,
+    updatedAt: now,
+  };
+  normalizedVariants[requestedVariantId] = updatedVariant;
+
+  const nextDefaultVariantId =
+    params.setAsDefaultForAge || !existingEntry?.defaultVariantId
+      ? requestedVariantId
+      : existingEntry.defaultVariantId;
+  const primaryVariant = normalizedVariants[nextDefaultVariantId] || updatedVariant;
+
+  const nextEntry: AgeAppearanceEntry = {
+    age: targetAge,
+    label: params.label ?? existingEntry?.label ?? `Age ${targetAge}`,
+    appearanceDescription: primaryVariant.appearanceDescription ?? existingEntry?.appearanceDescription,
+    expressions: primaryVariant.expressions,
+    defaultExpression: primaryVariant.defaultExpression,
+    outfits: primaryVariant.outfits,
+    activeOutfitId: primaryVariant.activeOutfitId ?? existingEntry?.activeOutfitId,
+    defaultVariantId: nextDefaultVariantId,
+    variants: normalizedVariants,
     createdAt: existingEntry?.createdAt || now,
     updatedAt: now,
   };
 
-  // Archive old appearance in history if current appearance is changing to a different age
+  // Archive old appearance in history if needed
   let nextHistory = working.appearanceHistory ? [...working.appearanceHistory] : [];
   if (
     working.currentAppearanceAge !== undefined &&
@@ -885,58 +1706,80 @@ export async function saveCharacterAgeAppearance(
     const snap = buildHistorySnapshot(working, 'aged_up');
     nextHistory = appendHistorySafely(nextHistory, snap);
   } else if (existingEntry && hasEntrySprites(existingEntry)) {
-    // Archive replaced entry if sprites actually changed
     const snap = buildHistorySnapshot(working, 'replaced');
     nextHistory = appendHistorySafely(nextHistory, snap);
   }
 
-  const shouldActivate =
-    params.makeActive === true ||
-    working.currentAge === undefined ||
-    working.currentAge === null ||
-    working.currentAge === targetAge ||
-    working.pendingAppearanceAge === targetAge;
+  // Determine activation strictly scoped to targetBook if supplied
+  const bookAgeState = targetBook ? getBookCharacterAgeState(targetBook, working, allBooks) : null;
+  const effectiveBookAge = bookAgeState ? bookAgeState.currentAge : working.currentAge;
+  const effectivePendingAge = bookAgeState
+    ? bookAgeState.pendingAppearanceAge
+    : working.pendingAppearanceAge;
 
-  const nextCurrentAge = working.currentAge ?? targetAge;
-  const nextAppearanceAge = shouldActivate
+  const shouldActivateForContext =
+    params.makeActive === true ||
+    effectiveBookAge === undefined ||
+    effectiveBookAge === null ||
+    effectiveBookAge === targetAge ||
+    effectivePendingAge === targetAge;
+
+  // For shared characters across multiple books when a targetBook is explicitly active:
+  // ONLY update global currentAge/expressions when character is book-private OR no bookId conflict exists.
+  const preserveGlobalAgeFields = Boolean(params.bookId && working.isShared !== false && otherBooksUsingSharedChar);
+
+  const nextCurrentAge = preserveGlobalAgeFields
+    ? working.currentAge
+    : working.currentAge ?? targetAge;
+  const nextAppearanceAge = preserveGlobalAgeFields
+    ? working.currentAppearanceAge
+    : shouldActivateForContext
     ? targetAge
     : working.currentAppearanceAge ?? targetAge;
-  const isResolvedForCurrentAge =
-    shouldActivate && nextCurrentAge === nextAppearanceAge;
+  const isResolvedForGlobalAge =
+    !preserveGlobalAgeFields &&
+    shouldActivateForContext &&
+    nextCurrentAge === nextAppearanceAge;
 
-  const activeEntryForTopLevel =
-    nextAppearanceAge === targetAge
-      ? nextEntry
-      : working.ageAppearances?.[String(nextAppearanceAge)];
+  const activeEntryForTopLevel = preserveGlobalAgeFields
+    ? undefined
+    : nextAppearanceAge === targetAge
+    ? nextEntry
+    : working.ageAppearances?.[String(nextAppearanceAge)];
 
   const updatedChar: CharacterAsset = {
     ...working,
-    currentAge: nextCurrentAge,
-    age: String(nextCurrentAge),
-    currentAppearanceAge: nextAppearanceAge,
-    pendingAppearanceAge: isResolvedForCurrentAge
-      ? undefined
-      : nextCurrentAge !== nextAppearanceAge
-      ? nextCurrentAge
-      : working.pendingAppearanceAge,
-    pendingAppearanceStatus: isResolvedForCurrentAge
-      ? 'none'
-      : shouldActivate && nextCurrentAge !== nextAppearanceAge
-      ? 'keep_previous'
-      : working.pendingAppearanceStatus,
+    ...(preserveGlobalAgeFields
+      ? {}
+      : {
+          currentAge: nextCurrentAge,
+          age: nextCurrentAge !== undefined ? String(nextCurrentAge) : working.age,
+          currentAppearanceAge: nextAppearanceAge,
+          pendingAppearanceAge: isResolvedForGlobalAge
+            ? undefined
+            : nextCurrentAge !== nextAppearanceAge
+            ? nextCurrentAge
+            : working.pendingAppearanceAge,
+          pendingAppearanceStatus: isResolvedForGlobalAge
+            ? 'none'
+            : shouldActivateForContext && nextCurrentAge !== nextAppearanceAge
+            ? 'keep_previous'
+            : working.pendingAppearanceStatus,
+          expressions: activeEntryForTopLevel?.expressions
+            ? { ...activeEntryForTopLevel.expressions }
+            : working.expressions,
+          defaultExpression:
+            activeEntryForTopLevel?.defaultExpression || working.defaultExpression,
+          appearance:
+            shouldActivateForContext && nextEntry.appearanceDescription
+              ? nextEntry.appearanceDescription
+              : working.appearance,
+        }),
     ageAppearances: {
       ...(working.ageAppearances || {}),
       [ageKey]: nextEntry,
     },
     appearanceHistory: nextHistory,
-    expressions: activeEntryForTopLevel?.expressions
-      ? { ...activeEntryForTopLevel.expressions }
-      : working.expressions,
-    defaultExpression: activeEntryForTopLevel?.defaultExpression || working.defaultExpression,
-    appearance:
-      shouldActivate && nextEntry.appearanceDescription
-        ? nextEntry.appearanceDescription
-        : working.appearance,
     initializationStatus: hasEntrySprites(nextEntry)
       ? 'initialized'
       : working.initializationStatus,
@@ -944,40 +1787,203 @@ export async function saveCharacterAgeAppearance(
   };
 
   await repo.saveCharacter(updatedChar);
+
+  // If bookId was provided, also update THIS book's characterAgeStates cleanly
+  if (targetBook && shouldActivateForContext) {
+    const stateKey = getStorageAgeStateKey(targetBook, updatedChar);
+    const nextBookCurrentAge =
+      bookAgeState?.currentAge !== undefined && !params.makeActive
+        ? bookAgeState.currentAge
+        : targetAge;
+    const bookResolved = nextBookCurrentAge === targetAge;
+    const nextBookState: BookCharacterAgeState = {
+      characterId: updatedChar.id,
+      currentAge: nextBookCurrentAge,
+      ageStatus: 'known',
+      activeAppearanceId: requestedVariantId,
+      activeOutfitId: params.activeOutfitId ?? bookAgeState?.activeOutfitId,
+      currentAppearanceAge: targetAge,
+      pendingAppearanceAge: bookResolved ? undefined : nextBookCurrentAge,
+      pendingAppearanceStatus: bookResolved ? 'none' : 'keep_previous',
+      ageProgressionPolicy: bookAgeState?.ageProgressionPolicy || updatedChar.ageProgressionPolicy || 'require_new',
+      updatedAt: now,
+    };
+    await repo.saveBook({
+      ...targetBook,
+      characterAgeStates: {
+        ...(targetBook.characterAgeStates || {}),
+        [stateKey]: nextBookState,
+      },
+      updatedAt: now,
+    });
+  }
+
   return updatedChar;
 }
 
 /**
- * Deletes an expression from a specific age entry without disturbing other ages or shared blobs.
+ * Creates or ensures a named appearance variant for a specific age without deleting existing variants.
+ */
+export async function createAgeAppearanceVariant(
+  characterId: string,
+  age: number,
+  variantName: string,
+  options?: {
+    appearanceDescription?: string;
+    setAsDefault?: boolean;
+    bookId?: string;
+  },
+  repo: IAssetRepository = assetRepository
+): Promise<{ character: CharacterAsset; variantId: string }> {
+  const existing = await repo.getCharacter(characterId);
+  if (!existing) {
+    throw new Error(`Character "${characterId}" was not found.`);
+  }
+  const targetAge = Math.max(0, Math.floor(age));
+  const ageKey = String(targetAge);
+  const existingEntry = existing.ageAppearances?.[ageKey];
+  const baseSlug = normalizeAgeKeySlug(variantName) || 'appearance';
+  const existingVariants = existingEntry?.variants || {};
+  let variantId = baseSlug;
+  let counter = 2;
+  while (existingVariants[variantId]) {
+    variantId = `${baseSlug}_${counter}`;
+    counter++;
+  }
+
+  const updated = await saveCharacterAgeAppearance(
+    characterId,
+    {
+      age: targetAge,
+      variantId,
+      variantName: variantName.trim() || `Appearance ${counter}`,
+      appearanceDescription: options?.appearanceDescription,
+      setAsDefaultForAge: Boolean(options?.setAsDefault),
+      makeActive: true,
+      bookId: options?.bookId,
+    },
+    repo
+  );
+  return { character: updated, variantId };
+}
+
+/**
+ * Sets which appearance variant is marked as the default for a given numeric age.
+ */
+export async function setDefaultAppearanceForAge(
+  characterId: string,
+  age: number,
+  variantId: string,
+  repo: IAssetRepository = assetRepository
+): Promise<CharacterAsset> {
+  const existing = await repo.getCharacter(characterId);
+  if (!existing) {
+    throw new Error(`Character "${characterId}" was not found.`);
+  }
+  const ageKey = String(Math.max(0, Math.floor(age)));
+  const entry = existing.ageAppearances?.[ageKey];
+  if (!entry) {
+    throw new Error(`No appearance entry found for Age ${ageKey}.`);
+  }
+
+  const variants = getAppearanceVariantsForAge(entry);
+  const targetVariant = entry.variants?.[variantId] || variants.find((v) => v.id === variantId);
+  if (!targetVariant) {
+    throw new Error(`Appearance variant "${variantId}" was not found for Age ${ageKey}.`);
+  }
+
+  const nextVariantsMap: Record<string, AgeAppearanceVariant> = { ...(entry.variants || {}) };
+  for (const v of variants) {
+    if (!nextVariantsMap[v.id]) {
+      nextVariantsMap[v.id] = v;
+    }
+  }
+
+  const now = Date.now();
+  const nextEntry: AgeAppearanceEntry = {
+    ...entry,
+    defaultVariantId: targetVariant.id,
+    variants: nextVariantsMap,
+    expressions: { ...targetVariant.expressions },
+    defaultExpression: targetVariant.defaultExpression,
+    outfits: targetVariant.outfits ? { ...targetVariant.outfits } : undefined,
+    activeOutfitId: targetVariant.activeOutfitId,
+    appearanceDescription:
+      targetVariant.appearanceDescription ?? entry.appearanceDescription,
+    updatedAt: now,
+  };
+
+  const isTopLevelActive = existing.currentAppearanceAge === Number(ageKey);
+  const updated: CharacterAsset = {
+    ...existing,
+    ageAppearances: {
+      ...(existing.ageAppearances || {}),
+      [ageKey]: nextEntry,
+    },
+    ...(isTopLevelActive
+      ? {
+          expressions: { ...nextEntry.expressions },
+          defaultExpression: nextEntry.defaultExpression,
+        }
+      : {}),
+    updatedAt: now,
+  };
+
+  await repo.saveCharacter(updated);
+  return updated;
+}
+
+/**
+ * Deletes an expression from a specific age entry (and optional variant) without disturbing other ages or shared blobs.
  */
 export async function deleteCharacterAgeExpression(
   characterId: string,
   age: number,
   expressionSlug: string,
-  repo: IAssetRepository = assetRepository
+  repo: IAssetRepository = assetRepository,
+  variantId?: string
 ): Promise<CharacterAsset | null> {
   const char = await repo.getCharacter(characterId);
   if (!char || !char.ageAppearances?.[String(age)]) return char;
 
   const ageKey = String(age);
   const entry = char.ageAppearances[ageKey];
-  const targetExpr = entry.expressions[expressionSlug];
+  const targetVarId = variantId || entry.defaultVariantId || 'default';
+  const variant = entry.variants?.[targetVarId];
+
+  const sourceExprs = variant ? variant.expressions : entry.expressions;
+  const targetExpr = sourceExprs?.[expressionSlug];
   if (!targetExpr) return char;
 
-  const nextExpressions = { ...entry.expressions };
+  const nextExpressions = { ...sourceExprs };
   delete nextExpressions[expressionSlug];
-
   const remainingKeys = Object.keys(nextExpressions);
+  const currentDefault = variant ? variant.defaultExpression : entry.defaultExpression;
   const nextDefault =
-    entry.defaultExpression === expressionSlug
-      ? remainingKeys[0] || 'neutral'
-      : entry.defaultExpression;
+    currentDefault === expressionSlug ? remainingKeys[0] || 'neutral' : currentDefault;
 
+  const now = Date.now();
+  let nextVariants = entry.variants ? { ...entry.variants } : undefined;
+  if (variant && nextVariants) {
+    nextVariants[targetVarId] = {
+      ...variant,
+      expressions: nextExpressions,
+      defaultExpression: nextDefault,
+      updatedAt: now,
+    };
+  }
+
+  const isDefaultVariant = !entry.defaultVariantId || entry.defaultVariantId === targetVarId;
   const nextEntry: AgeAppearanceEntry = {
     ...entry,
-    expressions: nextExpressions,
-    defaultExpression: nextDefault,
-    updatedAt: Date.now(),
+    ...(isDefaultVariant
+      ? {
+          expressions: nextExpressions,
+          defaultExpression: nextDefault,
+        }
+      : {}),
+    ...(nextVariants ? { variants: nextVariants } : {}),
+    updatedAt: now,
   };
 
   const nextAppearances = {
@@ -985,16 +1991,15 @@ export async function deleteCharacterAgeExpression(
     [ageKey]: nextEntry,
   };
 
-  const isCurrentlyActive = char.currentAppearanceAge === age;
+  const isCurrentlyActive = char.currentAppearanceAge === age && isDefaultVariant;
   const updatedChar: CharacterAsset = {
     ...char,
     ageAppearances: nextAppearances,
     expressions: isCurrentlyActive ? { ...nextExpressions } : char.expressions,
     defaultExpression: isCurrentlyActive ? nextDefault : char.defaultExpression,
-    updatedAt: Date.now(),
+    updatedAt: now,
   };
 
-  // Only delete blob if no longer referenced in any age, outfit, or archived history
   if (targetExpr.blobId && !isBlobReferencedByCharacter(updatedChar, targetExpr.blobId)) {
     await repo.deleteBlob(targetExpr.blobId);
   }
@@ -1048,8 +2053,9 @@ export function computeAgeFromBirthAndStoryYear(
 }
 
 /**
- * Applies a story timeline event to a book and its participating characters idempotently.
- * Prevents duplicate age jumps across refreshes or repeated event triggers by checking appliedEvents[].
+ * Applies a story timeline event to a SINGLE book and its participating characters idempotently.
+ * - Stores updated ages in `book.characterAgeStates` so advancing Book A's timeline NEVER mutates Book B.
+ * - Prevents duplicate age jumps across refreshes or repeated event triggers via `appliedEvents[]`.
  */
 export async function advanceTimelineForBook(
   bookId: string,
@@ -1067,7 +2073,6 @@ export async function advanceTimelineForBook(
     appliedEvents: [],
   };
 
-  // Duplicate event guard (idempotency on page reload / double click)
   if (existingTimeline.appliedEvents.some((ev) => ev.id === params.eventId)) {
     return {
       book,
@@ -1084,6 +2089,7 @@ export async function advanceTimelineForBook(
       ? existingTimeline.currentStoryYear + yearsDelta
       : undefined;
 
+  const allBooks = await repo.getBooks();
   const allChars = await repo.getCharacters();
   const targetChars = allChars.filter((c) => {
     if (params.characterIds && params.characterIds.length > 0) {
@@ -1096,9 +2102,13 @@ export async function advanceTimelineForBook(
     return belongsToBook;
   });
 
+  const nextBookAgeStates: Record<string, BookCharacterAgeState> = {
+    ...(book.characterAgeStates || {}),
+  };
   const updatedCharacters: CharacterAsset[] = [];
 
   for (const char of targetChars) {
+    const bookState = getBookCharacterAgeState(book, char, allBooks);
     let targetNewAge: number | undefined = params.explicitCharacterAges?.[char.id];
 
     if (targetNewAge === undefined && char.birthYear !== undefined && nextStoryYear !== undefined) {
@@ -1111,24 +2121,45 @@ export async function advanceTimelineForBook(
     }
 
     if (targetNewAge === undefined) {
-      const curAge =
-        typeof char.currentAge === 'number' ? char.currentAge : parseNumericAge(char.age);
+      const curAge = bookState.currentAge;
       if (curAge !== undefined && yearsDelta !== 0) {
         targetNewAge = curAge + yearsDelta;
       }
     }
 
     if (targetNewAge === undefined) continue;
+    if (bookState.currentAge === targetNewAge) continue;
 
-    const currentNumericAge =
-      typeof char.currentAge === 'number' ? char.currentAge : parseNumericAge(char.age);
-    if (currentNumericAge === targetNewAge && char.currentAge === targetNewAge) {
-      continue;
+    const nextState = computeNextBookCharacterAgeState(
+      { ...book, characterAgeStates: nextBookAgeStates },
+      char,
+      targetNewAge,
+      undefined,
+      allBooks
+    );
+    const stateKey = getStorageAgeStateKey(book, char);
+    nextBookAgeStates[stateKey] = nextState;
+
+    const isBookPrivate = char.isShared === false && char.bookId === book.id;
+    const otherBooksUsing = allBooks.filter(
+      (b) => b.id !== book.id && doesBookReferenceOrAccessCharacter(b, char)
+    ).length;
+
+    if (isBookPrivate || otherBooksUsing === 0) {
+      const agedChar = advanceCharacterAge(char, targetNewAge);
+      await repo.saveCharacter(agedChar);
+      updatedCharacters.push(agedChar);
+    } else {
+      // Return book-scoped projection for caller/UI while keeping shared CharacterAsset clean
+      updatedCharacters.push({
+        ...char,
+        currentAge: nextState.currentAge,
+        currentAppearanceAge: nextState.currentAppearanceAge,
+        pendingAppearanceAge: nextState.pendingAppearanceAge,
+        pendingAppearanceStatus: nextState.pendingAppearanceStatus,
+        updatedAt: nextState.updatedAt,
+      });
     }
-
-    const agedChar = advanceCharacterAge(char, targetNewAge);
-    await repo.saveCharacter(agedChar);
-    updatedCharacters.push(agedChar);
   }
 
   const now = Date.now();
@@ -1154,6 +2185,7 @@ export async function advanceTimelineForBook(
   const updatedBook: BookRecord = {
     ...book,
     storyTimeline: nextTimeline,
+    characterAgeStates: nextBookAgeStates,
     updatedAt: now,
   };
 
@@ -1167,7 +2199,57 @@ export async function advanceTimelineForBook(
 }
 
 /**
- * Serializes a CharacterAsset including top-level expressions, all ageAppearances (expressions + outfits),
+ * Optional local non-destructive heuristic that spots explicit age references in story prose or Story Bible
+ * when they differ from the character's current age in the active book.
+ * NEVER mutates age automatically — only returns a confirmable suggestion.
+ */
+export function detectPotentialAgeSuggestionForBook(
+  char: CharacterAsset,
+  bookState: ResolvedBookCharacterAgeState,
+  sources: { storyBibleText?: string; recentStoryText?: string }
+): BookDetectedAgeSuggestion | null {
+  const escapedNames = [char.name, ...(char.aliases || [])]
+    .map((n) => n.trim())
+    .filter((n) => n.length >= 3)
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (escapedNames.length === 0) return null;
+
+  const nameGroup = escapedNames.join('|');
+  const tryMatchText = (
+    text: string | undefined,
+    sourceLabel: string
+  ): BookDetectedAgeSuggestion | null => {
+    if (!text) return null;
+    const patterns = [
+      new RegExp(`\\b(${nameGroup})\\b[^.\\n]{0,40}?\\b(?:is|now|turned|turns|aged?)\\s+(\\d{1,2})\\b`, 'i'),
+      new RegExp(`\\b(\\d{1,2})[- ]year[- ]old\\s+(?:${nameGroup})\\b`, 'i'),
+      new RegExp(`\\b(${nameGroup})\\s*\\(\\s*(?:age\\s*)?(\\d{1,2})\\s*\\)`, 'i'),
+    ];
+    for (let i = 0; i < patterns.length; i++) {
+      const m = text.match(patterns[i]);
+      if (!m) continue;
+      const ageStr = i === 1 ? m[1] : m[2];
+      const detected = parseInt(ageStr, 10);
+      if (!Number.isFinite(detected) || detected < 1 || detected > 120) continue;
+      if (bookState.currentAge === detected) return null;
+      return {
+        suggestedAge: detected,
+        reason: m[0].trim().slice(0, 120),
+        source: sourceLabel,
+        detectedAt: Date.now(),
+      };
+    }
+    return null;
+  };
+
+  return (
+    tryMatchText(sources.recentStoryText, 'story_text') ||
+    tryMatchText(sources.storyBibleText, 'story_bible')
+  );
+}
+
+/**
+ * Serializes a CharacterAsset including top-level expressions, all ageAppearances (variants, expressions, outfits),
  * and appearanceHistory snapshots cleanly into base64 payloads for `.novelcraft` export.
  */
 export async function serializeCharacterForExport(
@@ -1215,6 +2297,27 @@ export async function serializeCharacterForExport(
     return Object.keys(out).length > 0 ? out : undefined;
   };
 
+  const serializeVariants = async (
+    variants: Record<string, AgeAppearanceVariant> | undefined
+  ): Promise<Record<string, SerializedAgeAppearanceVariant> | undefined> => {
+    if (!variants) return undefined;
+    const out: Record<string, SerializedAgeAppearanceVariant> = {};
+    for (const [varId, variant] of Object.entries(variants)) {
+      out[varId] = {
+        id: variant.id,
+        name: variant.name,
+        appearanceDescription: variant.appearanceDescription,
+        expressions: await serializeExprMap(variant.expressions),
+        defaultExpression: variant.defaultExpression,
+        outfits: await serializeOutfits(variant.outfits),
+        activeOutfitId: variant.activeOutfitId,
+        createdAt: variant.createdAt,
+        updatedAt: variant.updatedAt,
+      };
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+
   const expressions = await serializeExprMap(char.expressions);
 
   let serializedAges: Record<string, SerializedAgeAppearanceEntry> | undefined;
@@ -1229,6 +2332,8 @@ export async function serializeCharacterForExport(
         defaultExpression: entry.defaultExpression,
         outfits: await serializeOutfits(entry.outfits),
         activeOutfitId: entry.activeOutfitId,
+        defaultVariantId: entry.defaultVariantId,
+        variants: await serializeVariants(entry.variants),
         createdAt: entry.createdAt,
         updatedAt: entry.updatedAt,
       };
@@ -1270,7 +2375,7 @@ export async function serializeCharacterForExport(
 
 /**
  * Restores a SerializedCharacterExport into IndexedDB/IAssetRepository, preserving
- * age-specific expressions, outfits, history, policy, currentAge, and currentAppearanceAge.
+ * age-specific expressions, multi-appearance variants, outfits, history, policy, and ages.
  * Reuses blobs when identical base64Data appears in both top-level expressions and ageAppearances/history.
  */
 export async function deserializeCharacterFromImport(
@@ -1332,6 +2437,31 @@ export async function deserializeCharacterFromImport(
     return Object.keys(out).length > 0 ? out : undefined;
   };
 
+  const deserializeVariants = async (
+    variants: Record<string, SerializedAgeAppearanceVariant> | undefined,
+    prefix: string
+  ): Promise<Record<string, AgeAppearanceVariant> | undefined> => {
+    if (!variants) return undefined;
+    const out: Record<string, AgeAppearanceVariant> = {};
+    for (const [varId, variant] of Object.entries(variants)) {
+      out[varId] = {
+        id: variant.id,
+        name: variant.name,
+        appearanceDescription: variant.appearanceDescription,
+        expressions: await deserializeExprMap(
+          variant.expressions,
+          `${prefix}_var_${varId}`
+        ),
+        defaultExpression: variant.defaultExpression,
+        outfits: await deserializeOutfits(variant.outfits, `${prefix}_var_${varId}`),
+        activeOutfitId: variant.activeOutfitId,
+        createdAt: variant.createdAt || timestamp,
+        updatedAt: variant.updatedAt || timestamp,
+      };
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+
   const expressions = await deserializeExprMap(serialized.expressions, 'base');
 
   let restoredAges: Record<string, AgeAppearanceEntry> | undefined;
@@ -1346,6 +2476,8 @@ export async function deserializeCharacterFromImport(
         defaultExpression: entry.defaultExpression,
         outfits: await deserializeOutfits(entry.outfits, `age${ageKey}`),
         activeOutfitId: entry.activeOutfitId,
+        defaultVariantId: entry.defaultVariantId,
+        variants: await deserializeVariants(entry.variants, `age${ageKey}`),
         createdAt: entry.createdAt || timestamp,
         updatedAt: entry.updatedAt || timestamp,
       };
@@ -1393,3 +2525,206 @@ export async function deserializeCharacterFromImport(
     updatedAt: timestamp,
   };
 }
+
+/**
+ * Sets the default expression slug for either the character's base appearance
+ * or a specific age/variant without mutating other ages or deleting blobs.
+ */
+export async function setCharacterDefaultExpression(
+  characterId: string,
+  expressionSlug: string,
+  options?: { age?: number; variantId?: string },
+  repo: IAssetRepository = assetRepository
+): Promise<CharacterAsset> {
+  const char = await repo.getCharacter(characterId);
+  if (!char) {
+    throw new Error(`Character "${characterId}" was not found.`);
+  }
+  const now = Date.now();
+
+  if (options?.age !== undefined) {
+    const ageKey = String(options.age);
+    const entry = char.ageAppearances?.[ageKey];
+    if (!entry) {
+      throw new Error(`Age ${ageKey} appearance was not found for "${char.name}".`);
+    }
+    const variants = getAppearanceVariantsForAge(entry);
+    const targetVarId = options.variantId || entry.defaultVariantId || variants[0]?.id || 'default';
+    const targetVariant = entry.variants?.[targetVarId] || variants.find((v) => v.id === targetVarId);
+
+    if (targetVariant && !(targetVariant.expressions || {})[expressionSlug]) {
+      throw new Error(`Expression "${expressionSlug}" does not exist in Age ${ageKey} (${targetVariant.name}).`);
+    }
+    if (!targetVariant && !(entry.expressions || {})[expressionSlug]) {
+      throw new Error(`Expression "${expressionSlug}" does not exist in Age ${ageKey}.`);
+    }
+
+    const nextVariantsMap: Record<string, AgeAppearanceVariant> = { ...(entry.variants || {}) };
+    for (const v of variants) {
+      if (!nextVariantsMap[v.id]) {
+        nextVariantsMap[v.id] = v;
+      }
+    }
+    if (nextVariantsMap[targetVarId]) {
+      nextVariantsMap[targetVarId] = {
+        ...nextVariantsMap[targetVarId],
+        defaultExpression: expressionSlug,
+        updatedAt: now,
+      };
+    }
+
+    const isDefaultVariant = !entry.defaultVariantId || entry.defaultVariantId === targetVarId;
+    const nextEntry: AgeAppearanceEntry = {
+      ...entry,
+      ...(isDefaultVariant ? { defaultExpression: expressionSlug } : {}),
+      ...(Object.keys(nextVariantsMap).length > 0 ? { variants: nextVariantsMap } : {}),
+      updatedAt: now,
+    };
+
+    const isTopLevelMirror = char.currentAppearanceAge === options.age && isDefaultVariant;
+    const updated: CharacterAsset = {
+      ...char,
+      ageAppearances: {
+        ...(char.ageAppearances || {}),
+        [ageKey]: nextEntry,
+      },
+      ...(isTopLevelMirror ? { defaultExpression: expressionSlug } : {}),
+      updatedAt: now,
+    };
+    await repo.saveCharacter(updated);
+    return updated;
+  }
+
+  if (!char.expressions?.[expressionSlug]) {
+    throw new Error(`Expression "${expressionSlug}" does not exist on "${char.name}".`);
+  }
+
+  const updated: CharacterAsset = {
+    ...char,
+    defaultExpression: expressionSlug,
+    updatedAt: now,
+  };
+  await repo.saveCharacter(updated);
+  return updated;
+}
+
+/**
+ * Updates the human-readable display label of an expression in-place without changing
+ * its canonical slug or blobId so existing scene/story references stay valid.
+ */
+export async function renameCharacterExpressionLabel(
+  characterId: string,
+  expressionSlug: string,
+  newLabel: string,
+  options?: { age?: number; variantId?: string },
+  repo: IAssetRepository = assetRepository
+): Promise<CharacterAsset> {
+  const char = await repo.getCharacter(characterId);
+  if (!char) {
+    throw new Error(`Character "${characterId}" was not found.`);
+  }
+  const cleanLabel = newLabel.trim();
+  if (!cleanLabel) {
+    throw new Error('Expression label cannot be empty.');
+  }
+  const now = Date.now();
+
+  if (options?.age !== undefined) {
+    const ageKey = String(options.age);
+    const entry = char.ageAppearances?.[ageKey];
+    if (!entry) {
+      throw new Error(`Age ${ageKey} appearance was not found for "${char.name}".`);
+    }
+    const variants = getAppearanceVariantsForAge(entry);
+    const targetVarId = options.variantId || entry.defaultVariantId || variants[0]?.id || 'default';
+    const nextVariantsMap: Record<string, AgeAppearanceVariant> = { ...(entry.variants || {}) };
+    for (const v of variants) {
+      if (!nextVariantsMap[v.id]) {
+        nextVariantsMap[v.id] = v;
+      }
+    }
+
+    const targetVar = nextVariantsMap[targetVarId];
+    const sourceExpr = targetVar?.expressions?.[expressionSlug] || entry.expressions?.[expressionSlug];
+    if (!sourceExpr) {
+      throw new Error(`Expression "${expressionSlug}" does not exist in Age ${ageKey}.`);
+    }
+
+    const updatedExpr: CharacterExpression = {
+      ...sourceExpr,
+      label: cleanLabel,
+      updatedAt: now,
+    };
+
+    if (targetVar) {
+      nextVariantsMap[targetVarId] = {
+        ...targetVar,
+        expressions: {
+          ...targetVar.expressions,
+          [expressionSlug]: updatedExpr,
+        },
+        updatedAt: now,
+      };
+    }
+
+    const isDefaultVariant = !entry.defaultVariantId || entry.defaultVariantId === targetVarId;
+    const nextEntry: AgeAppearanceEntry = {
+      ...entry,
+      ...(isDefaultVariant
+        ? {
+            expressions: {
+              ...entry.expressions,
+              [expressionSlug]: updatedExpr,
+            },
+          }
+        : {}),
+      ...(Object.keys(nextVariantsMap).length > 0 ? { variants: nextVariantsMap } : {}),
+      updatedAt: now,
+    };
+
+    const isTopLevelMirror =
+      char.currentAppearanceAge === options.age &&
+      isDefaultVariant &&
+      Boolean(char.expressions?.[expressionSlug]);
+
+    const updated: CharacterAsset = {
+      ...char,
+      ageAppearances: {
+        ...(char.ageAppearances || {}),
+        [ageKey]: nextEntry,
+      },
+      ...(isTopLevelMirror
+        ? {
+            expressions: {
+              ...char.expressions,
+              [expressionSlug]: updatedExpr,
+            },
+          }
+        : {}),
+      updatedAt: now,
+    };
+    await repo.saveCharacter(updated);
+    return updated;
+  }
+
+  const existingExpr = char.expressions?.[expressionSlug];
+  if (!existingExpr) {
+    throw new Error(`Expression "${expressionSlug}" does not exist on "${char.name}".`);
+  }
+  const updated: CharacterAsset = {
+    ...char,
+    expressions: {
+      ...char.expressions,
+      [expressionSlug]: {
+        ...existingExpr,
+        label: cleanLabel,
+        updatedAt: now,
+      },
+    },
+    updatedAt: now,
+  };
+  await repo.saveCharacter(updated);
+  return updated;
+}
+
+

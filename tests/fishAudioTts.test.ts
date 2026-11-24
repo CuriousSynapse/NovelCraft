@@ -155,7 +155,7 @@ async function runTests() {
     },
   });
 
-  // First click plays line 1 (calls fetch)
+  // First click plays line 1 with automatic tone detection enabled by default (*smirks* -> [amused, light smile])
   const play1 = await service.togglePlayDialogue({
     messageId: 'msg_1',
     speaker: 'Draco Malfoy',
@@ -167,10 +167,10 @@ async function runTests() {
   assert(lastHeaders.model === 's2-pro', 'Direct endpoint fetch must send model: s2-pro');
   assert(lastHeaders.Authorization === 'Bearer fish_live_key', 'Direct fetch must include Bearer token');
   assert(
-    lastPayload.text === 'Well, are you coming?' &&
+    lastPayload.text === '[amused, light smile] Well, are you coming?' &&
       lastPayload.reference_id === CHARACTER_VOICES['Draco Malfoy'] &&
       lastPayload.format === 'mp3',
-    'Payload should send stripped dialogue text, Draco voice ID, and mp3 format'
+    `Payload should send bracketed tone instruction + stripped dialogue text, Draco voice ID, and mp3 format (got "${lastPayload.text}")`
   );
   assert(service.hasCachedAudio('msg_1'), 'Audio Blob must be cached under msg_1');
   assert(service.getState().playingMessageId === 'msg_1', 'playingMessageId should equal msg_1');
@@ -209,7 +209,23 @@ async function runTests() {
   assert(revokedUrls.length >= 2, 'Old object URLs should be revoked cleanly');
   assert(service.getState().playingMessageId === 'msg_2', 'playingMessageId should switch to msg_2');
   service.stop();
-  console.log('✓ In-memory MP3 Blob caching & single active playback verified');
+
+  // Replaying msg_1 with autoToneEnabled: false bypasses emotional cache and sends pure stripped text
+  const play1Plain = await service.togglePlayDialogue({
+    messageId: 'msg_1',
+    speaker: 'Draco Malfoy',
+    text: '*smirks* Well, are you coming?',
+    apiKey: 'fish_live_key',
+    autoToneEnabled: false,
+  });
+  assert(play1Plain.action === 'playing', 'Plain replay with autoToneEnabled:false should play');
+  assert(fetchCalls === 3, 'Disabling automatic tone should invalidate stale emotional cache and fetch plain text');
+  assert(
+    lastPayload.text === 'Well, are you coming?',
+    `Disabling automatic tone must restore plain stripped text, got "${lastPayload.text}"`
+  );
+  service.stop();
+  console.log('✓ In-memory MP3 Blob caching, single active playback & auto/off tone behavior verified');
 
   // 5. Insufficient Balance (402), Invalid Key (401), Rate Limit (429), and Network/CORS error handling
   for (const errorStatus of [401, 402, 429]) {

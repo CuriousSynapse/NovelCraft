@@ -1,5 +1,11 @@
 import React, { useState } from 'react';
-import { BackgroundAsset, CharacterAsset, BookRecord } from '../../types/vn';
+import {
+  BackgroundAsset,
+  CharacterAsset,
+  BookRecord,
+  SceneConfig,
+  ImportedStoryRecord,
+} from '../../types/vn';
 import { BackgroundLibrary } from './BackgroundLibrary';
 import { CharacterLibrary } from './CharacterLibrary';
 import { StorageManager } from './StorageManager';
@@ -8,8 +14,12 @@ import { Image as ImageIcon, Users, HardDrive } from 'lucide-react';
 interface AssetManagerProps {
   backgrounds: BackgroundAsset[];
   characters: CharacterAsset[];
+  books?: BookRecord[];
   activeBook?: BookRecord | null;
+  scenes?: SceneConfig[];
+  stories?: ImportedStoryRecord[];
   onRefresh: () => Promise<void>;
+  onBookUpdated?: (updatedBook: BookRecord) => Promise<void> | void;
   onSelectForScene?: (bg: BackgroundAsset) => void;
   onSelectCharacterForScene?: (char: CharacterAsset) => void;
 }
@@ -17,8 +27,12 @@ interface AssetManagerProps {
 export const AssetManager: React.FC<AssetManagerProps> = ({
   backgrounds,
   characters,
+  books = [],
   activeBook,
+  scenes = [],
+  stories = [],
   onRefresh,
+  onBookUpdated,
   onSelectForScene,
   onSelectCharacterForScene,
 }) => {
@@ -39,7 +53,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
           >
             <ImageIcon className="w-4 h-4" />
             <span>Scene Backgrounds</span>
-            <span className="text-[10px] opacity-75">({backgrounds.length})</span>
+            <span className="text-[10px] opacity-75 tabular-nums">({backgrounds.length})</span>
           </button>
           <button
             onClick={() => setActiveTab('characters')}
@@ -51,7 +65,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
           >
             <Users className="w-4 h-4" />
             <span>Character Sprites</span>
-            <span className="text-[10px] opacity-75">({characters.length})</span>
+            <span className="text-[10px] opacity-75 tabular-nums">({characters.length})</span>
           </button>
           <button
             onClick={() => setActiveTab('storage')}
@@ -86,13 +100,17 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
         <CharacterLibrary
           characters={characters}
           backgrounds={backgrounds}
+          books={books}
           activeBook={activeBook}
+          scenes={scenes}
+          stories={stories}
           onRefresh={onRefresh}
+          onBookUpdated={onBookUpdated}
           onSelectCharacterForScene={onSelectCharacterForScene}
         />
       )}
 
-      {activeTab === 'storage' && <StorageManager onRefresh={onRefresh} />}
+      {activeTab === 'storage' && <StorageManager books={books} onRefresh={onRefresh} />}
     </div>
   );
 };

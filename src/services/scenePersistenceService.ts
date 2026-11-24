@@ -251,12 +251,55 @@ export function resolveInitialSceneForBook(
 }
 
 /**
+ * Determines whether an unowned starter scene template is explicitly associated with a book.
+ * Prevents Hogwarts starter scenes (with Draco & Hermione) from silently leaking into
+ * independent user books on fresh local IndexedDB origins when a turn has an empty or generic background.
+ */
+export function isStarterSceneEligibleForAutoPlay(
+  scene: SceneConfig,
+  activeBook?: BookRecord | null,
+  explicitSceneId?: string
+): boolean {
+  if (!STARTER_SCENE_IDS.has(scene.id) || Boolean(scene.bookId)) {
+    return true;
+  }
+  if (!activeBook) {
+    return true;
+  }
+  if (explicitSceneId && (scene.id === explicitSceneId || scene.sourceSceneId === explicitSceneId)) {
+    return true;
+  }
+  if (activeBook.lastEditedSceneId === scene.id) {
+    return true;
+  }
+  if (Array.isArray(activeBook.sceneIds) && activeBook.sceneIds.includes(scene.id)) {
+    return true;
+  }
+  // Allow starter scenes if the book explicitly links at least one character from that starter scene
+  const bookCharIds = new Set((activeBook.characterIds || []).map((id) => id.toLowerCase().trim()));
+  const starterCharIds = (scene.characters || []).map((c) => c.characterId.toLowerCase().trim());
+  if (bookCharIds.size > 0 && starterCharIds.some((id) => bookCharIds.has(id))) {
+    return true;
+  }
+  // If this book already defines its own characters/backgrounds/scenes unrelated to the starter template,
+  // do NOT silently adopt the unowned starter scene.
+  const hasBookOwnAssets =
+    bookCharIds.size > 0 ||
+    (activeBook.backgroundIds?.length || 0) > 0 ||
+    (activeBook.sceneIds?.length || 0) > 0;
+  if (hasBookOwnAssets) {
+    return false;
+  }
+  return false;
+}
+
+/**
  * Finds the authoritative saved SceneConfig for StoryPlay given the current turn's sceneId / backgroundId
  * and the active book's scoped scenes.
  * Priority:
  * 1. Exact sceneId (or sourceSceneId) match
  * 2. Book's lastEditedSceneId if it matches the current backgroundId
- * 3. Most recently updated book-owned or shared scene matching backgroundId
+ * 3. Most recently updated book-owned or explicitly linked scene matching backgroundId
  */
 export function findAuthoritativeSceneForPlay(
   bookScenes: SceneConfig[],
@@ -264,6 +307,7 @@ export function findAuthoritativeSceneForPlay(
   criteria?: {
     explicitSceneId?: string;
     backgroundId?: string;
+    locationName?: string;
   }
 ): SceneConfig | null {
   if (!bookScenes || bookScenes.length === 0) return null;
@@ -275,33 +319,56 @@ export function findAuthoritativeSceneForPlay(
     return (b.updatedAt || 0) - (a.updatedAt || 0);
   };
 
+  const rawBg = (criteria?.backgroundId || '').trim();
+  const normalizedBgKey = normalizeComparisonKey(rawBg);
+  const normalizedBgSlug = normalizeAssetSlug(rawBg);
+  const rawLocName = (criteria?.locationName || '').trim();
+  const normalizedLocKey = normalizeComparisonKey(rawLocName);
+  const normalizedLocSlug = normalizeAssetSlug(rawLocName);
+
+  const isRealRequestedBg = Boolean(
+    rawBg && rawBg !== 'default_bg' && rawBg !== 'none' && rawBg !== 'unknown' && rawBg !== 'unknown_location'
+  );
+
+  const sceneMatchesBackground = (s: SceneConfig): boolean => {
+    if (!isRealRequestedBg) return false;
+    if (s.backgroundId === rawBg) return true;
+    if (normalizedBgSlug && normalizeAssetSlug(s.backgroundId) === normalizedBgSlug) return true;
+    if (normalizedBgKey && normalizeComparisonKey(s.backgroundId) === normalizedBgKey) return true;
+    return false;
+  };
+
+  const sceneMatchesLocationName = (s: SceneConfig): boolean => {
+    if (!rawLocName) return false;
+    if (normalizedLocSlug && normalizeAssetSlug(s.name) === normalizedLocSlug) return true;
+    if (normalizedLocKey && normalizeComparisonKey(s.name) === normalizedLocKey) return true;
+    if (normalizedLocSlug && normalizeAssetSlug(s.backgroundId) === normalizedLocSlug) return true;
+    return false;
+  };
+
   if (criteria?.explicitSceneId) {
     const targetId = criteria.explicitSceneId.trim();
     const idMatches = bookScenes
       .filter((s) => s.id === targetId || s.sourceSceneId === targetId)
       .sort(byRecencyAndOwnership);
     if (idMatches.length > 0) {
-      return idMatches[0];
+      const candidate = idMatches[0];
+      // CRITICAL: Never let a stale explicitSceneId (e.g. previous corridor scene) overwrite a
+      // genuine transition to a different requested backgroundId / locationName!
+      if (!isRealRequestedBg || sceneMatchesBackground(candidate) || sceneMatchesLocationName(candidate)) {
+        return candidate;
+      }
     }
   }
 
-  const rawBg = (criteria?.backgroundId || '').trim();
-  const normalizedBgKey = normalizeComparisonKey(rawBg);
-  const normalizedBgSlug = normalizeAssetSlug(rawBg);
-
-  if (rawBg && rawBg !== 'default_bg' && rawBg !== 'none') {
+  if (isRealRequestedBg || rawLocName) {
     if (activeBook?.lastEditedSceneId) {
       const lastEdited = bookScenes.find(
         (s) =>
           s.id === activeBook.lastEditedSceneId ||
           s.sourceSceneId === activeBook.lastEditedSceneId
       );
-      if (
-        lastEdited &&
-        (lastEdited.backgroundId === rawBg ||
-          (normalizedBgSlug && normalizeAssetSlug(lastEdited.backgroundId) === normalizedBgSlug) ||
-          (normalizedBgKey && normalizeComparisonKey(lastEdited.backgroundId) === normalizedBgKey))
-      ) {
+      if (lastEdited && (sceneMatchesBackground(lastEdited) || sceneMatchesLocationName(lastEdited))) {
         return lastEdited;
       }
     }
@@ -309,9 +376,8 @@ export function findAuthoritativeSceneForPlay(
     const bgMatches = bookScenes
       .filter(
         (s) =>
-          s.backgroundId === rawBg ||
-          (normalizedBgSlug && normalizeAssetSlug(s.backgroundId) === normalizedBgSlug) ||
-          (normalizedBgKey && normalizeComparisonKey(s.backgroundId) === normalizedBgKey)
+          isStarterSceneEligibleForAutoPlay(s, activeBook, criteria?.explicitSceneId) &&
+          (sceneMatchesBackground(s) || sceneMatchesLocationName(s))
       )
       .sort(byRecencyAndOwnership);
 
@@ -322,8 +388,17 @@ export function findAuthoritativeSceneForPlay(
     return null;
   }
 
-  // Generic placeholder turn without an explicit background yet
-  return resolveInitialSceneForBook(bookScenes, null, activeBook);
+  // Generic placeholder turn without an explicit background yet:
+  // ONLY fall back to scenes owned by or explicitly linked to activeBook (never unowned starter templates!)
+  const eligibleFallbackScenes = activeBook
+    ? bookScenes.filter((s) => isStarterSceneEligibleForAutoPlay(s, activeBook, criteria?.explicitSceneId))
+    : bookScenes;
+
+  if (eligibleFallbackScenes.length === 0) {
+    return null;
+  }
+
+  return resolveInitialSceneForBook(eligibleFallbackScenes, null, activeBook);
 }
 
 /**

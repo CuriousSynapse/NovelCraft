@@ -149,6 +149,9 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const [fishDefaultVoiceId, setFishDefaultVoiceId] = useState<string>(
     () => loadFishAudioSettings().defaultVoiceId
   );
+  const [fishAutoEmotionEnabled, setFishAutoEmotionEnabled] = useState<boolean>(
+    () => loadFishAudioSettings().autoEmotionEnabled !== false
+  );
   const [voiceRows, setVoiceRows] = useState<VoiceMappingRow[]>(() =>
     buildInitialVoiceRows(characters, activeStory, loadFishAudioSettings().characterVoices)
   );
@@ -225,6 +228,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     clearFishAudioSettings();
     setFishAudioModel('s2-pro');
     setFishDefaultVoiceId('');
+    setFishAutoEmotionEnabled(true);
     setVoiceRows(buildInitialVoiceRows(characters, activeStory, {}));
   };
 
@@ -273,6 +277,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
         model: fishAudioModel,
         defaultVoiceId: fishDefaultVoiceId.trim(),
         characterVoices: nextCharacterVoices,
+        autoEmotionEnabled: fishAutoEmotionEnabled,
       });
 
       await onSave({
@@ -923,7 +928,11 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   >
                     {FISH_AUDIO_MODELS.map((m) => (
                       <option key={m} value={m}>
-                        {m === 's2-pro' ? 's2-pro (Standard Pro)' : 's2.1-pro-free (Free Tier)'}
+                        {m === 's2-pro'
+                          ? 's2-pro (Standard Pro)'
+                          : m === 'drama-3'
+                          ? 'drama-3 (Drama 3)'
+                          : 's2.1-pro-free (Free Tier)'}
                       </option>
                     ))}
                   </select>
@@ -946,6 +955,27 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   />
                 </div>
               </div>
+
+              <label
+                htmlFor="fish-audio-auto-emotion-toggle"
+                className="flex items-start gap-2.5 p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 cursor-pointer hover:border-slate-700 transition-colors"
+              >
+                <input
+                  id="fish-audio-auto-emotion-toggle"
+                  type="checkbox"
+                  checked={fishAutoEmotionEnabled}
+                  onChange={(e) => setFishAutoEmotionEnabled(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/40"
+                />
+                <div className="space-y-0.5">
+                  <span className="block text-xs font-medium text-slate-200">
+                    Automatic Emotional Delivery (<code className="font-mono text-amber-300">[tone]</code> tags)
+                  </span>
+                  <span className="block text-[11px] text-slate-400 leading-relaxed">
+                    Detects sarcasm, warmth, anger, whispers, and pacing from dialogue context without extra AI calls. Applied strictly to Fish Audio speech and never shown or saved in story text.
+                  </span>
+                </div>
+              </label>
 
               {/* Character-to-Voice Reference ID Editor */}
               <div className="pt-2 border-t border-slate-800/80 space-y-2">

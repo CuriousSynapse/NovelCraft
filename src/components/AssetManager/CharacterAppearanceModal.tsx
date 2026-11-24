@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CharacterAsset, CharacterExpression } from '../../types/vn';
+import { BookRecord, CharacterAsset, CharacterExpression } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
 import {
   findPreviousAppearanceEntry,
+  getAppearanceVariantsForAge,
+  getBookCharacterAgeState,
   parseNumericAge,
   resolveCharacterSpriteForStage,
   saveCharacterAgeAppearance,
@@ -11,9 +13,13 @@ import { Upload, Check, Sparkles, Image as ImageIcon, Shirt, Clock } from 'lucid
 
 interface CharacterAppearanceModalProps {
   character: CharacterAsset;
+  activeBook?: BookRecord | null;
+  allBooks?: BookRecord[];
   initialTargetAge?: number;
+  initialVariantId?: string;
   initialOutfitMode?: boolean;
-  onSaved: (updatedChar: CharacterAsset) => Promise<void> | void;
+  onBookUpdated?: (updatedBook: BookRecord) => Promise<void> | void;
+  onSaved: (updatedChar: CharacterAsset, updatedBook?: BookRecord | null) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -29,23 +35,43 @@ const COMMON_EXPRESSIONS = [
 
 export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> = ({
   character,
+  activeBook,
+  allBooks,
   initialTargetAge,
+  initialVariantId,
   initialOutfitMode = false,
+  onBookUpdated,
   onSaved,
   onClose,
 }) => {
+  const bookAgeState = getBookCharacterAgeState(activeBook, character, allBooks);
   const numericCurrentAge =
-    typeof character.currentAge === 'number'
-      ? character.currentAge
+    bookAgeState.currentAge !== undefined
+      ? bookAgeState.currentAge
       : parseNumericAge(character.age);
 
   const defaultTargetAge =
     initialTargetAge ??
-    character.pendingAppearanceAge ??
+    bookAgeState.pendingAppearanceAge ??
     numericCurrentAge ??
     12;
 
   const [targetAge, setTargetAge] = useState<number>(defaultTargetAge);
+  const initialVariants = getAppearanceVariantsForAge(
+    character.ageAppearances?.[String(defaultTargetAge)]
+  );
+  const [selectedVariantId, setSelectedVariantId] = useState<string>(
+    initialVariantId ||
+      (defaultTargetAge === bookAgeState.currentAge ? bookAgeState.activeAppearanceId : undefined) ||
+      character.ageAppearances?.[String(defaultTargetAge)]?.defaultVariantId ||
+      initialVariants[0]?.id ||
+      'default'
+  );
+  const [newVariantName, setNewVariantName] = useState<string>('');
+  const [setAsDefaultForAge, setSetAsDefaultForAge] = useState<boolean>(
+    initialVariants.length === 0 ||
+      character.ageAppearances?.[String(defaultTargetAge)]?.defaultVariantId === selectedVariantId
+  );
   const [ageLabel, setAgeLabel] = useState<string>(
     character.ageAppearances?.[String(defaultTargetAge)]?.label || `Age ${defaultTargetAge}`
   );
@@ -57,9 +83,10 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
   const [expressionSlug, setExpressionSlug] = useState<string>('neutral');
   const [expressionLabel, setExpressionLabel] = useState<string>('Neutral');
   const [makeActive, setMakeActive] = useState<boolean>(
-    numericCurrentAge === undefined ||
+    bookAgeState.ageStatus === 'ambiguous_review' ||
+      numericCurrentAge === undefined ||
       numericCurrentAge === defaultTargetAge ||
-      character.pendingAppearanceAge === defaultTargetAge
+      bookAgeState.pendingAppearanceAge === defaultTargetAge
   );
 
   // Optional outfit toggle
@@ -87,16 +114,20 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
 
   const previousAppearanceEntry = findPreviousAppearanceEntry(
     character,
-    numericCurrentAge
+    numericCurrentAge,
+    bookAgeState.currentAppearanceAge
   );
   const previousAppearanceAge =
-    character.currentAppearanceAge ?? previousAppearanceEntry?.age ?? null;
+    bookAgeState.currentAppearanceAge ?? previousAppearanceEntry?.age ?? null;
 
   // Load existing appearance preview + reusable images from base expressions, other ages, & history
   useEffect(() => {
     let mounted = true;
     const loadExisting = async () => {
-      const resolvedPrev = resolveCharacterSpriteForStage(character, 'neutral');
+      const resolvedPrev = resolveCharacterSpriteForStage(character, 'neutral', undefined, {
+        book: activeBook,
+        allBooks,
+      });
       let prevBlobId = resolvedPrev.imageBlobId;
       if (!prevBlobId && previousAppearanceEntry) {
         prevBlobId =
@@ -143,6 +174,9 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
       await collectExprMap(character.expressions, 'Base');
       for (const [ageKey, entry] of Object.entries(character.ageAppearances || {})) {
         await collectExprMap(entry.expressions, `Age ${ageKey}`);
+        for (const variant of getAppearanceVariantsForAge(entry)) {
+          await collectExprMap(variant.expressions, `Age ${ageKey} (${variant.name})`);
+        }
       }
       for (const hist of character.appearanceHistory || []) {
         await collectExprMap(
@@ -158,7 +192,7 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
     return () => {
       mounted = false;
     };
-  }, [character, previousAppearanceEntry]);
+  }, [character, previousAppearanceEntry, activeBook, allBooks]);
 
   useEffect(() => {
     return () => {
@@ -208,8 +242,27 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
       return;
     }
 
+    if (selectedVariantId === '__new__' && !newVariantName.trim()) {
+      setErrorMessage('Please enter a name for the new appearance variant (e.g. Formal Robes).');
+      return;
+    }
+
     const cleanExprSlug =
       expressionSlug.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'neutral';
+
+    const targetAgeEntry = character.ageAppearances?.[String(targetAge)];
+    const resolvedVariantId =
+      selectedVariantId === '__new__'
+        ? newVariantName
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]/g, '_') || `variant_${Date.now()}`
+        : selectedVariantId || targetAgeEntry?.defaultVariantId || 'default';
+    const resolvedVariantName =
+      selectedVariantId === '__new__'
+        ? newVariantName.trim()
+        : targetAgeEntry?.variants?.[resolvedVariantId]?.name ||
+          (resolvedVariantId === 'default' ? `Default (Age ${targetAge})` : resolvedVariantId);
 
     setIsSaving(true);
     setErrorMessage(null);
@@ -225,6 +278,10 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
             age: targetAge,
             label: ageLabel.trim() || `Age ${targetAge}`,
             appearanceDescription: appearanceDescription.trim() || undefined,
+            variantId: resolvedVariantId,
+            variantName: resolvedVariantName,
+            setAsDefaultForAge,
+            bookId: activeBook?.id,
             newOutfitUploads: [
               {
                 outfitId: cleanOutfitId,
@@ -243,8 +300,13 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
             age: targetAge,
             label: ageLabel.trim() || `Age ${targetAge}`,
             appearanceDescription: appearanceDescription.trim() || undefined,
+            variantId: resolvedVariantId,
+            variantName: resolvedVariantName,
+            setAsDefaultForAge,
+            bookId: activeBook?.id,
             defaultExpression:
-              character.ageAppearances?.[String(targetAge)]?.defaultExpression ||
+              targetAgeEntry?.variants?.[resolvedVariantId]?.defaultExpression ||
+              targetAgeEntry?.defaultExpression ||
               cleanExprSlug,
             newSpriteUploads: [
               {
@@ -267,8 +329,13 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
           age: targetAge,
           label: ageLabel.trim() || `Age ${targetAge}`,
           appearanceDescription: appearanceDescription.trim() || undefined,
+          variantId: resolvedVariantId,
+          variantName: resolvedVariantName,
+          setAsDefaultForAge,
+          bookId: activeBook?.id,
           defaultExpression:
-            character.ageAppearances?.[String(targetAge)]?.defaultExpression ||
+            targetAgeEntry?.variants?.[resolvedVariantId]?.defaultExpression ||
+            targetAgeEntry?.defaultExpression ||
             cleanExprSlug,
           reusedExpressions: {
             [cleanExprSlug]: reusedExpr,
@@ -279,7 +346,11 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
         throw new Error('No sprite selected.');
       }
 
-      await onSaved(updated);
+      const refreshedBook = activeBook ? await assetRepository.getBook(activeBook.id) : null;
+      if (refreshedBook && onBookUpdated) {
+        await onBookUpdated(refreshedBook);
+      }
+      await onSaved(updated, refreshedBook);
     } catch (err: any) {
       setErrorMessage(err?.message || 'Failed to save age appearance.');
     } finally {
@@ -297,9 +368,19 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
               Initialize / Update Age Appearance
             </h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Character: <strong className="text-amber-300">{character.name}</strong> · Current Age:{' '}
+              Character: <strong className="text-amber-300">{character.name}</strong>
+              {activeBook ? (
+                <>
+                  {' · '}Book: <strong className="text-slate-200">{activeBook.title}</strong>
+                </>
+              ) : null}
+              {' · '}Age in Book:{' '}
               <span className="text-indigo-300 font-semibold">
-                {numericCurrentAge !== undefined ? numericCurrentAge : 'Unspecified'}
+                {bookAgeState.ageStatus === 'ambiguous_review'
+                  ? 'Needs Confirmation'
+                  : numericCurrentAge !== undefined
+                  ? numericCurrentAge
+                  : 'Unspecified'}
               </span>{' '}
               · Previous Appearance Age:{' '}
               <span className="text-slate-300 font-semibold">
@@ -361,6 +442,11 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                       const nextAge = Number.isFinite(val) ? val : 0;
                       setTargetAge(nextAge);
                       setAgeLabel(`Age ${nextAge}`);
+                      const nextEntry = character.ageAppearances?.[String(nextAge)];
+                      const nextVars = getAppearanceVariantsForAge(nextEntry);
+                      setSelectedVariantId(
+                        nextEntry?.defaultVariantId || nextVars[0]?.id || 'default'
+                      );
                     }}
                     className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-amber-300 font-bold font-mono"
                   />
@@ -378,6 +464,79 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                   />
                 </div>
               </div>
+
+              {/* Appearance Variant Selector for targetAge */}
+              {(() => {
+                const ageVariants = getAppearanceVariantsForAge(
+                  character.ageAppearances?.[String(targetAge)]
+                );
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                        Appearance Variant (Age {targetAge})
+                      </label>
+                      <select
+                        value={selectedVariantId}
+                        onChange={(e) => setSelectedVariantId(e.target.value)}
+                        className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
+                      >
+                        {ageVariants.length === 0 ? (
+                          <option value="default">Default (Age {targetAge})</option>
+                        ) : (
+                          ageVariants.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.name}
+                              {v.id === character.ageAppearances?.[String(targetAge)]?.defaultVariantId
+                                ? ' (Default)'
+                                : ''}
+                            </option>
+                          ))
+                        )}
+                        <option value="__new__">+ Create New Variant for Age {targetAge}...</option>
+                      </select>
+                    </div>
+                    {selectedVariantId === '__new__' ? (
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                          New Variant Name
+                        </label>
+                        <input
+                          type="text"
+                          value={newVariantName}
+                          onChange={(e) => setNewVariantName(e.target.value)}
+                          placeholder="e.g. Formal Robes, Casual"
+                          className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
+                        />
+                      </div>
+                    ) : (
+                      <div className="flex items-end pb-1">
+                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={setAsDefaultForAge}
+                            onChange={(e) => setSetAsDefaultForAge(e.target.checked)}
+                            className="accent-indigo-500 rounded"
+                          />
+                          <span>Default for Age {targetAge}</span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {selectedVariantId === '__new__' && (
+                <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={setAsDefaultForAge}
+                    onChange={(e) => setSetAsDefaultForAge(e.target.checked)}
+                    className="accent-indigo-500 rounded"
+                  />
+                  <span>Mark new variant as default appearance for Age {targetAge}</span>
+                </label>
+              )}
 
               <div>
                 <label className="block text-[11px] font-medium text-slate-300 mb-1">
@@ -400,7 +559,9 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                   className="accent-amber-500 rounded"
                 />
                 <span>
-                  Set Age {targetAge} as active displayed appearance immediately (previous ages remain archived)
+                  {activeBook
+                    ? `Set Age ${targetAge} as active appearance in "${activeBook.title}" immediately (other books keep their own ages)`
+                    : `Set Age ${targetAge} as active displayed appearance immediately (previous ages remain archived)`}
                 </span>
               </label>
             </div>

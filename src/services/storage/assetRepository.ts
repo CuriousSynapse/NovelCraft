@@ -87,6 +87,19 @@ export interface IAssetRepository {
   saveAiSettings(settings: AiProviderConfig): Promise<void>;
   getSetting<T = any>(key: string): Promise<T | null>;
   saveSetting<T = any>(key: string, value: T): Promise<void>;
+  getAllSettings?(): Promise<Array<{ key: string; value: any }>>;
+  deleteSetting?(key: string): Promise<void>;
+  getAllBlobIds?(): Promise<string[]>;
+  replaceWorkspaceStores?(data: {
+    backgrounds: BackgroundAsset[];
+    characters: CharacterAsset[];
+    scenes: SceneConfig[];
+    imported_stories: ImportedStoryRecord[];
+    imported_sources: ImportedSourceRecord[];
+    books: BookRecord[];
+    settings: Array<{ key: string; value: any }>;
+    blobs?: Array<{ id: string; blob: Blob }>;
+  }): Promise<void>;
 
   // Export / Import
   exportPackage(): Promise<ExportPackage>;
@@ -431,6 +444,17 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     const store = tx.objectStore('blobs');
     const req = store.delete(blobId);
     return this.waitTransaction(tx, req, `deleteBlob(${blobId})`);
+  }
+
+  async getAllBlobIds(): Promise<string[]> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('blobs', 'readonly');
+      const store = tx.objectStore('blobs');
+      const req = store.getAllKeys();
+      req.onsuccess = () => resolve((req.result || []).map((k) => String(k)));
+      req.onerror = () => reject(req.error);
+    });
   }
 
   // --- Scenes ---
@@ -819,6 +843,122 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     const store = tx.objectStore('settings');
     const req = store.put(value, key);
     return this.waitTransaction(tx, req, `saveSetting(${key})`);
+  }
+
+  async getAllSettings(): Promise<Array<{ key: string; value: any }>> {
+    const db = await this.getDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('settings', 'readonly');
+      const store = tx.objectStore('settings');
+      const entries: Array<{ key: string; value: any }> = [];
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          entries.push({ key: String(cursor.key), value: cursor.value });
+          cursor.continue();
+        } else {
+          resolve(entries);
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async deleteSetting(key: string): Promise<void> {
+    const db = await this.getDB();
+    const tx = db.transaction('settings', 'readwrite');
+    const store = tx.objectStore('settings');
+    const req = store.delete(key);
+    return this.waitTransaction(tx, req, `deleteSetting(${key})`);
+  }
+
+  async replaceWorkspaceStores(data: {
+    backgrounds: BackgroundAsset[];
+    characters: CharacterAsset[];
+    scenes: SceneConfig[];
+    imported_stories: ImportedStoryRecord[];
+    imported_sources: ImportedSourceRecord[];
+    books: BookRecord[];
+    settings: Array<{ key: string; value: any }>;
+    blobs?: Array<{ id: string; blob: Blob }>;
+  }): Promise<void> {
+    const db = await this.getDB();
+    const storeNames = [
+      'blobs',
+      'backgrounds',
+      'characters',
+      'scenes',
+      'imported_stories',
+      'settings',
+      'books',
+      'imported_sources',
+    ].filter((name) => db.objectStoreNames.contains(name));
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(storeNames, 'readwrite');
+      let settled = false;
+      const fail = (err: any) => {
+        if (settled) return;
+        settled = true;
+        reject(err || new Error('Transactional workspace restore failed.'));
+      };
+      tx.oncomplete = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      tx.onerror = () => fail(tx.error);
+      tx.onabort = () => fail(tx.error || new Error('Workspace restore transaction aborted.'));
+
+      try {
+        for (const name of storeNames) {
+          tx.objectStore(name).clear();
+        }
+        if (storeNames.includes('backgrounds')) {
+          const s = tx.objectStore('backgrounds');
+          for (const item of data.backgrounds) s.put(item);
+        }
+        if (storeNames.includes('characters')) {
+          const s = tx.objectStore('characters');
+          for (const item of data.characters) s.put(item);
+        }
+        if (storeNames.includes('scenes')) {
+          const s = tx.objectStore('scenes');
+          for (const item of data.scenes) s.put(item);
+        }
+        if (storeNames.includes('imported_stories')) {
+          const s = tx.objectStore('imported_stories');
+          for (const item of data.imported_stories) s.put(item);
+        }
+        if (storeNames.includes('imported_sources')) {
+          const s = tx.objectStore('imported_sources');
+          for (const item of data.imported_sources) s.put(item);
+        }
+        if (storeNames.includes('books')) {
+          const s = tx.objectStore('books');
+          for (const item of data.books) s.put(item);
+        }
+        if (storeNames.includes('settings')) {
+          const s = tx.objectStore('settings');
+          for (const entry of data.settings) s.put(entry.value, entry.key);
+        }
+        if (data.blobs && storeNames.includes('blobs')) {
+          const s = tx.objectStore('blobs');
+          for (const b of data.blobs) s.put(b.blob, b.id);
+        }
+      } catch (err) {
+        try {
+          tx.abort();
+        } catch {
+          // ignore abort error
+        }
+        fail(err);
+      }
+    });
+
+    this.urlCache.forEach((url) => URL.revokeObjectURL(url));
+    this.urlCache.clear();
   }
 
   // --- Safe Pre-Migration Backup & Migration ---
