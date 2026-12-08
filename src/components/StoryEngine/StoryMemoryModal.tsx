@@ -19,6 +19,10 @@ import {
   ensureStoryMemoryInitialized,
 } from '../../services/storyMemoryService';
 import {
+  resolveAuthoritativeStoryTimeline,
+  syncCompletedActivitiesIndex,
+} from '../../services/storyContinuityEngine';
+import {
   auditStoryHistoricalMemory,
   confirmMemoryRecordInState,
   getSourceMessagesForMemoryItem,
@@ -119,8 +123,8 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
   );
 
   const initialMemory = useMemo(() => {
-    return ensureStoryMemoryInitialized(story, resolverCtx).memory;
-  }, [story, resolverCtx]);
+    return ensureStoryMemoryInitialized(story, resolverCtx, activeBook).memory;
+  }, [story, resolverCtx, activeBook]);
 
   const [memory, setMemory] = useState<StoryMemoryState>(() =>
     JSON.parse(JSON.stringify(initialMemory))
@@ -570,14 +574,41 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
       .split(';')
       .map((s) => s.trim())
       .filter(Boolean);
+    const timeline = resolveAuthoritativeStoryTimeline({
+      book: activeBook,
+      story,
+      storyMemory: next,
+    });
+    const isChronoActivity =
+      eventCategory === 'class_attendance' || eventCategory === 'milestone';
+    const subjSlug = isChronoActivity
+      ? eventSummary
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_|_$/g, '')
+          .slice(0, 32)
+      : '';
     const newEv: StoryEventMemory = {
       id: `evt_manual_${ts}_${Math.random().toString(36).slice(2, 6)}`,
       category: eventCategory,
+      ...(isChronoActivity
+        ? {
+            chronologicalEventType: eventCategory,
+            activityKey: `${eventCategory === 'class_attendance' ? 'class' : 'milestone'}_${subjSlug || ts}`,
+            subjectName: eventSummary.trim().slice(0, 60),
+            occurrenceNumber: 1,
+          }
+        : {}),
+      ...(timeline.currentStoryDate ? { inBookDate: timeline.currentStoryDate } : {}),
+      ...(timeline.currentTimeOfDay ? { inBookTimeOfDay: timeline.currentTimeOfDay } : {}),
+      ...(timeline.schoolDayLabel ? { schoolDayLabel: timeline.schoolDayLabel } : {}),
+      ...(next.currentLocation ? { location: next.currentLocation } : {}),
       summary: eventSummary.trim(),
       ...(consequences.length > 0 ? { consequences } : {}),
       participants,
       witnessedBy: participants,
-      resolved: false,
+      resolved: isChronoActivity,
       sourceTurnIds: ['manual_entry'],
       sourceMessageIds: [],
       needsReview: false,
@@ -586,6 +617,7 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
       updatedAt: ts,
     };
     next.events.unshift(newEv);
+    syncCompletedActivitiesIndex(next);
     setShowAddEvent(false);
     setEventSummary('');
     setEventParticipants('');
@@ -1611,6 +1643,8 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
                       className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100"
                     >
                       <option value="unresolved_task">Unresolved Task / Obligation</option>
+                      <option value="class_attendance">Attended Class / Lesson</option>
+                      <option value="milestone">Timeline Milestone / First Day</option>
                       <option value="event">Key Story Event</option>
                       <option value="consequence">Consequence / Change</option>
                       <option value="conflict">Ongoing Conflict</option>
@@ -1682,6 +1716,47 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
                           <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-mono">
                             {ev.category}
                           </span>
+                          {ev.subjectName && (
+                            <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/40 text-indigo-300 text-[10px]">
+                              {ev.subjectName}
+                              {typeof ev.occurrenceNumber === 'number' ? ` #${ev.occurrenceNumber}` : ''}
+                            </span>
+                          )}
+                          {(ev.occurredAt?.inBookDate || ev.inBookDate) ? (
+                            <span className="px-2 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 text-[10px] font-mono">
+                              Occurred: {ev.occurredAt?.inBookDate || ev.inBookDate}
+                              {(ev.occurredAt?.inBookTimeOfDay || ev.inBookTimeOfDay)
+                                ? ` · ${ev.occurredAt?.inBookTimeOfDay || ev.inBookTimeOfDay}`
+                                : ''}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700 text-slate-400 text-[10px] font-mono">
+                              Date Unknown (Historical)
+                            </span>
+                          )}
+                          {(ev.temporalConfidence || ev.occurredAt?.temporalConfidence) && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${
+                                (ev.temporalConfidence || ev.occurredAt?.temporalConfidence) === 'confirmed'
+                                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                                  : (ev.temporalConfidence || ev.occurredAt?.temporalConfidence) === 'inferred'
+                                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                                  : 'bg-slate-800 border-slate-700 text-slate-400'
+                              }`}
+                            >
+                              Date: {ev.temporalConfidence || ev.occurredAt?.temporalConfidence}
+                            </span>
+                          )}
+                          {ev.temporalStatus && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 text-[10px] font-mono">
+                              {ev.temporalStatus}
+                            </span>
+                          )}
+                          {ev.location && (
+                            <span className="px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700 text-slate-300 text-[10px]">
+                              @ {ev.location}
+                            </span>
+                          )}
                           {renderConfidenceAndProvenanceBadges(ev)}
                         </div>
                         {editingRecord?.section === 'event' && editingRecord.id === ev.id ? (
@@ -1722,6 +1797,23 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
                         {ev.consequences && ev.consequences.length > 0 && (
                           <p className="text-[11px] text-slate-400">
                             Consequences: {ev.consequences.join('; ')}
+                          </p>
+                        )}
+                        {(typeof ev.recordedAt === 'number' || (ev.recalledAt && ev.recalledAt.length > 0)) && (
+                          <p className="text-[10px] text-slate-400 font-mono">
+                            {typeof ev.recordedAt === 'number'
+                              ? `Recorded: ${new Date(ev.recordedAt).toLocaleDateString()}`
+                              : ''}
+                            {typeof ev.recordedAt === 'number' && ev.recalledAt && ev.recalledAt.length > 0 ? ' · ' : ''}
+                            {ev.recalledAt && ev.recalledAt.length > 0
+                              ? `Recalled: ${ev.recalledAt
+                                  .map((r) =>
+                                    [r.inBookDate, r.inBookTimeOfDay, r.recalledBy ? `by ${r.recalledBy}` : '']
+                                      .filter(Boolean)
+                                      .join(' ')
+                                  )
+                                  .join(', ')}`
+                              : ''}
                           </p>
                         )}
                       </div>

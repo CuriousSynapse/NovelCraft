@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   BackgroundAsset,
+  BookAuthoritativeLocationState,
   BookRecord,
   ImportedStoryRecord,
+  LocationDetectionStatus,
   SceneConfig,
   StoryTurn,
 } from '../../types/vn';
@@ -18,6 +20,13 @@ import {
 } from '../../services/sceneTransitionService';
 import { findAuthoritativeSceneForPlay } from '../../services/scenePersistenceService';
 import {
+  formatBackgroundDisplayTitle,
+  getVariantsForPhysicalLocation,
+  organizeBackgroundLibrary,
+  resolveBackgroundOrganization,
+} from '../../services/backgroundOrganizationService';
+import { CategorizedBackgroundSelector } from './CategorizedBackgroundSelector';
+import {
   MapPin,
   X,
   Lock,
@@ -28,6 +37,10 @@ import {
   Compass,
   Clock,
   Sparkles,
+  Layers,
+  Navigation,
+  Eye,
+  PlusCircle,
 } from 'lucide-react';
 
 interface SceneLocationModalProps {
@@ -37,6 +50,7 @@ interface SceneLocationModalProps {
   effectiveLocationDescription?: string;
   currentBackground?: BackgroundAsset | null;
   authoritativeScene?: SceneConfig | null;
+  authoritativeLocation?: BookAuthoritativeLocationState | null;
   backgrounds: BackgroundAsset[];
   allLibraryBackgrounds?: BackgroundAsset[];
   savedScenes: SceneConfig[];
@@ -49,6 +63,10 @@ interface SceneLocationModalProps {
     sceneId?: string;
     manualLocationOverride: boolean;
     openInitAfterSave?: boolean;
+    variantOnly?: boolean;
+    physicalLocationName?: string;
+    visualVariant?: string;
+    category?: string;
   }) => Promise<void> | void;
   onOpenInitializeBackground: (target: {
     id: string;
@@ -58,6 +76,34 @@ interface SceneLocationModalProps {
   onClose: () => void;
 }
 
+function getDetectionStatusMeta(status?: LocationDetectionStatus): {
+  label: string;
+  badgeClass: string;
+} {
+  switch (status) {
+    case 'transition_detected':
+      return {
+        label: 'Transition Detected',
+        badgeClass: 'bg-emerald-950/80 border-emerald-700/60 text-emerald-300',
+      };
+    case 'uncertain':
+      return {
+        label: 'Uncertain / In Transit',
+        badgeClass: 'bg-amber-950/80 border-amber-700/60 text-amber-300',
+      };
+    case 'unmatched_destination':
+      return {
+        label: 'Unmatched Destination',
+        badgeClass: 'bg-orange-950/80 border-orange-600/70 text-orange-300',
+      };
+    default:
+      return {
+        label: 'No Change',
+        badgeClass: 'bg-slate-900 border-slate-700/80 text-slate-300',
+      };
+  }
+}
+
 export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
   currentTurn,
   effectiveBackgroundId,
@@ -65,6 +111,7 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
   effectiveLocationDescription,
   currentBackground,
   authoritativeScene,
+  authoritativeLocation,
   backgrounds,
   allLibraryBackgrounds,
   savedScenes,
@@ -74,7 +121,30 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
   onOpenInitializeBackground,
   onClose,
 }) => {
-  const displayCurrentName = useMemo(() => {
+  const allAvailableBackgrounds = useMemo(() => {
+    const map = new Map<string, BackgroundAsset>();
+    for (const bg of backgrounds) map.set(bg.id, bg);
+    for (const bg of allLibraryBackgrounds || []) {
+      if (!map.has(bg.id)) map.set(bg.id, bg);
+    }
+    return Array.from(map.values());
+  }, [backgrounds, allLibraryBackgrounds]);
+
+  const currentBgOrg = useMemo(
+    () => (currentBackground ? resolveBackgroundOrganization(currentBackground) : null),
+    [currentBackground]
+  );
+
+  const displayCurrentPhysicalName = useMemo(() => {
+    if (
+      authoritativeLocation?.physicalLocationName &&
+      !isGenericLocationPlaceholder(authoritativeLocation.physicalLocationName)
+    ) {
+      return authoritativeLocation.physicalLocationName;
+    }
+    if (currentBgOrg?.physicalLocation) {
+      return currentBgOrg.physicalLocation;
+    }
     if (effectiveLocationName && !isGenericLocationPlaceholder(effectiveLocationName)) {
       return effectiveLocationName;
     }
@@ -87,17 +157,63 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
     }
     return 'Unspecified Location';
   }, [
+    authoritativeLocation?.physicalLocationName,
+    currentBgOrg?.physicalLocation,
     effectiveLocationName,
     currentBackground?.name,
     authoritativeScene?.name,
     effectiveBackgroundId,
   ]);
 
-  const isManualOverrideActive = Boolean(
-    currentTurn.manualLocationOverride ?? activeStory?.continuationPoint?.manualLocationOverride
+  const displayCurrentCategory =
+    authoritativeLocation?.category || currentBgOrg?.category || undefined;
+  const displayCurrentVariant =
+    authoritativeLocation?.visualVariant || currentBgOrg?.visualVariant || undefined;
+
+  const currentLocationVariants = useMemo(
+    () =>
+      getVariantsForPhysicalLocation(
+        {
+          background: currentBackground,
+          locationId: effectiveBackgroundId,
+          locationName: displayCurrentPhysicalName,
+        },
+        allAvailableBackgrounds
+      ),
+    [allAvailableBackgrounds, currentBackground, effectiveBackgroundId, displayCurrentPhysicalName]
   );
 
-  const [locationNameInput, setLocationNameInput] = useState(displayCurrentName);
+  const isManualOverrideActive = Boolean(
+    authoritativeLocation?.overrideActive ??
+      currentTurn.manualLocationOverride ??
+      activeStory?.continuationPoint?.manualLocationOverride
+  );
+  const locationSourceLabel =
+    authoritativeLocation?.source === 'manual_override' || isManualOverrideActive
+      ? 'Manual Override'
+      : authoritativeLocation?.source === 'automatic_transition'
+      ? 'Automatic Transition'
+      : 'Initialization';
+
+  const lastDecision = authoritativeLocation?.lastDecision || currentTurn.locationDecision;
+  const detectionStatus: LocationDetectionStatus =
+    lastDecision?.detectionStatus ||
+    (authoritativeLocation?.unmatchedDestination
+      ? 'unmatched_destination'
+      : authoritativeLocation?.pendingJourney
+      ? 'uncertain'
+      : lastDecision?.didTransition
+      ? 'transition_detected'
+      : 'no_change');
+  const detectionMeta = getDetectionStatusMeta(detectionStatus);
+  const detectedDestinationName =
+    authoritativeLocation?.unmatchedDestination?.locationName ||
+    authoritativeLocation?.pendingJourney?.destinationName ||
+    lastDecision?.detectedDestinationName ||
+    (lastDecision?.didTransition ? lastDecision.acceptedLocationName : undefined);
+
+  const [selectionMode, setSelectionMode] = useState<'registered' | 'custom'>('registered');
+  const [locationNameInput, setLocationNameInput] = useState(displayCurrentPhysicalName);
   const [descriptionInput, setDescriptionInput] = useState(
     effectiveLocationDescription || currentBackground?.description || ''
   );
@@ -123,15 +239,6 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
     };
   }, [currentBackground?.blobId]);
 
-  const allAvailableBackgrounds = useMemo(() => {
-    const map = new Map<string, BackgroundAsset>();
-    for (const bg of backgrounds) map.set(bg.id, bg);
-    for (const bg of allLibraryBackgrounds || []) {
-      if (!map.has(bg.id)) map.set(bg.id, bg);
-    }
-    return Array.from(map.values());
-  }, [backgrounds, allLibraryBackgrounds]);
-
   const bookScopedScenes = useMemo(() => {
     if (!activeBook) return savedScenes;
     return savedScenes.filter((s) => !s.bookId || s.bookId === activeBook.id);
@@ -139,8 +246,34 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
 
   const recentTransitions = useMemo(() => {
     const entries = activeStory?.storyMemory?.locationHistory || [];
-    return [...entries].slice(-6).reverse();
+    return [...entries].slice(-8).reverse();
   }, [activeStory?.storyMemory?.locationHistory]);
+
+  const organizedPairingGroups = useMemo(
+    () =>
+      organizeBackgroundLibrary(allAvailableBackgrounds, {
+        activeBook,
+        sortBy: 'location',
+        includeEmptyCategories: false,
+      }).categories,
+    [allAvailableBackgrounds, activeBook]
+  );
+
+  const selectedBackgroundObj = useMemo(
+    () =>
+      selectedBgId !== 'auto_match' && selectedBgId !== 'slug_only'
+        ? allAvailableBackgrounds.find((b) => b.id === selectedBgId) || null
+        : null,
+    [selectedBgId, allAvailableBackgrounds]
+  );
+
+  const selectedLocationVariants = useMemo(() => {
+    if (!selectedBackgroundObj) return [];
+    return getVariantsForPhysicalLocation(
+      { background: selectedBackgroundObj },
+      allAvailableBackgrounds
+    );
+  }, [selectedBackgroundObj, allAvailableBackgrounds]);
 
   const handleSelectPresetScene = (scene: SceneConfig) => {
     const matchedBg = resolveBackgroundAsset(
@@ -148,32 +281,123 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
       scene.name,
       allAvailableBackgrounds
     );
+    const org = matchedBg ? resolveBackgroundOrganization(matchedBg) : null;
+    setSelectionMode('registered');
     setSelectedSceneId(scene.id);
     setLocationNameInput(
-      scene.name && scene.name !== 'Runtime Scene'
-        ? scene.name
-        : matchedBg?.name || prettifyAssetName(scene.backgroundId)
+      org?.physicalLocation ||
+        (scene.name && scene.name !== 'Runtime Scene'
+          ? scene.name
+          : matchedBg?.name || prettifyAssetName(scene.backgroundId))
     );
     setDescriptionInput(matchedBg?.description || '');
     setSelectedBgId(matchedBg?.id || 'auto_match');
   };
 
   const handleSelectPresetBg = (bg: BackgroundAsset) => {
+    const org = resolveBackgroundOrganization(bg);
+    setSelectionMode('registered');
     setSelectedSceneId('');
-    setLocationNameInput(bg.name);
+    setLocationNameInput(org.physicalLocation || bg.name);
     setDescriptionInput(bg.description || '');
     setSelectedBgId(bg.id);
   };
 
+  const handleQuickVariantSwitch = async (variantBg: BackgroundAsset) => {
+    if (isSaving || variantBg.id === currentBackground?.id) return;
+    setIsSaving(true);
+    try {
+      const org = resolveBackgroundOrganization(variantBg);
+      const matchedScene = findAuthoritativeSceneForPlay(bookScopedScenes, activeBook, {
+        backgroundId: variantBg.id,
+        locationName: displayCurrentPhysicalName,
+      });
+      await onApplyLocation({
+        locationName: displayCurrentPhysicalName,
+        physicalLocationName: displayCurrentPhysicalName,
+        visualVariant: org.visualVariant,
+        category: org.category,
+        locationDescription: variantBg.description || effectiveLocationDescription,
+        backgroundId: variantBg.id,
+        sceneId:
+          matchedScene && areLocationsEquivalent(matchedScene.backgroundId, variantBg.id)
+            ? matchedScene.id
+            : undefined,
+        manualLocationOverride: isManualOverrideActive,
+        variantOnly: true,
+      });
+      setSelectedBgId(variantBg.id);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleApplyUnmatchedManually = async () => {
+    const unmatched = authoritativeLocation?.unmatchedDestination;
+    if (!unmatched || isSaving) return;
+    setIsSaving(true);
+    try {
+      await onApplyLocation({
+        locationName: unmatched.locationName,
+        physicalLocationName: unmatched.locationName,
+        locationDescription: unmatched.locationDescription,
+        backgroundId: unmatched.locationId || normalizeAssetSlug(unmatched.locationName),
+        manualLocationOverride: true,
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleArrivePendingJourney = async () => {
+    const pending = authoritativeLocation?.pendingJourney;
+    if (!pending || isSaving) return;
+    setIsSaving(true);
+    try {
+      const matchedBg = resolveBackgroundAsset(
+        pending.destinationId,
+        pending.destinationName,
+        allAvailableBackgrounds
+      );
+      const org = matchedBg ? resolveBackgroundOrganization(matchedBg) : null;
+      const targetBgId =
+        matchedBg?.id || pending.destinationId || normalizeAssetSlug(pending.destinationName);
+      const matchedScene = findAuthoritativeSceneForPlay(bookScopedScenes, activeBook, {
+        backgroundId: targetBgId,
+        locationName: org?.physicalLocation || pending.destinationName,
+      });
+      await onApplyLocation({
+        locationName: org?.physicalLocation || pending.destinationName,
+        physicalLocationName: org?.physicalLocation || pending.destinationName,
+        visualVariant: org?.visualVariant,
+        category: org?.category,
+        locationDescription: matchedBg?.description,
+        backgroundId: targetBgId,
+        sceneId:
+          matchedScene && areLocationsEquivalent(matchedScene.backgroundId, targetBgId)
+            ? matchedScene.id
+            : undefined,
+        manualLocationOverride: true,
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   const computeTargetResolution = () => {
-    const cleanName = locationNameInput.trim() || displayCurrentName;
+    const cleanName = locationNameInput.trim() || displayCurrentPhysicalName;
     const explicitBg =
-      selectedBgId !== 'auto_match' && selectedBgId !== 'slug_only'
+      selectionMode === 'custom'
+        ? selectedBgId !== 'auto_match' && selectedBgId !== 'slug_only'
+          ? allAvailableBackgrounds.find((b) => b.id === selectedBgId) || null
+          : null
+        : selectedBgId !== 'auto_match' && selectedBgId !== 'slug_only'
         ? allAvailableBackgrounds.find((b) => b.id === selectedBgId) || null
         : selectedBgId === 'auto_match'
         ? resolveBackgroundAsset(undefined, cleanName, allAvailableBackgrounds)
         : null;
 
+    const explicitOrg = explicitBg ? resolveBackgroundOrganization(explicitBg) : null;
     const targetBgId =
       explicitBg?.id || normalizeAssetSlug(cleanName) || effectiveBackgroundId || 'unknown_location';
 
@@ -190,6 +414,7 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
       cleanName,
       targetBgId,
       explicitBg,
+      explicitOrg,
       matchedScene,
     };
   };
@@ -198,9 +423,12 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
     if (isSaving) return;
     setIsSaving(true);
     try {
-      const { cleanName, targetBgId, matchedScene } = computeTargetResolution();
+      const { cleanName, targetBgId, explicitOrg, matchedScene } = computeTargetResolution();
       await onApplyLocation({
         locationName: cleanName,
+        physicalLocationName: explicitOrg?.physicalLocation || cleanName,
+        visualVariant: explicitOrg?.visualVariant,
+        category: explicitOrg?.category,
         locationDescription: descriptionInput.trim() || undefined,
         backgroundId: targetBgId,
         sceneId:
@@ -220,7 +448,10 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
     setIsSaving(true);
     try {
       await onApplyLocation({
-        locationName: displayCurrentName,
+        locationName: displayCurrentPhysicalName,
+        physicalLocationName: displayCurrentPhysicalName,
+        visualVariant: displayCurrentVariant,
+        category: displayCurrentCategory,
         locationDescription: effectiveLocationDescription,
         backgroundId: effectiveBackgroundId,
         sceneId: authoritativeScene?.id,
@@ -250,10 +481,10 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
                 id="scene-location-modal-title"
                 className="text-sm sm:text-base font-bold text-slate-100"
               >
-                Active Scene &amp; Physical Location Inspector
+                Scene Location &amp; Automatic Detection
               </h3>
               <p className="text-[11px] text-slate-400">
-                Inspect the current stage location, switch scenes, or apply a manual correction.
+                Inspect physical location, background variant, detection status, or set location manually.
               </p>
             </div>
           </div>
@@ -269,7 +500,7 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto space-y-4 pr-1 text-xs">
-          {/* Current Active Location Card */}
+          {/* Section 1: Current Active Location & Automatic Detection Status */}
           <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
               <div className="flex items-start gap-3 min-w-0">
@@ -277,22 +508,27 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
                   {currentThumbUrl ? (
                     <img
                       src={currentThumbUrl}
-                      alt={displayCurrentName}
+                      alt={displayCurrentPhysicalName}
                       className="w-full h-full object-cover"
                     />
                   ) : (
                     <ImageIcon className="w-5 h-5 text-slate-600" />
                   )}
                 </div>
-                <div className="min-w-0 space-y-1">
+                <div className="min-w-0 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-bold text-sm text-amber-300 truncate">
-                      {displayCurrentName}
+                      {displayCurrentPhysicalName}
                     </span>
+                    {displayCurrentCategory && (
+                      <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-[10px] font-medium text-slate-300">
+                        {displayCurrentCategory}
+                      </span>
+                    )}
                     {isManualOverrideActive && (
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-950/70 border border-cyan-700/60 text-[10px] font-semibold text-cyan-200">
                         <Lock className="w-2.5 h-2.5" />
-                        Manual Lock
+                        Manual
                       </span>
                     )}
                     {currentBackground ? (
@@ -307,11 +543,29 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
                       </span>
                     )}
                   </div>
-                  <p className="font-mono text-[10px] text-slate-400">
-                    Location Slug: <span className="text-slate-300">{effectiveBackgroundId || '(none)'}</span>
+
+                  {/* Separated Physical Location vs Background Asset vs Visual Variant */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-0.5 text-[11px] text-slate-400">
+                    <div className="truncate">
+                      <span className="text-slate-500">Background Asset:</span>{' '}
+                      <span className="text-slate-200 font-medium">
+                        {currentBackground?.name || effectiveBackgroundId || '(none)'}
+                      </span>
+                    </div>
+                    <div className="truncate">
+                      <span className="text-slate-500">Visual Variant:</span>{' '}
+                      <span className="text-amber-200 font-medium">
+                        {displayCurrentVariant || 'Default'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <p className="font-mono text-[10px] text-slate-500">
+                    Source: <span className="text-amber-300">{locationSourceLabel}</span>
+                    {' · '}ID: <span className="text-slate-300">{effectiveBackgroundId || '(none)'}</span>
                     {authoritativeScene?.id ? (
                       <>
-                        {' · '}Scene ID: <span className="text-cyan-300">{authoritativeScene.id}</span>
+                        {' · '}Scene: <span className="text-cyan-300">{authoritativeScene.id}</span>
                       </>
                     ) : null}
                   </p>
@@ -328,15 +582,15 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
                   type="button"
                   onClick={() =>
                     onOpenInitializeBackground({
-                      id: effectiveBackgroundId || normalizeAssetSlug(displayCurrentName),
-                      name: displayCurrentName,
+                      id: effectiveBackgroundId || normalizeAssetSlug(displayCurrentPhysicalName),
+                      name: displayCurrentPhysicalName,
                       description: effectiveLocationDescription,
                     })
                   }
                   className="px-2.5 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/50 text-amber-300 font-semibold text-[11px] rounded-lg cursor-pointer flex items-center gap-1"
                 >
                   <Sparkles className="w-3 h-3" />
-                  {currentBackground ? 'Replace / Assign Artwork' : 'Initialize Background'}
+                  {currentBackground ? 'Replace / Assign' : 'Initialize Background'}
                 </button>
                 {isManualOverrideActive && (
                   <button
@@ -344,7 +598,7 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
                     disabled={isSaving}
                     onClick={handleClearManualLock}
                     className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-[11px] rounded-lg cursor-pointer flex items-center gap-1"
-                    title="Allow future AI turns to update location freely without manual lock"
+                    title="Release manual lock while keeping current location"
                   >
                     <Unlock className="w-3 h-3" />
                     Unlock
@@ -352,82 +606,280 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Quick Visual Variant Switcher (changes visual appearance WITHOUT changing physical location) */}
+            {currentLocationVariants.length > 1 && (
+              <div className="pt-2.5 border-t border-slate-800/80 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <Layers className="w-3 h-3 text-amber-400" />
+                    Visual Variants for {displayCurrentPhysicalName}
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    Switches lighting/appearance only — keeps physical location unchanged
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {currentLocationVariants.map((variantItem) => {
+                    const variantBg = variantItem.asset;
+                    const org = variantItem.org;
+                    const isActive = variantBg.id === currentBackground?.id;
+                    return (
+                      <button
+                        key={variantBg.id}
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() => handleQuickVariantSwitch(variantBg)}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${
+                          isActive
+                            ? 'bg-amber-500/20 border-amber-500/60 text-amber-200 font-semibold'
+                            : 'bg-slate-900 border-slate-700/90 text-slate-300 hover:border-amber-500/40 hover:text-amber-200'
+                        }`}
+                      >
+                        {org.visualVariant || variantBg.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Automatic Detection Status */}
+            <div
+              data-testid="location-detection-status-panel"
+              className="pt-2.5 border-t border-slate-800/80 space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                  <Eye className="w-3 h-3 text-cyan-400" />
+                  Automatic Detection Status
+                </span>
+                <span
+                  data-testid="location-detection-status-badge"
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-semibold ${detectionMeta.badgeClass}`}
+                >
+                  {detectionMeta.label}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] bg-slate-900/60 border border-slate-800/80 rounded-lg p-2.5">
+                <div>
+                  <span className="text-slate-500 block text-[10px]">Current Physical Location</span>
+                  <span className="text-slate-200 font-medium">{displayCurrentPhysicalName}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block text-[10px]">Detected Destination</span>
+                  <span className="text-slate-200 font-medium">
+                    {detectedDestinationName || 'None (staying in current location)'}
+                  </span>
+                </div>
+                {lastDecision?.decisionReason && (
+                  <div className="sm:col-span-2 pt-1 border-t border-slate-800/70">
+                    <span className="text-slate-500 text-[10px] mr-1.5">Evaluation:</span>
+                    <span className="text-slate-300">{lastDecision.decisionReason}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Actionable Unmatched Destination Callout */}
+              {authoritativeLocation?.unmatchedDestination && (
+                <div className="p-2.5 rounded-lg bg-orange-950/35 border border-orange-600/50 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-orange-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="text-[11px] font-semibold text-orange-200">
+                        Detected destination &ldquo;
+                        {authoritativeLocation.unmatchedDestination.locationName}&rdquo; has no
+                        registered background
+                      </p>
+                      <p className="text-[11px] text-orange-200/80">
+                        Your current scene background was safely preserved instead of selecting an
+                        unrelated image. Register a background or set this location manually below.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pl-6">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenInitializeBackground({
+                          id: authoritativeLocation.unmatchedDestination!.locationId,
+                          name: authoritativeLocation.unmatchedDestination!.locationName,
+                          description: authoritativeLocation.unmatchedDestination!.locationDescription,
+                        })
+                      }
+                      className="px-2.5 py-1.5 bg-orange-500/20 hover:bg-orange-500/30 border border-orange-500/50 text-orange-200 font-semibold text-[11px] rounded-lg cursor-pointer inline-flex items-center gap-1"
+                    >
+                      <PlusCircle className="w-3 h-3" />
+                      Register Background
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSaving}
+                      onClick={handleApplyUnmatchedManually}
+                      className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] rounded-lg cursor-pointer"
+                    >
+                      Set as Current Location (No Image Yet)
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Actionable In-Transit / Pending Journey Callout */}
+              {authoritativeLocation?.pendingJourney && (
+                <div className="p-2.5 rounded-lg bg-amber-950/35 border border-amber-600/50 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Navigation className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="text-[11px] text-amber-200">
+                      In transit toward{' '}
+                      <strong>{authoritativeLocation.pendingJourney.destinationName}</strong>{' '}
+                      (holding current location until arrival is confirmed)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={handleArrivePendingJourney}
+                    className="px-2.5 py-1 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 font-semibold text-[11px] rounded-lg cursor-pointer shrink-0"
+                  >
+                    Mark Arrived Now
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* Quick Select Existing Scenes / Registered Backgrounds */}
-          {(bookScopedScenes.length > 0 || allAvailableBackgrounds.length > 0) && (
-            <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2.5">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                <Compass className="w-3.5 h-3.5 text-cyan-400" />
-                Switch to Existing Scene or Registered Location
-              </span>
-
-              {bookScopedScenes.length > 0 && (
-                <div className="space-y-1">
-                  <span className="text-[10px] text-slate-500 block">Saved Scenes in Book:</span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {bookScopedScenes.map((sc) => {
-                      const isCurrent =
-                        areLocationsEquivalent(sc.backgroundId, effectiveBackgroundId) ||
-                        sc.id === authoritativeScene?.id;
-                      return (
-                        <button
-                          key={sc.id}
-                          type="button"
-                          onClick={() => handleSelectPresetScene(sc)}
-                          className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${
-                            isCurrent
-                              ? 'bg-amber-500/20 border-amber-500/60 text-amber-200 font-semibold'
-                              : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
-                          }`}
-                        >
-                          {sc.name || prettifyAssetName(sc.backgroundId)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {allAvailableBackgrounds.length > 0 && (
-                <div className="space-y-1">
-                  <span className="text-[10px] text-slate-500 block">Registered Backgrounds:</span>
-                  <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
-                    {allAvailableBackgrounds.map((bg) => {
-                      const isCurrent = areLocationsEquivalent(bg.id, effectiveBackgroundId);
-                      return (
-                        <button
-                          key={bg.id}
-                          type="button"
-                          onClick={() => handleSelectPresetBg(bg)}
-                          className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${
-                            isCurrent
-                              ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-200 font-semibold'
-                              : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
-                          }`}
-                        >
-                          {bg.name}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Manual Location Correction Form */}
+          {/* Section 2: Correct or Set Current Location */}
           <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                <Compass className="w-3.5 h-3.5 text-amber-400" />
                 Correct or Set Current Location
               </span>
-              <span className="text-[10px] text-slate-400">
-                Persisted cleanly &amp; protected from AI drift
-              </span>
+              <div className="inline-flex rounded-lg bg-slate-900 border border-slate-800 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectionMode('registered')}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                    selectionMode === 'registered'
+                      ? 'bg-amber-500/20 text-amber-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Registered Locations
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMode('custom');
+                    setSelectedBgId('slug_only');
+                  }}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                    selectionMode === 'custom'
+                      ? 'bg-amber-500/20 text-amber-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Custom / Unregistered
+                </button>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {selectionMode === 'registered' && (
+              <div className="space-y-3">
+                {bookScopedScenes.length > 0 && (
+                  <div className="space-y-1">
+                    <span className="text-[10px] text-slate-500 block">Saved Scenes in Book:</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {bookScopedScenes.map((sc) => {
+                        const isCurrent =
+                          areLocationsEquivalent(sc.backgroundId, effectiveBackgroundId) ||
+                          sc.id === authoritativeScene?.id;
+                        return (
+                          <button
+                            key={sc.id}
+                            type="button"
+                            onClick={() => handleSelectPresetScene(sc)}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${
+                              isCurrent
+                                ? 'bg-amber-500/20 border-amber-500/60 text-amber-200 font-semibold'
+                                : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'
+                            }`}
+                          >
+                            {sc.name || prettifyAssetName(sc.backgroundId)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {allAvailableBackgrounds.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-slate-300">
+                        Browse Physical Locations by Category
+                      </span>
+                      <span className="text-[10px] text-slate-500 tabular-nums">
+                        {allAvailableBackgrounds.length} backgrounds
+                      </span>
+                    </div>
+                    <CategorizedBackgroundSelector
+                      backgrounds={allAvailableBackgrounds}
+                      activeBook={activeBook}
+                      selectedBackgroundId={
+                        selectedBgId !== 'auto_match' && selectedBgId !== 'slug_only'
+                          ? selectedBgId
+                          : undefined
+                      }
+                      activeStageBackgroundId={currentBackground?.id || effectiveBackgroundId}
+                      onSelect={handleSelectPresetBg}
+                      showScopeFilter={true}
+                      showThumbnails={false}
+                      maxHeightClass="max-h-60"
+                      testIdPrefix="scene-location-registered-bg"
+                    />
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400">
+                    No registered backgrounds yet. Switch to Custom / Unregistered or initialize a background.
+                  </p>
+                )}
+
+                {/* Variants for the selected registered physical location */}
+                {selectedLocationVariants.length > 1 && (
+                  <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 space-y-1.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Available Variants for Selected Location
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {selectedLocationVariants.map((variantItem) => {
+                        const variantBg = variantItem.asset;
+                        const org = variantItem.org;
+                        const isPicked = variantBg.id === selectedBgId;
+                        return (
+                          <button
+                            key={variantBg.id}
+                            type="button"
+                            onClick={() => handleSelectPresetBg(variantBg)}
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer ${
+                              isPicked
+                                ? 'bg-amber-500/20 border-amber-500/60 text-amber-200 font-semibold'
+                                : 'bg-slate-950 border-slate-700 text-slate-300 hover:border-slate-500'
+                            }`}
+                          >
+                            {org.visualVariant || variantBg.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Physical Location Name, Pairing & Description */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <div>
                 <label className="block text-[11px] font-medium text-slate-300 mb-1">
                   Physical Location Name
@@ -436,7 +888,7 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
                   type="text"
                   value={locationNameInput}
                   onChange={(e) => setLocationNameInput(e.target.value)}
-                  placeholder="e.g., Great Hall, Hogwarts Corridor, Library"
+                  placeholder="e.g., Great Hall, Black Lake, Library"
                   className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-amber-500"
                 />
               </div>
@@ -450,12 +902,16 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
                   onChange={(e) => setSelectedBgId(e.target.value)}
                   className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-amber-500"
                 >
-                  <option value="auto_match">Auto-match by location name (Recommended)</option>
-                  <option value="slug_only">Use location name only (Initialize new if missing)</option>
-                  {allAvailableBackgrounds.map((bg) => (
-                    <option key={bg.id} value={bg.id}>
-                      {bg.name} ({bg.id})
-                    </option>
+                  <option value="auto_match">Auto-match by location name</option>
+                  <option value="slug_only">Custom / Unregistered location (no image yet)</option>
+                  {organizedPairingGroups.map((catGroup) => (
+                    <optgroup key={catGroup.category} label={catGroup.category}>
+                      {catGroup.items.map((item) => (
+                        <option key={item.asset.id} value={item.asset.id}>
+                          {formatBackgroundDisplayTitle(item)} ({item.asset.id})
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
               </div>
@@ -474,53 +930,85 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
               />
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={isSaving || !locationNameInput.trim()}
-                onClick={() => handleSaveCorrection(true)}
-                className="px-3 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-amber-300 border border-amber-500/40 rounded-lg text-xs font-medium cursor-pointer"
-              >
-                Apply &amp; Assign Background Image
-              </button>
-              <button
-                type="button"
-                disabled={isSaving || !locationNameInput.trim()}
-                onClick={() => handleSaveCorrection(false)}
-                className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold rounded-lg text-xs cursor-pointer shadow-sm"
-              >
-                {isSaving ? 'Saving...' : 'Apply Location Update'}
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <span className="text-[10px] text-slate-500">
+                Becomes authoritative immediately until a genuine future transition or manual change.
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isSaving || !locationNameInput.trim()}
+                  onClick={() => handleSaveCorrection(true)}
+                  className="px-3 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-amber-300 border border-amber-500/40 rounded-lg text-xs font-medium cursor-pointer"
+                >
+                  Apply &amp; Assign Image
+                </button>
+                <button
+                  type="button"
+                  disabled={isSaving || !locationNameInput.trim()}
+                  onClick={() => handleSaveCorrection(false)}
+                  className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold rounded-lg text-xs cursor-pointer shadow-sm"
+                >
+                  {isSaving ? 'Applying...' : 'Apply Location'}
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* Physical Travel History Log */}
+          {/* Section 3: Structured Location Transition History */}
           {recentTransitions.length > 0 && (
-            <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
+            <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
               <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
                 <Clock className="w-3.5 h-3.5 text-indigo-400" />
-                Recent Physical Location Transitions ({recentTransitions.length})
+                Location Transition History ({recentTransitions.length})
               </span>
-              <div className="space-y-1">
-                {recentTransitions.map((entry, idx) => (
-                  <div
-                    key={`${entry.turnId}_${entry.timestamp}_${idx}`}
-                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-slate-900 border border-slate-800/80 text-[11px]"
-                  >
-                    <span className="text-slate-200 truncate">
-                      {entry.previousLocation ? (
-                        <>
-                          <span className="text-slate-400">{entry.previousLocation}</span>
-                          <span className="mx-1.5 text-amber-400">&rarr;</span>
-                        </>
-                      ) : null}
-                      <strong className="text-amber-300">{entry.location}</strong>
-                    </span>
-                    <span className="font-mono text-[10px] text-slate-500 shrink-0">
-                      {entry.locationId || 'Physical'}
-                    </span>
-                  </div>
-                ))}
+              <div className="space-y-1.5">
+                {recentTransitions.map((entry, idx) => {
+                  const isManual = entry.source === 'manual';
+                  const timeMeta = [entry.inBookDate, entry.inBookTime || entry.timeOfDay]
+                    .filter(Boolean)
+                    .join(' · ');
+                  return (
+                    <div
+                      key={`${entry.turnId}_${entry.timestamp}_${idx}`}
+                      className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800/80 space-y-1 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-200 truncate">
+                          {entry.previousLocation ? (
+                            <>
+                              <span className="text-slate-400">{entry.previousLocation}</span>
+                              <span className="mx-1.5 text-amber-400">&rarr;</span>
+                            </>
+                          ) : null}
+                          <strong className="text-amber-300">
+                            {entry.physicalLocation || entry.location}
+                          </strong>
+                          {entry.visualVariant && (
+                            <span className="ml-1.5 text-[10px] text-slate-400">
+                              ({entry.visualVariant})
+                            </span>
+                          )}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                            isManual
+                              ? 'bg-cyan-950/70 border border-cyan-700/50 text-cyan-300'
+                              : 'bg-emerald-950/70 border border-emerald-700/50 text-emerald-300'
+                          }`}
+                        >
+                          {isManual ? 'Manual' : 'Automatic'}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
+                        <span className="truncate">
+                          {entry.cause || entry.backgroundId || entry.locationId || 'Physical transition'}
+                        </span>
+                        {timeMeta && <span className="font-mono shrink-0">{timeMeta}</span>}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

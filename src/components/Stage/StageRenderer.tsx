@@ -3,16 +3,29 @@ import {
   BackgroundAsset,
   BookRecord,
   CharacterAsset,
+  InteractionAsset,
   SceneCharacterPlacement,
+  SceneEnvironmentType,
+  StoryPlayVisualSettings,
   LightingMood,
 } from '../../types/vn';
+import {
+  computeDynamicOutdoorLighting,
+  resolveSceneEnvironment,
+} from '../../services/storyVisualEnvironmentService';
 import { assetRepository } from '../../services/storage/assetRepository';
 import { resolveCharacterAsset } from '../../services/assetMatcher';
 import {
+  DEFAULT_OUTFIT_SENTINEL,
   getBookCharacterAgeState,
   resolveCharacterSpriteForStage,
   ResolvedCharacterSprite,
 } from '../../services/characterAgeService';
+import {
+  detectSceneOutfitContext,
+  shouldIgnoreLegacyStaleOutfit,
+} from '../../services/characterOutfitService';
+import type { StageRenderSnapshot } from '../../services/beatSceneSyncService';
 import { FallbackBackground } from '../common/FallbackBackground';
 import { FallbackSprite } from '../common/FallbackSprite';
 import {
@@ -23,6 +36,13 @@ import {
 } from '../../services/stagePositioning';
 
 export { getCharacterStageLayout };
+
+export interface InteractionRenderStatus {
+  interactionId: string | null;
+  interactionType: 'character_sprite' | 'full_scene' | null;
+  status: 'rendered' | 'loading' | 'failed' | 'none';
+  reason?: string;
+}
 
 interface StageRendererProps {
   background?: BackgroundAsset | null;
@@ -47,6 +67,15 @@ interface StageRendererProps {
   onDeselect?: () => void;
   onInitializeBackground?: () => void;
   onInitializeCharacter?: (placement: SceneCharacterPlacement) => void;
+  activeInteractionRender?: {
+    interaction: InteractionAsset;
+    isSpeaking?: boolean;
+  } | null;
+  sceneEnvironment?: SceneEnvironmentType;
+  timeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  visualSettings?: StoryPlayVisualSettings;
+  onRenderSnapshotChange?: (snapshot: StageRenderSnapshot) => void;
+  onInteractionRenderStatusChange?: (status: InteractionRenderStatus) => void;
 }
 
 type ActiveInteraction =
@@ -91,9 +120,26 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
   onDeselect,
   onInitializeBackground,
   onInitializeCharacter,
+  activeInteractionRender = null,
+  sceneEnvironment,
+  timeOfDay,
+  visualSettings,
+  onRenderSnapshotChange,
+  onInteractionRenderStatusChange,
 }) => {
-  const [bgUrl, setBgUrl] = useState<string | null>(null);
+  const [bgState, setBgState] = useState<{
+    blobId: string | null;
+    url: string | null;
+    failed: boolean;
+  }>({ blobId: null, url: null, failed: false });
+  const [interactionState, setInteractionState] = useState<{
+    blobId: string | null;
+    url: string | null;
+    failed: boolean;
+  }>({ blobId: null, url: null, failed: false });
+  const [interactionImgDecodeError, setInteractionImgDecodeError] = useState<boolean>(false);
   const [spriteUrls, setSpriteUrls] = useState<Record<string, string>>({});
+  const [failedSpriteNotes, setFailedSpriteNotes] = useState<string[]>([]);
   const [activeInteractionIndex, setActiveInteractionIndex] = useState<number | null>(null);
   const [liveHudText, setLiveHudText] = useState<string | null>(null);
 
@@ -106,23 +152,102 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
   onUpdateRef.current = onUpdateCharacterPlacement;
   const onInteractionEndRef = useRef(onInteractionEnd);
   onInteractionEndRef.current = onInteractionEnd;
+  const onRenderSnapshotRef = useRef(onRenderSnapshotChange);
+  onRenderSnapshotRef.current = onRenderSnapshotChange;
+  const onInteractionRenderStatusRef = useRef(onInteractionRenderStatusChange);
+  onInteractionRenderStatusRef.current = onInteractionRenderStatusChange;
+  const lastSnapshotSignatureRef = useRef<string>('');
+  const lastInteractionStatusSigRef = useRef<string>('');
 
-  // Load background image URL
+  const bgUrl =
+    background?.blobId && bgState.blobId === background.blobId ? bgState.url : null;
+  const interactionUrl =
+    activeInteractionRender?.interaction?.blobId &&
+    interactionState.blobId === activeInteractionRender.interaction.blobId
+      ? interactionState.url
+      : null;
+
+  // Load background image URL without flashing stale previous-location background
   useEffect(() => {
     let isMounted = true;
-    if (background?.blobId) {
-      assetRepository.getBlobUrl(background.blobId).then((url) => {
-        if (isMounted) {
-          setBgUrl((prev) => (prev === url ? prev : url));
-        }
-      });
+    const targetBlobId = background?.blobId || null;
+    if (targetBlobId) {
+      setBgState((prev) =>
+        prev.blobId === targetBlobId ? prev : { blobId: targetBlobId, url: null, failed: false }
+      );
+      assetRepository
+        .getBlobUrl(targetBlobId)
+        .then((url) => {
+          if (isMounted) {
+            setBgState({
+              blobId: targetBlobId,
+              url: url || null,
+              failed: !url,
+            });
+          }
+        })
+        .catch(() => {
+          if (isMounted) {
+            setBgState({ blobId: targetBlobId, url: null, failed: true });
+          }
+        });
     } else {
-      setBgUrl((prev) => (prev === null ? prev : null));
+      setBgState((prev) =>
+        prev.blobId === null && prev.url === null && !prev.failed
+          ? prev
+          : { blobId: null, url: null, failed: false }
+      );
     }
     return () => {
       isMounted = false;
     };
   }, [background?.blobId]);
+
+  // Load active interaction asset image URL (Type A or Type B) without flashing prior interaction
+  useEffect(() => {
+    let isMounted = true;
+    setInteractionImgDecodeError(false);
+    const blobId = activeInteractionRender?.interaction?.blobId || null;
+    if (blobId) {
+      setInteractionState((prev) =>
+        prev.blobId === blobId ? prev : { blobId, url: null, failed: false }
+      );
+      assetRepository
+        .getBlobUrl(blobId)
+        .then((url) => {
+          if (!isMounted) return;
+          if (!url) {
+            setInteractionState({ blobId, url: null, failed: true });
+            return;
+          }
+          setInteractionState({ blobId, url, failed: false });
+          if (typeof Image !== 'undefined') {
+            const probe = new Image();
+            probe.onerror = () => {
+              if (isMounted) setInteractionImgDecodeError(true);
+            };
+            probe.onload = () => {
+              if (isMounted) setInteractionImgDecodeError(false);
+            };
+            probe.src = url;
+          }
+        })
+        .catch(() => {
+          if (isMounted) {
+            setInteractionState({ blobId, url: null, failed: true });
+          }
+        });
+    } else {
+      setInteractionState((prev) =>
+        prev.blobId === null && prev.url === null && !prev.failed
+          ? prev
+          : { blobId: null, url: null, failed: false }
+      );
+    }
+    return () => {
+      isMounted = false;
+    };
+  }, [activeInteractionRender?.interaction?.blobId]);
 
   // Stable string key of character placements + book-specific age/appearance state
   const characterKey = (characters || [])
@@ -138,11 +263,21 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     })
     .join('|')}`;
 
+  const stageOutfitSignals = detectSceneOutfitContext({
+    backgroundId: background?.id || backgroundId,
+    locationName: locationName || background?.name,
+    locationDescription,
+    timeOfDay:
+      activeBook?.timeEngine?.timeOfDay || activeBook?.storyTimeline?.currentTimeOfDay,
+    weekday: activeBook?.timeEngine?.currentWeekday,
+  });
+
   // Load character sprite URLs using book-specific age + appearance variant resolution + alias matching
   useEffect(() => {
     let isMounted = true;
     const loadSprites = async () => {
       const urls: Record<string, string> = {};
+      const failed: string[] = [];
       for (const charPlacement of characters) {
         const charDef = resolveCharacterAsset(
           charPlacement.characterId,
@@ -151,18 +286,34 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
         );
         if (!charDef) continue;
 
+        const effectiveOutfitReq =
+          charPlacement.outfitId ||
+          (shouldIgnoreLegacyStaleOutfit(charDef, activeBook, stageOutfitSignals, allBooks)
+            ? DEFAULT_OUTFIT_SENTINEL
+            : undefined);
+
         const resolved: ResolvedCharacterSprite = resolveCharacterSpriteForStage(
           charDef,
           charPlacement.expression,
-          charPlacement.outfitId,
+          effectiveOutfitReq,
           { book: activeBook, allBooks }
         );
 
         if (resolved.status === 'resolved' && resolved.imageBlobId) {
-          const url = await assetRepository.getBlobUrl(resolved.imageBlobId);
-          if (url) {
-            const key = `${charPlacement.characterId}_${charPlacement.expression}_${charPlacement.outfitId || ''}_${resolved.displayAppearanceAge ?? ''}_${resolved.displayAppearanceVariantId || ''}`;
-            urls[key] = url;
+          try {
+            const url = await assetRepository.getBlobUrl(resolved.imageBlobId);
+            if (url) {
+              const key = `${charPlacement.characterId}_${charPlacement.expression}_${charPlacement.outfitId || ''}_${resolved.displayAppearanceAge ?? ''}_${resolved.displayAppearanceVariantId || ''}`;
+              urls[key] = url;
+            } else {
+              failed.push(
+                `Missing sprite blob "${resolved.imageBlobId}" for ${charDef.name} (${resolved.expressionUsed || charPlacement.expression}).`
+              );
+            }
+          } catch {
+            failed.push(
+              `Failed to load sprite blob "${resolved.imageBlobId}" for ${charDef.name}.`
+            );
           }
         }
       }
@@ -175,6 +326,9 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
           }
           return urls;
         });
+        setFailedSpriteNotes((prev) =>
+          prev.length === failed.length && prev.every((v, i) => v === failed[i]) ? prev : failed
+        );
       }
     };
 
@@ -182,7 +336,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [characterKey, ageStateKey, allCharacters, activeBook, allBooks]);
+  }, [characterKey, ageStateKey, allCharacters, activeBook, allBooks, background?.id, backgroundId, locationName]);
 
   // Window-level pointer move/up listeners:
   // - Move ONLY updates { x, y } canvas coordinates (scale is untouched)
@@ -318,6 +472,171 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     setActiveInteractionIndex(index);
   };
 
+  const isFullSceneInteractionMode =
+    activeInteractionRender?.interaction.type === 'full_scene';
+  const isFullSceneInteractionActive = Boolean(
+    isFullSceneInteractionMode && interactionUrl
+  );
+
+  // Emit render-verification snapshot whenever visible background, cast, or asset state updates
+  useEffect(() => {
+    if (!onRenderSnapshotRef.current) return;
+    const backgroundStatus: StageRenderSnapshot['backgroundStatus'] = isFullSceneInteractionMode
+      ? interactionUrl
+        ? 'full_scene_interaction'
+        : 'loading'
+      : background?.blobId
+      ? bgUrl
+        ? 'image'
+        : bgState.failed
+        ? 'fallback_placeholder'
+        : 'loading'
+      : 'fallback_placeholder';
+
+    const renderedCharsSnapshot: StageRenderSnapshot['renderedCharacters'] =
+      isFullSceneInteractionMode
+        ? []
+        : (characters || []).map((placement) => {
+            const charDef = resolveCharacterAsset(
+              placement.characterId,
+              placement.characterName,
+              allCharacters
+            );
+            const effectiveOutfitReq =
+              placement.outfitId ||
+              (shouldIgnoreLegacyStaleOutfit(charDef, activeBook, stageOutfitSignals, allBooks)
+                ? DEFAULT_OUTFIT_SENTINEL
+                : undefined);
+            const resolvedAgeInfo = resolveCharacterSpriteForStage(
+              charDef,
+              placement.expression,
+              effectiveOutfitReq,
+              { book: activeBook, allBooks }
+            );
+            const scale = clampStageScale(placement.scale ?? 1.0);
+            const stageLayout = getCharacterStageLayout(placement, scale);
+            const spriteKey = `${placement.characterId}_${placement.expression}_${placement.outfitId || ''}_${resolvedAgeInfo.displayAppearanceAge ?? ''}_${resolvedAgeInfo.displayAppearanceVariantId || ''}`;
+            const hasSpriteUrl = Boolean(charDef && spriteUrls[spriteKey] && resolvedAgeInfo.status === 'resolved');
+            return {
+              characterId: placement.characterId,
+              characterName: charDef?.name || placement.characterName || placement.characterId,
+              expression: resolvedAgeInfo.expressionUsed || placement.expression,
+              x: stageLayout.x,
+              y: stageLayout.y,
+              isSpeaking: Boolean(placement.isSpeaking),
+              spriteStatus: hasSpriteUrl ? 'resolved' : 'silhouette',
+            };
+          });
+
+    const failedAssets: string[] = [...failedSpriteNotes];
+    if (background?.blobId && bgState.failed) {
+      failedAssets.push(`Background blob "${background.blobId}" failed to load.`);
+    }
+    if (
+      activeInteractionRender?.interaction?.blobId &&
+      (interactionState.failed || interactionImgDecodeError)
+    ) {
+      failedAssets.push(
+        `Interaction blob "${activeInteractionRender.interaction.blobId}" failed to load.`
+      );
+    }
+
+    const snapshot: StageRenderSnapshot = {
+      backgroundId: background?.id || backgroundId || null,
+      backgroundStatus,
+      renderedCharacters: renderedCharsSnapshot,
+      failedAssets,
+    };
+    const sig = JSON.stringify(snapshot);
+    if (lastSnapshotSignatureRef.current !== sig) {
+      lastSnapshotSignatureRef.current = sig;
+      onRenderSnapshotRef.current(snapshot);
+    }
+  }, [
+    background?.id,
+    background?.blobId,
+    backgroundId,
+    bgUrl,
+    bgState.failed,
+    interactionUrl,
+    interactionState.failed,
+    interactionImgDecodeError,
+    isFullSceneInteractionMode,
+    activeInteractionRender?.interaction?.blobId,
+    characters,
+    allCharacters,
+    activeBook,
+    allBooks,
+    spriteUrls,
+    failedSpriteNotes,
+  ]);
+
+  useEffect(() => {
+    if (!onInteractionRenderStatusRef.current) return;
+    const inter = activeInteractionRender?.interaction || null;
+    let nextStatus: InteractionRenderStatus;
+    if (!inter) {
+      nextStatus = { interactionId: null, interactionType: null, status: 'none' };
+    } else if (!inter.blobId) {
+      nextStatus = {
+        interactionId: inter.id,
+        interactionType: inter.type,
+        status: 'failed',
+        reason: 'Interaction asset is missing an image blob ID.',
+      };
+    } else if (interactionState.failed || interactionImgDecodeError) {
+      nextStatus = {
+        interactionId: inter.id,
+        interactionType: inter.type,
+        status: 'failed',
+        reason: `Interaction image blob "${inter.blobId}" failed to load or decode.`,
+      };
+    } else if (interactionUrl) {
+      nextStatus = {
+        interactionId: inter.id,
+        interactionType: inter.type,
+        status: 'rendered',
+        reason:
+          inter.type === 'full_scene'
+            ? 'Type B full-scene composition rendered.'
+            : 'Type A character interaction sprite rendered.',
+      };
+    } else {
+      nextStatus = {
+        interactionId: inter.id,
+        interactionType: inter.type,
+        status: 'loading',
+        reason: 'Loading interaction image blob...',
+      };
+    }
+    const sig = JSON.stringify(nextStatus);
+    if (lastInteractionStatusSigRef.current !== sig) {
+      lastInteractionStatusSigRef.current = sig;
+      onInteractionRenderStatusRef.current(nextStatus);
+    }
+  }, [
+    activeInteractionRender?.interaction?.id,
+    activeInteractionRender?.interaction?.type,
+    activeInteractionRender?.interaction?.blobId,
+    interactionUrl,
+    interactionState.failed,
+    interactionImgDecodeError,
+  ]);
+
+  const resolvedSceneEnv = resolveSceneEnvironment({
+    background,
+    sceneEnvironment,
+    activeInteraction: isFullSceneInteractionMode
+      ? activeInteractionRender?.interaction || null
+      : null,
+  });
+
+  const dynamicOutdoorLighting = computeDynamicOutdoorLighting({
+    timeOfDay,
+    environmentResult: resolvedSceneEnv,
+    settings: visualSettings,
+  });
+
   const getLightingOverlay = () => {
     switch (lighting) {
       case 'night':
@@ -347,10 +666,40 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
       }}
       className={`relative isolate w-full ${aspectRatioClass} overflow-hidden rounded-xl bg-slate-950 select-none shadow-2xl border border-slate-800/80 group`}
     >
-      {/* Layer 1 (z-0): Background Image Layer */}
-      {bgUrl ? (
+      {/* Layer 1 (z-0): Background Image Layer (or Type B Full Scene Interaction composition) */}
+      {isFullSceneInteractionMode && activeInteractionRender ? (
+        interactionUrl ? (
+          <div
+            data-interaction-id={activeInteractionRender.interaction.id}
+            data-interaction-type="full_scene"
+            className="absolute inset-0 z-0 w-full h-full transition-[opacity,filter] duration-500 ease-out"
+            style={{
+              backgroundImage: `url(${interactionUrl})`,
+              backgroundPosition: '50% 50%',
+              backgroundSize:
+                activeInteractionRender.interaction.positioning?.scaleMode === 'contain'
+                  ? 'contain'
+                  : activeInteractionRender.interaction.positioning?.scaleMode === 'fill'
+                  ? '100% 100%'
+                  : 'cover',
+              backgroundRepeat: 'no-repeat',
+              ...(dynamicOutdoorLighting.active &&
+              dynamicOutdoorLighting.imageCssFilter !== 'none'
+                ? { filter: dynamicOutdoorLighting.imageCssFilter }
+                : {}),
+            }}
+          />
+        ) : (
+          <div
+            data-interaction-id={activeInteractionRender.interaction.id}
+            data-interaction-type="full_scene"
+            className="absolute inset-0 z-0 w-full h-full bg-slate-950"
+          />
+        )
+      ) : bgUrl ? (
         <div
-          className="absolute inset-0 z-0 w-full h-full transition-transform duration-700 ease-out"
+          data-testid="stage-background-image"
+          className="absolute inset-0 z-0 w-full h-full transition-[transform,filter] duration-700 ease-out"
           style={{
             backgroundImage: `url(${bgUrl})`,
             backgroundPosition: `${background?.focalPoint?.x ?? 50}% ${background?.focalPoint?.y ?? 50}%`,
@@ -363,6 +712,10 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                 ? `${background.zoom * 100}% auto`
                 : 'cover',
             backgroundRepeat: 'no-repeat',
+            ...(dynamicOutdoorLighting.active &&
+            dynamicOutdoorLighting.imageCssFilter !== 'none'
+              ? { filter: dynamicOutdoorLighting.imageCssFilter }
+              : {}),
           }}
         />
       ) : (
@@ -376,9 +729,27 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
         </div>
       )}
 
-      {/* Layer 2 (z-[5]): Lighting & Atmosphere Overlay */}
+      {/* Layer 1b (z-[3]): Dynamic Outdoor Time-of-Day Overlay (Strictly outdoor scenes; never applied twice or on sprites) */}
       <div
-        className={`absolute inset-0 z-[5] pointer-events-none transition-colors duration-500 ${getLightingOverlay()}`}
+        data-testid="dynamic-outdoor-lighting-overlay"
+        data-active={dynamicOutdoorLighting.active ? 'true' : 'false'}
+        data-environment={resolvedSceneEnv.environment}
+        data-time-of-day={dynamicOutdoorLighting.timeOfDay || ''}
+        className="absolute inset-0 z-[3] pointer-events-none transition-[background-color,opacity] duration-700 ease-out"
+        style={{
+          backgroundColor: dynamicOutdoorLighting.overlayColor,
+          opacity: dynamicOutdoorLighting.overlayOpacity,
+          mixBlendMode: dynamicOutdoorLighting.overlayBlendMode,
+        }}
+      />
+
+      {/* Layer 2 (z-[5]): Static Lighting Mood Overlay (skipped when Dynamic Outdoor Lighting or Type B Full Scene handles lighting) */}
+      <div
+        className={`absolute inset-0 z-[5] pointer-events-none transition-colors duration-500 ${
+          isFullSceneInteractionMode || dynamicOutdoorLighting.active
+            ? 'bg-transparent'
+            : getLightingOverlay()
+        }`}
       />
 
       {/* Composition Grid (Editor only, behind sprites or light overlay) */}
@@ -405,16 +776,22 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
 
       {/* Layer 3 (z-10 isolated layer): Character Sprites */}
       <div className="absolute inset-0 z-10 pointer-events-none">
-        {characters.map((placement, index) => {
+        {!isFullSceneInteractionMode &&
+          characters.map((placement, index) => {
           const charDef = resolveCharacterAsset(
             placement.characterId,
             placement.characterName,
             allCharacters
           );
+          const effectiveOutfitReq =
+            placement.outfitId ||
+            (shouldIgnoreLegacyStaleOutfit(charDef, activeBook, stageOutfitSignals, allBooks)
+              ? DEFAULT_OUTFIT_SENTINEL
+              : undefined);
           const resolvedAgeInfo = resolveCharacterSpriteForStage(
             charDef,
             placement.expression,
-            placement.outfitId,
+            effectiveOutfitReq,
             { book: activeBook, allBooks }
           );
           const scale = clampStageScale(placement.scale ?? 1.0);
@@ -438,7 +815,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
 
           return (
             <div
-              key={`${placement.characterId}-${index}`}
+              key={placement.characterId}
               className={`absolute inset-0 pointer-events-none ${
                 isActivelyInteracting ? 'transition-none' : 'transition-transform duration-300 ease-out'
               }`}
@@ -609,6 +986,52 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
             </div>
           );
         })}
+
+        {/* Type A Character Interaction Sprite Overlay (keeps unrelated sprites & background intact) */}
+        {!isFullSceneInteractionMode &&
+          activeInteractionRender?.interaction.type === 'character_sprite' &&
+          interactionUrl &&
+          (() => {
+            const pos = activeInteractionRender.interaction.positioning;
+            const interX = clampStageCoordinate(pos?.x ?? 50, 50);
+            const interY = clampStageCoordinate(pos?.y ?? 56, 56);
+            const interScale = clampStageScale(pos?.scale ?? 1.0);
+            const interFlipped = Boolean(pos?.flipped);
+            return (
+              <div
+                key={`interaction_${activeInteractionRender.interaction.id}`}
+                data-interaction-id={activeInteractionRender.interaction.id}
+                data-interaction-type="character_sprite"
+                className="absolute inset-0 pointer-events-none transition-all duration-300 ease-out"
+                style={{
+                  zIndex: activeInteractionRender.isSpeaking ? 24 : 18,
+                  transform: `translate(${interX}%, ${interY}%)`,
+                }}
+              >
+                <div
+                  className="absolute top-0 left-0 h-[82%] w-auto max-w-none flex items-end justify-center transition-[transform,filter] duration-300 ease-out"
+                  style={{
+                    transformOrigin: '50% 50%',
+                    transform: `translate(-50%, -50%) scale(${interScale})${
+                      interFlipped ? ' scaleX(-1)' : ''
+                    }`,
+                    filter: activeInteractionRender.isSpeaking
+                      ? 'drop-shadow(0 0 18px rgba(var(--accent-primary-rgb), 0.42))'
+                      : 'drop-shadow(0 12px 24px rgba(0, 0, 0, 0.65))',
+                  }}
+                >
+                  <img
+                    src={interactionUrl}
+                    alt={activeInteractionRender.interaction.name}
+                    onError={() => setInteractionImgDecodeError(true)}
+                    onLoad={() => setInteractionImgDecodeError(false)}
+                    className="h-full max-h-full w-auto max-w-none shrink-0 object-contain select-none pointer-events-none drop-shadow-xl"
+                    draggable={false}
+                  />
+                </div>
+              </div>
+            );
+          })()}
       </div>
 
       {/* Layer 4 (z-[25]): Subtle Vignette Foreground Tint */}

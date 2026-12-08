@@ -6,9 +6,12 @@ import {
   ImportedStoryRecord,
   MemoryConfidenceStatus,
   StoryMemoryState,
+  StoryTimelineSnapshot,
   StoryTurn,
+  TemporalConfidence,
   TurnMemoryUpdatePayload,
 } from '../types/vn';
+type InBookTimeOfDay = 'morning' | 'afternoon' | 'evening' | 'night';
 import { normalizeAssetSlug } from './assetMatcher';
 import {
   CharacterResolverContext,
@@ -21,6 +24,12 @@ import {
   mergeTurnMemoryUpdates,
   resolveCanonicalEntityName,
 } from './storyMemoryService';
+import {
+  extractCanonicalCalendarDateFromText,
+  resolveAuthoritativeStoryTimeline,
+  resolveHistoricalTurnDateContext,
+  syncCompletedActivitiesIndex,
+} from './storyContinuityEngine';
 
 export interface HistoricalTurnGroup {
   turnIndex: number;
@@ -88,6 +97,32 @@ const NON_CHARACTER_SPEAKERS = new Set([
   'speaker',
   'unspecified',
   'unknown',
+  'he',
+  'she',
+  'they',
+  'it',
+  'him',
+  'her',
+  'them',
+  'his',
+  'hers',
+  'theirs',
+  'its',
+  'himself',
+  'herself',
+  'themselves',
+  'someone',
+  'somebody',
+  'anyone',
+  'anybody',
+  'everyone',
+  'everybody',
+  'nobody',
+  'i',
+  'me',
+  'we',
+  'us',
+  'you',
 ]);
 
 function isEligibleHistoryMessage(msg: ImportedMessage | undefined | null): msg is ImportedMessage {
@@ -454,6 +489,7 @@ CRITICAL ANTI-HALLUCINATION RULES:
    - "needs_review": ambiguous, uncertain, or partially implied
 4. ONLY include characters physically present or explicitly told in that turn inside "knownBy" / "witnessedBy". Do NOT assign private secrets/deals to absent characters.
 5. Distinguish a deal PROPOSAL ("status": "proposed") from an EXPLICITLY ACCEPTED agreement ("status": "active").
+6. TEMPORAL ACCURACY: Extract "inBookDate", "inBookTimeOfDay", and "temporalConfidence" ("confirmed" if explicitly stated in that turn, "inferred" if clearly anchored by day transition, "unknown" if undated) ONLY for that specific turn's actual occurrence. NEVER invent dates or copy today's date onto undated historical turns. Set "isRecallOnly": true if a character is ONLY remembering/discussing an earlier event rather than experiencing a new occurrence now, and extract separate events per turn without merging distinct occurrences across turns.
 
 Return valid JSON ONLY matching:
 {
@@ -470,7 +506,7 @@ Return valid JSON ONLY matching:
           { "category": "revealed_info"|"secret"|"discovery"|"decision"|"settled_fact", "summary": "...", "subjects": ["..."], "knownBy": ["..."], "doNotRequestion": true, "confidence": "confirmed"|"inferred"|"needs_review", "evidenceQuote": "..." }
         ],
         "events": [
-          { "category": "event"|"consequence"|"conflict"|"unresolved_task", "summary": "...", "participants": ["..."], "witnessedBy": ["..."], "resolved": true|false, "confidence": "confirmed"|"inferred"|"needs_review", "evidenceQuote": "..." }
+          { "category": "event"|"consequence"|"conflict"|"unresolved_task"|"class_attendance"|"milestone", "chronologicalEventType": "event"|"class_attendance"|"milestone"|"first_day", "subjectName": "Optional class subject (e.g. Charms)", "inBookDate": "Optional in-book date ONLY if stated/anchored in this turn", "inBookTimeOfDay": "Optional morning/afternoon/evening/night", "temporalConfidence": "confirmed"|"inferred"|"unknown", "temporalStatus": "historical"|"ongoing"|"recurring"|"current", "isRecallOnly": false, "recalledBy": "Optional speaker recalling an earlier event", "location": "Optional location", "summary": "...", "participants": ["..."], "witnessedBy": ["..."], "resolved": true|false, "confidence": "confirmed"|"inferred"|"needs_review", "evidenceQuote": "..." }
         ],
         "relationships": [
           { "participants": ["Name1", "Name2"], "type": "shared_experience"|"trust"|"conflict"|"alliance"|"betrayal"|"romantic"|"other", "summary": "...", "impact": "...", "confidence": "confirmed"|"inferred"|"needs_review", "evidenceQuote": "..." }
@@ -625,6 +661,39 @@ export async function runHistoricalMemoryBackfill(params: {
     });
   }
 
+  const lastEligibleTurnIndex =
+    turnGroups.length > 0 ? turnGroups[turnGroups.length - 1].turnIndex : -1;
+  const fallbackYear = params.activeBook?.storyTimeline?.currentStoryYear;
+  const rawBookDate = params.activeBook?.storyTimeline?.currentStoryDate;
+  const bookCurrentDateCanonical = rawBookDate
+    ? extractCanonicalCalendarDateFromText(rawBookDate, fallbackYear) || rawBookDate
+    : undefined;
+
+  // Pre-compute deterministic turn-by-turn historical date contexts across ALL turn groups
+  // so resumable batch processing preserves exact running date context without ever stamping
+  // today's date onto earlier undated turns.
+  const histContextByTurnIndex = new Map<
+    number,
+    ReturnType<typeof resolveHistoricalTurnDateContext>
+  >();
+  let runningHistDate: string | undefined;
+  let runningHistTime: InBookTimeOfDay | undefined;
+  for (const grp of turnGroups) {
+    const isLatestTurn = grp.turnIndex === lastEligibleTurnIndex;
+    const ctxForTurn = resolveHistoricalTurnDateContext({
+      turnText: grp.turnText,
+      playerAction: grp.playerAction,
+      previousTurnDate: runningHistDate,
+      previousTurnTime: runningHistTime,
+      fallbackYear,
+      currentStoryDate: bookCurrentDateCanonical,
+      isLatestTurn,
+    });
+    histContextByTurnIndex.set(grp.turnIndex, ctxForTurn);
+    if (ctxForTurn.nextRunningDate) runningHistDate = ctxForTurn.nextRunningDate;
+    if (ctxForTurn.nextRunningTime) runningHistTime = ctxForTurn.nextRunningTime;
+  }
+
   let pendingTurns = turnGroups.filter(
     (g) => g.messageIds.length > 0 && !g.messageIds.every((id) => processedSet.has(id))
   );
@@ -659,6 +728,10 @@ export async function runHistoricalMemoryBackfill(params: {
     for (const group of batch) {
       const aiForTurn = aiResults.get(group.turnIndex);
       const explicitLocHint = aiForTurn?.locationName || group.locationHint;
+      const isLatestTurn = group.turnIndex === lastEligibleTurnIndex;
+      const histDateCtx = histContextByTurnIndex.get(group.turnIndex) || {
+        temporalConfidence: 'unknown' as TemporalConfidence,
+      };
 
       const turnCharacters = group.speakerNames
         .filter((name) => normalizeAssetSlug(name) !== normalizeAssetSlug(protagonistName))
@@ -691,6 +764,21 @@ export async function runHistoricalMemoryBackfill(params: {
       };
 
       const witnesses = collectWitnessesFromTurn(syntheticTurn, params.ctx);
+      const turnScopedTimeline: StoryTimelineSnapshot = {
+        ...(histDateCtx.inBookDate ? { currentStoryDate: histDateCtx.inBookDate } : {}),
+        ...(histDateCtx.inBookTimeOfDay
+          ? { currentTimeOfDay: histDateCtx.inBookTimeOfDay }
+          : {}),
+        ...(typeof fallbackYear === 'number' ? { currentStoryYear: fallbackYear } : {}),
+        ...(params.activeBook?.storyTimeline?.currentYearLabel
+          ? { currentYearLabel: params.activeBook.storyTimeline.currentYearLabel }
+          : {}),
+        ...(params.activeBook?.currentChapter
+          ? { chapterLabel: params.activeBook.currentChapter }
+          : {}),
+        updatedAt: group.timestamp,
+      };
+
       const deterministicUpdates = detectConservativeMemoryUpdatesFromBeat({
         playerAction: group.playerAction,
         turnText: group.turnText,
@@ -698,9 +786,37 @@ export async function runHistoricalMemoryBackfill(params: {
         ctx: params.ctx,
         markUncertainAsNeedsReview: true,
         locationHint: explicitLocHint,
+        existingMemory: workingMemory,
+        timelineSnapshot: turnScopedTimeline,
+        chapterLabel: params.activeBook?.currentChapter,
+        skipCurrentDateFallback: !isLatestTurn,
+        historicalDateContext: {
+          inBookDate: histDateCtx.inBookDate,
+          inBookTimeOfDay: histDateCtx.inBookTimeOfDay,
+          temporalConfidence: histDateCtx.temporalConfidence,
+        },
       });
 
       const aiMem = aiForTurn?.memoryUpdates;
+      // Guardrail: never allow AI batch extractor to hallucinate today's date onto an undated historical turn
+      const sanitizedAiEvents = (aiMem?.events || []).map((ev) => {
+        if (
+          !isLatestTurn &&
+          histDateCtx.temporalConfidence === 'unknown' &&
+          ev.inBookDate &&
+          bookCurrentDateCanonical &&
+          (extractCanonicalCalendarDateFromText(ev.inBookDate, fallbackYear) || ev.inBookDate) ===
+            bookCurrentDateCanonical
+        ) {
+          return {
+            ...ev,
+            inBookDate: undefined,
+            temporalConfidence: 'unknown' as TemporalConfidence,
+          };
+        }
+        return ev;
+      });
+
       const mergedPayload: TurnMemoryUpdatePayload = aiMem
         ? {
             agreements:
@@ -712,7 +828,7 @@ export async function runHistoricalMemoryBackfill(params: {
               ...(deterministicUpdates.facts || []),
             ],
             events: [
-              ...(aiMem.events || []),
+              ...sanitizedAiEvents,
               ...(deterministicUpdates.events || []),
             ],
             characterKnowledge: [
@@ -750,6 +866,10 @@ export async function runHistoricalMemoryBackfill(params: {
           sourceTurnIndex: group.turnIndex,
           extractedFromLegacy: true,
           locationHint: explicitLocHint,
+          activeBook: params.activeBook,
+          timelineSnapshot: turnScopedTimeline,
+          isHistoricalTurn: !isLatestTurn,
+          temporalConfidenceOverride: histDateCtx.temporalConfidence,
         });
         workingMemory = merged.nextMemory;
         batchUpdatesApplied += merged.updatesAppliedCount;
@@ -793,6 +913,14 @@ export async function runHistoricalMemoryBackfill(params: {
         : {}),
     };
     workingMemory.updatedAt = Date.now();
+    syncCompletedActivitiesIndex(workingMemory);
+    workingMemory.timelineSnapshot = resolveAuthoritativeStoryTimeline({
+      book: params.activeBook,
+      story: workingStory,
+      storyMemory: workingMemory,
+    });
+    workingMemory.chronologyVersion = 2;
+    workingMemory.temporalVersion = 3;
 
     // Non-destructive update: ONLY `storyMemory` changes; `parsedMessages`, `continuationPoint`,
     // Story Bible, Game Bible, and character profiles remain byte-for-byte untouched!
@@ -838,6 +966,14 @@ export async function runHistoricalMemoryBackfill(params: {
       completedAt: Date.now(),
       lastBatchAt: Date.now(),
     };
+    syncCompletedActivitiesIndex(workingMemory);
+    workingMemory.timelineSnapshot = resolveAuthoritativeStoryTimeline({
+      book: params.activeBook,
+      story: workingStory,
+      storyMemory: workingMemory,
+    });
+    workingMemory.chronologyVersion = 2;
+    workingMemory.temporalVersion = 3;
     workingStory = {
       ...workingStory,
       storyMemory: workingMemory,

@@ -2,14 +2,21 @@ import {
   HARRY_POTTER_DEFAULT_COLLECTION,
 } from '../src/data/harryPotterCanonSeed';
 import {
+  CANON_IMPORT_ROLLBACK_BACKUP_KEY,
+  applyValidatedCanonImportEntries,
   collectEffectiveBookDeviations,
   createCanonCollection,
+  detectCanonImportBatches,
   getDefaultCanonCollections,
   importCanonEntriesFromText,
   loadCanonCollections,
+  loadCanonRollbackBackups,
   resolveBookCanonConfig,
+  restoreCanonRollbackBackup,
   retrieveRelevantCanonForPrompt,
+  rollbackCanonImportBatch,
   saveCanonCollections,
+  validateAndParseCanonImport,
 } from '../src/services/canonKnowledgeService';
 import {
   applyCanonicalCorrectionsToTurn,
@@ -618,6 +625,43 @@ async function runTests() {
       uncertainRes.entry.verificationStatus === 'uncertain_needs_review',
       'Forum/community-only lookup must be marked uncertain_needs_review'
     );
+
+    // 6d. HTTP 402 prepayment credits depleted payload (even if raw JSON) unwraps cleanly
+    let caught402: any = null;
+    try {
+      await lookupExternalCanonReference({
+        query: 'Astoria Greengrass',
+        collection: HARRY_POTTER_DEFAULT_COLLECTION,
+        repository: repo,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: JSON.stringify({
+                error: {
+                  code: 402,
+                  message:
+                    'Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.',
+                  status: 'RESOURCE_EXHAUSTED',
+                },
+              }),
+              errorCode: 'PREPAYMENT_CREDITS_DEPLETED',
+              isInsufficientBalance: true,
+              unavailable: true,
+            }),
+            { status: 402, headers: { 'Content-Type': 'application/json' } }
+          ),
+      });
+    } catch (err) {
+      caught402 = err;
+    }
+    assert(
+      caught402 &&
+        caught402.status === 402 &&
+        caught402.isInsufficientBalance === true &&
+        !String(caught402.message).startsWith('{') &&
+        String(caught402.message).includes('prepayment credits are depleted'),
+      'HTTP 402 canon lookup error must unwrap nested JSON into a clean actionable message'
+    );
   }
 
   // 7. Multi-Universe Extensibility & Non-Destructive Collection Persistence
@@ -672,6 +716,243 @@ async function runTests() {
       mistbornRetrieval.retrievedEntries.some((e) => e.canonicalName === 'Vin') &&
         !mistbornRetrieval.retrievedEntries.some((e) => e.canonicalName === 'Hermione Granger'),
       'Custom Mistborn book retrieves Mistborn canon without leaking Harry Potter canon'
+    );
+  }
+
+  // 8. Accidental ~400-Record Plain-Text Import Forensic Detection, Safe Rollback & Recoverable Backup
+  {
+    const repo = new InMemoryFullRepo();
+    const defaults = await loadCanonCollections(repo);
+    const hpBase = defaults.find((c) => c.id === 'canon_harry_potter')!;
+    const preExistingCount = hpBase.entries.length;
+
+    // Add a manual single custom entry and an external_cached entry that existed BEFORE the accidental import
+    const manualTs = 1_760_000_000_000;
+    const manualEntry = {
+      id: `harry_potter_character_andromeda_tonks_${manualTs.toString(36)}`,
+      universeId: hpBase.id,
+      category: 'character' as const,
+      canonicalName: 'Andromeda Tonks',
+      aliases: ['Andromeda Black'],
+      attributes: { house: 'Slytherin' },
+      description: 'Ted Tonks wife and Nymphadora Tonks mother.',
+      sourceReferences: [
+        {
+          title: 'User Custom Canon Entry',
+          sourceType: 'user_imported' as const,
+          reliability: 'authoritative' as const,
+          retrievedAt: manualTs,
+        },
+      ],
+      verificationStatus: 'user_custom' as const,
+      isCustomOrEdited: true,
+      createdAt: manualTs,
+      updatedAt: manualTs,
+    };
+
+    const cachedEntry = {
+      id: 'ext_cached_niffler',
+      universeId: hpBase.id,
+      category: 'object_spell' as const,
+      canonicalName: 'Niffler',
+      aliases: [],
+      attributes: { classification: 'XXX' },
+      description: 'Treasure-seeking magical creature.',
+      sourceReferences: [
+        {
+          title: 'Wizarding World',
+          sourceType: 'wizarding_world' as const,
+          reliability: 'authoritative' as const,
+          retrievedAt: manualTs - 5000,
+        },
+      ],
+      verificationStatus: 'external_cached' as const,
+      createdAt: manualTs - 5000,
+      updatedAt: manualTs - 5000,
+    };
+
+    // Simulate 400 accidental records created by the old plain-text line parser
+    const accidentalTs = 1_760_005_555_000;
+    const ts36 = accidentalTs.toString(36);
+    const accidentalEntries = Array.from({ length: 400 }, (_, idx) => {
+      const lineSnippet = `Chapter line ${idx + 1}, Harry walked down the corridor toward the Great Hall.`;
+      return {
+        id: `harry_potter_character_line_${idx}_${ts36}_${idx}`,
+        universeId: hpBase.id,
+        category: 'character' as const,
+        canonicalName: lineSnippet,
+        aliases: [],
+        attributes: {},
+        description: `Imported canon note for ${lineSnippet}.`,
+        sourceReferences: [
+          {
+            title: 'User Reference Notes',
+            sourceType: 'user_imported' as const,
+            reliability: 'authoritative' as const,
+            retrievedAt: accidentalTs,
+          },
+        ],
+        verificationStatus: 'user_custom' as const,
+        isCustomOrEdited: true,
+        createdAt: accidentalTs,
+        updatedAt: accidentalTs,
+      };
+    });
+
+    const pollutedCollection = {
+      ...hpBase,
+      entries: [...hpBase.entries, manualEntry, cachedEntry, ...accidentalEntries],
+      updatedAt: accidentalTs,
+    };
+    const collections = defaults.map((c) => (c.id === hpBase.id ? pollutedCollection : c));
+    await saveCanonCollections(collections, repo);
+
+    // 8a. Inspect & detect ONLY the 400 accidental records
+    const batches = detectCanonImportBatches(collections);
+    assert(batches.length === 1, `Expected 1 detected import batch, got ${batches.length}`);
+    const batch = batches[0];
+    assert(batch.entryCount === 400, `Expected exactly 400 records in batch, got ${batch.entryCount}`);
+    assert(
+      batch.preExistingCount === preExistingCount + 2,
+      `Expected ${preExistingCount + 2} pre-existing records preserved, got ${batch.preExistingCount}`
+    );
+    assert(
+      batch.looksLikePlainTextMisparse === true,
+      'Accidental 400-line prose batch must be flagged as looksLikePlainTextMisparse'
+    );
+    assert(
+      !batch.entryIds.includes(manualEntry.id) && !batch.entryIds.includes(cachedEntry.id),
+      'Manual single entry and external_cached entry must NEVER be selected for batch deletion'
+    );
+
+    // 8b. Unconfirmed rollback must refuse to delete anything
+    let refusedUnconfirmed = false;
+    try {
+      await rollbackCanonImportBatch({
+        collections,
+        batchKey: batch.batchKey,
+        confirmed: false,
+        repository: repo,
+      });
+    } catch {
+      refusedUnconfirmed = true;
+    }
+    assert(refusedUnconfirmed, 'Rollback MUST fail if confirmed !== true');
+
+    // 8c. Confirmed rollback saves backup FIRST, deletes ONLY the 400 records, preserves everything else
+    const rollbackRes = await rollbackCanonImportBatch({
+      collections,
+      batchKey: batch.batchKey,
+      confirmed: true,
+      repository: repo,
+    });
+    assert(rollbackRes.removedCount === 400, 'Confirmed rollback must remove exactly 400 entries');
+    assert(
+      rollbackRes.preservedCount === preExistingCount + 2,
+      'Confirmed rollback must preserve all pre-existing + manual + cached entries'
+    );
+
+    const afterRollbackCols = await loadCanonCollections(repo);
+    const cleanedHp = afterRollbackCols.find((c) => c.id === hpBase.id)!;
+    assert(
+      cleanedHp.entries.length === preExistingCount + 2 &&
+        cleanedHp.entries.some((e) => e.id === manualEntry.id) &&
+        cleanedHp.entries.some((e) => e.id === cachedEntry.id) &&
+        cleanedHp.entries.every((e) => !e.id.includes(`_${ts36}_`)),
+      'After rollback, ONLY the 400 accidental records are gone and all prior records remain'
+    );
+
+    const savedBackups = await loadCanonRollbackBackups(repo);
+    assert(
+      savedBackups.length === 1 &&
+        savedBackups[0].deletedCount === 400 &&
+        repo.settings.has(CANON_IMPORT_ROLLBACK_BACKUP_KEY),
+      'Recoverable backup of all 400 deleted entries must be persisted before deletion'
+    );
+
+    // 8d. Recoverable backup can restore safely if needed
+    const restored = await restoreCanonRollbackBackup({
+      collections: afterRollbackCols,
+      backupId: savedBackups[0].backupId,
+      repository: repo,
+    });
+    assert(restored.restoredCount === 400, 'Restore backup should bring back 400 entries cleanly');
+  }
+
+  // 9. Import Prevention: Extension, Prose Rejection, No Broken-JSON Fallback, Atomicity & Preview Confirmation
+  {
+    const col = createCanonCollection({ name: 'Test Canon', description: 'Validation test' });
+
+    // 9a. Unsupported file extension rejected
+    const badExt = validateAndParseCanonImport(col, 'Sirius Black | character | house: Gryffindor | Marauder.', {
+      fileName: 'notes.pdf',
+    });
+    assert(!badExt.ok && badExt.entries.length === 0, 'Unsupported .pdf extension must be rejected');
+
+    // 9b. Unformatted .txt prose rejected completely (0 records)
+    const proseTxt = [
+      'It was a dark and stormy night in Hogwarts.',
+      'Harry looked across the courtyard.',
+      'Ron dropped his Chocolate Frog card.',
+    ].join('\n');
+    const proseAttempt = importCanonEntriesFromText(col, proseTxt, 'novel.txt', {
+      fileName: 'novel.txt',
+    });
+    assert(
+      proseAttempt.importedCount === 0 &&
+        proseAttempt.updatedCollection.entries.length === 0 &&
+        Boolean(proseAttempt.error),
+      'Plain .txt prose must be rejected with 0 records created'
+    );
+
+    // 9c. Broken JSON must NOT fall back to line parser
+    const brokenJson = '[\n  { "canonicalName": "Harry", \n';
+    const brokenJsonAttempt = importCanonEntriesFromText(col, brokenJson, 'broken.json', {
+      fileName: 'broken.json',
+    });
+    assert(
+      brokenJsonAttempt.importedCount === 0 &&
+        brokenJsonAttempt.updatedCollection.entries.length === 0 &&
+        String(brokenJsonAttempt.error).toLowerCase().includes('json'),
+      'Broken JSON must fail strictly as JSON with zero fallback record creation'
+    );
+
+    // 9d. Atomic validation: 2 valid lines + 1 bad line = 0 records created
+    const partialBadLines = [
+      'Vin | character | metal: Mistborn | Street urchin from Luthadel.',
+      'Kelsier | character | metal: Mistborn | Survivor of Hathsin.',
+      'This third line is missing pipe delimiters entirely',
+    ].join('\n');
+    const partialAttempt = importCanonEntriesFromText(col, partialBadLines, 'notes.txt', {
+      fileName: 'notes.txt',
+    });
+    assert(
+      partialAttempt.importedCount === 0 && partialAttempt.updatedCollection.entries.length === 0,
+      'Atomic import must reject entire file when any line fails validation'
+    );
+
+    // 9e. Large valid import (>=10 entries) sets requiresConfirmation + stamps importBatchId
+    const twelveValidLines = Array.from(
+      { length: 12 },
+      (_, idx) =>
+        `Entity ${idx + 1} | character | role: Wizard ${idx + 1} | Valid canon description ${idx + 1}.`
+    ).join('\n');
+    const validatedLarge = validateAndParseCanonImport(col, twelveValidLines, {
+      fileName: 'valid_notes.txt',
+      sourceLabel: 'Valid Notes',
+    });
+    assert(
+      validatedLarge.ok &&
+        validatedLarge.entries.length === 12 &&
+        validatedLarge.requiresConfirmation === true &&
+        Boolean(validatedLarge.batchId) &&
+        validatedLarge.entries.every((e) => e.importBatchId === validatedLarge.batchId),
+      'Large valid import must pass validation, stamp importBatchId, and require confirmation'
+    );
+    const committedLarge = applyValidatedCanonImportEntries(col, validatedLarge.entries);
+    assert(
+      committedLarge.entries.length === 12,
+      'Applying validated preview entries commits all 12 records cleanly'
     );
   }
 

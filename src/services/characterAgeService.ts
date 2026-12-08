@@ -7,10 +7,12 @@ import {
   AgeProgressionPolicy,
   BookCharacterAgeState,
   BookCharacterAgeStatus,
+  BookCharacterOutfitState,
   BookDetectedAgeSuggestion,
   BookRecord,
   CharacterAsset,
   CharacterExpression,
+  OutfitCategory,
   SerializedAgeAppearanceEntry,
   SerializedAgeAppearanceHistoryEntry,
   SerializedAgeAppearanceVariant,
@@ -22,6 +24,14 @@ import {
 } from '../types/vn';
 import type { IAssetRepository } from './storage/assetRepository';
 import { assetRepository } from './storage/assetRepository';
+import { normalizeAssetSlug } from './assetMatcher';
+
+/**
+ * Sentinel passed to `resolveCharacterSpriteForStage` when callers explicitly want
+ * the character's designated default outfit (explicit defaultOutfitId if set, else base expressions)
+ * without applying any active book outfit override.
+ */
+export const DEFAULT_OUTFIT_SENTINEL = '__default_outfit__';
 
 export interface ResolvedCharacterSprite {
   status: 'resolved' | 'silhouette';
@@ -49,6 +59,7 @@ export interface ResolvedBookCharacterAgeState {
   ageStatus: BookCharacterAgeStatus;
   activeAppearanceId?: string;
   activeOutfitId?: string;
+  outfitState?: BookCharacterOutfitState;
   currentAppearanceAge?: number;
   pendingAppearanceAge?: number;
   pendingAppearanceStatus: AgePendingResolutionStatus;
@@ -182,6 +193,7 @@ export function getAppearanceVariantsForAge(
         defaultExpression: entry.defaultExpression || Object.keys(entry.expressions || {})[0] || 'neutral',
         outfits: entry.outfits,
         activeOutfitId: entry.activeOutfitId,
+        defaultOutfitId: entry.defaultOutfitId,
         createdAt: entry.createdAt,
         updatedAt: entry.updatedAt,
       },
@@ -340,6 +352,7 @@ export function getBookCharacterAgeState(
       ageStatus: status,
       activeAppearanceId: explicit.activeAppearanceId,
       activeOutfitId: explicit.activeOutfitId,
+      outfitState: explicit.outfitState,
       currentAppearanceAge: explicit.currentAppearanceAge,
       pendingAppearanceAge: explicit.pendingAppearanceAge,
       pendingAppearanceStatus: explicit.pendingAppearanceStatus || 'none',
@@ -494,6 +507,24 @@ function pickExpressionFromMap(
     if (matchedKey) {
       return { expr: expressions[matchedKey], slug: matchedKey };
     }
+    const slugReq = normalizeAssetSlug(lowerReq);
+    if (slugReq) {
+      const byNormalizedSlug = keys.find((k) => normalizeAssetSlug(k) === slugReq);
+      if (byNormalizedSlug) {
+        return { expr: expressions[byNormalizedSlug], slug: byNormalizedSlug };
+      }
+      const byLabel = keys.find((k) => {
+        const lbl = expressions[k]?.label?.trim().toLowerCase();
+        return lbl ? lbl === lowerReq || normalizeAssetSlug(lbl) === slugReq : false;
+      });
+      if (byLabel) {
+        return { expr: expressions[byLabel], slug: byLabel };
+      }
+    }
+  }
+
+  if (expressions.neutral?.blobId && (!defaultExpression || defaultExpression === 'neutral')) {
+    return { expr: expressions.neutral, slug: 'neutral' };
   }
 
   if (defaultExpression && expressions[defaultExpression]?.blobId) {
@@ -520,8 +551,16 @@ function resolveFromAgeEntry(
   const effectiveDefaultExpr = activeVariant?.defaultExpression || entry.defaultExpression;
   const effectiveOutfitsMap = activeVariant?.outfits || entry.outfits || {};
   const outfitsList = Object.values(effectiveOutfitsMap);
+  const explicitDefaultOutfitId =
+    activeVariant?.defaultOutfitId ||
+    entry.defaultOutfitId ||
+    outfitsList.find((o) => o.isDefault)?.id;
+  // Never fall back globally to activeVariant.activeOutfitId / entry.activeOutfitId!
+  // Outfits must be either explicitly requested (contextual / book state) or the designated default outfit.
   const targetOutfitId =
-    requestedOutfitId || activeVariant?.activeOutfitId || entry.activeOutfitId;
+    requestedOutfitId === DEFAULT_OUTFIT_SENTINEL
+      ? explicitDefaultOutfitId
+      : requestedOutfitId || explicitDefaultOutfitId;
   const activeOutfit = targetOutfitId ? effectiveOutfitsMap[targetOutfitId] : undefined;
 
   if (activeOutfit) {
@@ -679,6 +718,7 @@ export function resolveCharacterSpriteForStage(
           (context.bookAgeState.currentAge !== undefined ? 'known' : 'unspecified'),
         activeAppearanceId: context.bookAgeState.activeAppearanceId,
         activeOutfitId: context.bookAgeState.activeOutfitId,
+        outfitState: context.bookAgeState.outfitState,
         currentAppearanceAge: context.bookAgeState.currentAppearanceAge,
         pendingAppearanceAge: context.bookAgeState.pendingAppearanceAge,
         pendingAppearanceStatus: context.bookAgeState.pendingAppearanceStatus || 'none',
@@ -705,7 +745,10 @@ export function resolveCharacterSpriteForStage(
   }
 
   const targetAge = typeof bookState.currentAge === 'number' ? bookState.currentAge : null;
-  const effectiveOutfitId = requestedOutfitId || bookState.activeOutfitId;
+  const effectiveOutfitId =
+    requestedOutfitId === DEFAULT_OUTFIT_SENTINEL
+      ? DEFAULT_OUTFIT_SENTINEL
+      : requestedOutfitId || bookState.activeOutfitId;
   const effectiveAppearanceId = context?.appearanceId || bookState.activeAppearanceId;
 
   // Case 1: Character without a known numeric age in this book -> seamless unaged rendering
@@ -1210,7 +1253,11 @@ export async function setBookCharacterAge(
 export async function selectBookCharacterAppearance(
   book: BookRecord,
   char: CharacterAsset,
-  selection: { appearanceId?: string; outfitId?: string },
+  selection: {
+    appearanceId?: string;
+    outfitId?: string;
+    outfitState?: BookCharacterOutfitState;
+  },
   repo: IAssetRepository = assetRepository
 ): Promise<{ book: BookRecord; state: BookCharacterAgeState }> {
   const allBooks = await repo.getBooks();
@@ -1218,16 +1265,33 @@ export async function selectBookCharacterAppearance(
   const now = Date.now();
   const stateKey = getStorageAgeStateKey(book, char);
 
+  const nextActiveOutfitId =
+    selection.outfitId !== undefined
+      ? selection.outfitId || undefined
+      : cur.activeOutfitId;
+
+  const nextOutfitState: BookCharacterOutfitState | undefined =
+    selection.outfitState !== undefined
+      ? selection.outfitState
+      : selection.outfitId !== undefined
+      ? {
+          activeOutfitId: nextActiveOutfitId,
+          source: nextActiveOutfitId ? 'manual_override' : 'default',
+          contextReason: nextActiveOutfitId
+            ? 'Manually equipped in Character Library'
+            : 'Returned to default outfit',
+          updatedAt: now,
+        }
+      : cur.outfitState;
+
   const nextState: BookCharacterAgeState = {
     characterId: char.id,
     currentAge: cur.currentAge,
     ageStatus: cur.ageStatus,
     activeAppearanceId:
       selection.appearanceId !== undefined ? selection.appearanceId : cur.activeAppearanceId,
-    activeOutfitId:
-      selection.outfitId !== undefined
-        ? selection.outfitId || undefined
-        : cur.activeOutfitId,
+    activeOutfitId: nextActiveOutfitId,
+    outfitState: nextOutfitState,
     currentAppearanceAge: cur.currentAge ?? cur.currentAppearanceAge,
     pendingAppearanceAge: cur.pendingAppearanceAge,
     pendingAppearanceStatus: cur.pendingAppearanceStatus,
@@ -1488,11 +1552,28 @@ export interface SaveAgeAppearanceParams {
     outfitId: string;
     outfitName: string;
     outfitDescription?: string;
+    outfitCategory?: OutfitCategory;
+    outfitContextTags?: string[];
+    setAsDefault?: boolean;
     expressionSlug: string;
     expressionLabel: string;
     blob: Blob;
   }[];
+  reusedOutfitUploads?: {
+    outfitId: string;
+    outfitName: string;
+    outfitDescription?: string;
+    outfitCategory?: OutfitCategory;
+    outfitContextTags?: string[];
+    setAsDefault?: boolean;
+    expressionSlug: string;
+    expressionLabel: string;
+    expr: CharacterExpression;
+  }[];
+  defaultOutfitId?: string | null;
+  setOutfitAsDefault?: boolean;
   activeOutfitId?: string;
+  makeOutfitActive?: boolean;
   makeActive?: boolean;
   // Multi-appearance per age & book-isolation options
   variantId?: string;
@@ -1614,6 +1695,8 @@ export async function saveCharacterAgeAppearance(
     ...(params.outfits || {}),
   };
 
+  let requestedDefaultOutfitId: string | null | undefined = params.defaultOutfitId;
+
   if (params.newOutfitUploads?.length) {
     for (const ou of params.newOutfitUploads) {
       const cleanOutfitId = ou.outfitId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'outfit';
@@ -1633,14 +1716,77 @@ export async function saveCharacterAgeAppearance(
         },
       };
 
+      const shouldSetDefault = Boolean(ou.setAsDefault || params.setOutfitAsDefault);
+      if (shouldSetDefault) {
+        requestedDefaultOutfitId = cleanOutfitId;
+      }
+
       mergedOutfits[cleanOutfitId] = {
         id: cleanOutfitId,
         name: ou.outfitName || prevOutfit?.name || cleanOutfitId,
         description: ou.outfitDescription ?? prevOutfit?.description,
+        category: ou.outfitCategory ?? prevOutfit?.category,
+        contextTags:
+          ou.outfitContextTags !== undefined ? ou.outfitContextTags : prevOutfit?.contextTags,
+        isDefault: shouldSetDefault ? true : prevOutfit?.isDefault,
+        createdAt: prevOutfit?.createdAt || now,
         expressions: outfitExprs,
         defaultExpression:
           prevOutfit?.defaultExpression || (outfitExprs.neutral ? 'neutral' : cleanExprSlug),
         updatedAt: now,
+      };
+    }
+  }
+
+  if (params.reusedOutfitUploads?.length) {
+    for (const ou of params.reusedOutfitUploads) {
+      const cleanOutfitId = ou.outfitId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'outfit';
+      const cleanExprSlug = ou.expressionSlug.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') || 'neutral';
+      const prevOutfit = mergedOutfits[cleanOutfitId];
+      const outfitExprs: Record<string, CharacterExpression> = {
+        ...(prevOutfit?.expressions || {}),
+        [cleanExprSlug]: {
+          ...ou.expr,
+          expression: cleanExprSlug,
+          label: ou.expressionLabel || cleanExprSlug,
+          updatedAt: now,
+        },
+      };
+
+      const shouldSetDefault = Boolean(ou.setAsDefault || params.setOutfitAsDefault);
+      if (shouldSetDefault) {
+        requestedDefaultOutfitId = cleanOutfitId;
+      }
+
+      mergedOutfits[cleanOutfitId] = {
+        id: cleanOutfitId,
+        name: ou.outfitName || prevOutfit?.name || cleanOutfitId,
+        description: ou.outfitDescription ?? prevOutfit?.description,
+        category: ou.outfitCategory ?? prevOutfit?.category,
+        contextTags:
+          ou.outfitContextTags !== undefined ? ou.outfitContextTags : prevOutfit?.contextTags,
+        isDefault: shouldSetDefault ? true : prevOutfit?.isDefault,
+        createdAt: prevOutfit?.createdAt || now,
+        expressions: outfitExprs,
+        defaultExpression:
+          prevOutfit?.defaultExpression || (outfitExprs.neutral ? 'neutral' : cleanExprSlug),
+        updatedAt: now,
+      };
+    }
+  }
+
+  const nextDefaultOutfitId =
+    requestedDefaultOutfitId === null
+      ? undefined
+      : requestedDefaultOutfitId !== undefined
+      ? requestedDefaultOutfitId
+      : existingVariant?.defaultOutfitId ?? existingEntry?.defaultOutfitId;
+
+  if (requestedDefaultOutfitId !== undefined) {
+    for (const [oid, outfitObj] of Object.entries(mergedOutfits)) {
+      mergedOutfits[oid] = {
+        ...outfitObj,
+        isDefault: requestedDefaultOutfitId !== null && oid === nextDefaultOutfitId,
       };
     }
   }
@@ -1657,6 +1803,8 @@ export async function saveCharacterAgeAppearance(
       ? 'neutral'
       : exprKeys[0] || 'neutral';
 
+  // Adding outfits must NEVER overwrite the variant/entry default or globally activate the outfit.
+  // Only store activeOutfitId on the variant if explicitly provided without being strictly scoped to book-only override.
   const updatedVariant: AgeAppearanceVariant = {
     id: requestedVariantId,
     name:
@@ -1670,7 +1818,8 @@ export async function saveCharacterAgeAppearance(
     expressions: mergedExpressions,
     defaultExpression: resolvedDefaultExpr,
     outfits: Object.keys(mergedOutfits).length > 0 ? mergedOutfits : undefined,
-    activeOutfitId: params.activeOutfitId ?? existingVariant?.activeOutfitId,
+    defaultOutfitId: nextDefaultOutfitId,
+    activeOutfitId: existingVariant?.activeOutfitId,
     createdAt: existingVariant?.createdAt || now,
     updatedAt: now,
   };
@@ -1689,7 +1838,8 @@ export async function saveCharacterAgeAppearance(
     expressions: primaryVariant.expressions,
     defaultExpression: primaryVariant.defaultExpression,
     outfits: primaryVariant.outfits,
-    activeOutfitId: primaryVariant.activeOutfitId ?? existingEntry?.activeOutfitId,
+    defaultOutfitId: primaryVariant.defaultOutfitId ?? existingEntry?.defaultOutfitId,
+    activeOutfitId: existingEntry?.activeOutfitId,
     defaultVariantId: nextDefaultVariantId,
     variants: normalizedVariants,
     createdAt: existingEntry?.createdAt || now,
@@ -1796,12 +1946,25 @@ export async function saveCharacterAgeAppearance(
         ? bookAgeState.currentAge
         : targetAge;
     const bookResolved = nextBookCurrentAge === targetAge;
+    const explicitBookOutfitId =
+      params.makeOutfitActive && params.activeOutfitId ? params.activeOutfitId : undefined;
+    const preservedBookOutfitId = explicitBookOutfitId ?? bookAgeState?.activeOutfitId;
+    const nextBookOutfitState: BookCharacterOutfitState | undefined = explicitBookOutfitId
+      ? {
+          activeOutfitId: explicitBookOutfitId,
+          source: 'manual_override',
+          contextReason: 'Equipped when adding outfit',
+          updatedAt: now,
+        }
+      : bookAgeState?.outfitState;
+
     const nextBookState: BookCharacterAgeState = {
       characterId: updatedChar.id,
       currentAge: nextBookCurrentAge,
       ageStatus: 'known',
       activeAppearanceId: requestedVariantId,
-      activeOutfitId: params.activeOutfitId ?? bookAgeState?.activeOutfitId,
+      activeOutfitId: preservedBookOutfitId,
+      ...(nextBookOutfitState ? { outfitState: nextBookOutfitState } : {}),
       currentAppearanceAge: targetAge,
       pendingAppearanceAge: bookResolved ? undefined : nextBookCurrentAge,
       pendingAppearanceStatus: bookResolved ? 'none' : 'keep_previous',
@@ -1907,6 +2070,7 @@ export async function setDefaultAppearanceForAge(
     expressions: { ...targetVariant.expressions },
     defaultExpression: targetVariant.defaultExpression,
     outfits: targetVariant.outfits ? { ...targetVariant.outfits } : undefined,
+    defaultOutfitId: targetVariant.defaultOutfitId,
     activeOutfitId: targetVariant.activeOutfitId,
     appearanceDescription:
       targetVariant.appearanceDescription ?? entry.appearanceDescription,
@@ -2289,6 +2453,10 @@ export async function serializeCharacterForExport(
         id: outfit.id,
         name: outfit.name,
         description: outfit.description,
+        category: outfit.category,
+        contextTags: outfit.contextTags,
+        isDefault: outfit.isDefault,
+        createdAt: outfit.createdAt,
         expressions: await serializeExprMap(outfit.expressions),
         defaultExpression: outfit.defaultExpression,
         updatedAt: outfit.updatedAt,
@@ -2310,6 +2478,7 @@ export async function serializeCharacterForExport(
         expressions: await serializeExprMap(variant.expressions),
         defaultExpression: variant.defaultExpression,
         outfits: await serializeOutfits(variant.outfits),
+        defaultOutfitId: variant.defaultOutfitId,
         activeOutfitId: variant.activeOutfitId,
         createdAt: variant.createdAt,
         updatedAt: variant.updatedAt,
@@ -2331,6 +2500,7 @@ export async function serializeCharacterForExport(
         expressions: await serializeExprMap(entry.expressions),
         defaultExpression: entry.defaultExpression,
         outfits: await serializeOutfits(entry.outfits),
+        defaultOutfitId: entry.defaultOutfitId,
         activeOutfitId: entry.activeOutfitId,
         defaultVariantId: entry.defaultVariantId,
         variants: await serializeVariants(entry.variants),
@@ -2426,6 +2596,10 @@ export async function deserializeCharacterFromImport(
         id: outfit.id,
         name: outfit.name,
         description: outfit.description,
+        category: outfit.category,
+        contextTags: outfit.contextTags,
+        isDefault: outfit.isDefault,
+        createdAt: outfit.createdAt,
         expressions: await deserializeExprMap(
           outfit.expressions,
           `${prefix}_outfit_${outfitId}`
@@ -2454,6 +2628,7 @@ export async function deserializeCharacterFromImport(
         ),
         defaultExpression: variant.defaultExpression,
         outfits: await deserializeOutfits(variant.outfits, `${prefix}_var_${varId}`),
+        defaultOutfitId: variant.defaultOutfitId,
         activeOutfitId: variant.activeOutfitId,
         createdAt: variant.createdAt || timestamp,
         updatedAt: variant.updatedAt || timestamp,
@@ -2475,6 +2650,7 @@ export async function deserializeCharacterFromImport(
         expressions: await deserializeExprMap(entry.expressions, `age${ageKey}`),
         defaultExpression: entry.defaultExpression,
         outfits: await deserializeOutfits(entry.outfits, `age${ageKey}`),
+        defaultOutfitId: entry.defaultOutfitId,
         activeOutfitId: entry.activeOutfitId,
         defaultVariantId: entry.defaultVariantId,
         variants: await deserializeVariants(entry.variants, `age${ageKey}`),
@@ -2726,5 +2902,285 @@ export async function renameCharacterExpressionLabel(
   await repo.saveCharacter(updated);
   return updated;
 }
+
+/**
+ * Sets or clears the designated default outfit for a character's age/variant appearance.
+ * Pass `outfitId: null` or `undefined` to restore the base appearance expressions as default.
+ * Never mutates other ages or wipes existing outfits.
+ */
+export async function setDefaultOutfitForCharacterAppearance(
+  characterId: string,
+  options: {
+    age?: number;
+    variantId?: string;
+    outfitId?: string | null;
+  },
+  repo: IAssetRepository = assetRepository
+): Promise<CharacterAsset> {
+  const char = await repo.getCharacter(characterId);
+  if (!char) {
+    throw new Error(`Character "${characterId}" was not found.`);
+  }
+  const now = Date.now();
+  const targetAge =
+    options.age !== undefined
+      ? Math.max(0, Math.floor(options.age))
+      : char.currentAppearanceAge ?? char.currentAge;
+  if (targetAge === undefined) {
+    throw new Error(`No age appearance available to configure default outfit for "${char.name}".`);
+  }
+  const ageKey = String(targetAge);
+  const entry = char.ageAppearances?.[ageKey];
+  if (!entry) {
+    throw new Error(`Age ${ageKey} appearance was not found for "${char.name}".`);
+  }
+
+  const variants = getAppearanceVariantsForAge(entry);
+  const targetVarId = options.variantId || entry.defaultVariantId || variants[0]?.id || 'default';
+  const nextVariantsMap: Record<string, AgeAppearanceVariant> = { ...(entry.variants || {}) };
+  for (const v of variants) {
+    if (!nextVariantsMap[v.id]) {
+      nextVariantsMap[v.id] = v;
+    }
+  }
+
+  const targetVar = nextVariantsMap[targetVarId];
+  const outfitsSource = targetVar?.outfits || entry.outfits || {};
+  const nextDefaultOutfitId = options.outfitId ? options.outfitId : undefined;
+
+  if (nextDefaultOutfitId && !outfitsSource[nextDefaultOutfitId]) {
+    throw new Error(`Outfit "${nextDefaultOutfitId}" was not found for Age ${ageKey}.`);
+  }
+
+  const updatedOutfits: Record<string, AgeOutfitAsset> = {};
+  for (const [oid, outfit] of Object.entries(outfitsSource)) {
+    updatedOutfits[oid] = {
+      ...outfit,
+      isDefault: Boolean(nextDefaultOutfitId && oid === nextDefaultOutfitId),
+      updatedAt: now,
+    };
+  }
+
+  if (targetVar) {
+    nextVariantsMap[targetVarId] = {
+      ...targetVar,
+      outfits: Object.keys(updatedOutfits).length > 0 ? updatedOutfits : undefined,
+      defaultOutfitId: nextDefaultOutfitId,
+      updatedAt: now,
+    };
+  }
+
+  const isDefaultVariant = !entry.defaultVariantId || entry.defaultVariantId === targetVarId;
+  const nextEntry: AgeAppearanceEntry = {
+    ...entry,
+    ...(isDefaultVariant
+      ? {
+          outfits: Object.keys(updatedOutfits).length > 0 ? updatedOutfits : undefined,
+          defaultOutfitId: nextDefaultOutfitId,
+        }
+      : {}),
+    ...(Object.keys(nextVariantsMap).length > 0 ? { variants: nextVariantsMap } : {}),
+    updatedAt: now,
+  };
+
+  const updated: CharacterAsset = {
+    ...char,
+    ageAppearances: {
+      ...(char.ageAppearances || {}),
+      [ageKey]: nextEntry,
+    },
+    updatedAt: now,
+  };
+
+  await repo.saveCharacter(updated);
+  return updated;
+}
+
+/**
+ * Updates metadata (name, description, category, contextTags, optional default status) for an outfit.
+ */
+export async function updateCharacterOutfitMetadata(
+  characterId: string,
+  options: {
+    age: number;
+    variantId?: string;
+    outfitId: string;
+    name?: string;
+    description?: string;
+    category?: OutfitCategory;
+    contextTags?: string[];
+    isDefault?: boolean;
+  },
+  repo: IAssetRepository = assetRepository
+): Promise<CharacterAsset> {
+  const char = await repo.getCharacter(characterId);
+  if (!char) {
+    throw new Error(`Character "${characterId}" was not found.`);
+  }
+  const now = Date.now();
+  const ageKey = String(Math.max(0, Math.floor(options.age)));
+  const entry = char.ageAppearances?.[ageKey];
+  if (!entry) {
+    throw new Error(`Age ${ageKey} appearance was not found for "${char.name}".`);
+  }
+
+  const variants = getAppearanceVariantsForAge(entry);
+  const targetVarId = options.variantId || entry.defaultVariantId || variants[0]?.id || 'default';
+  const nextVariantsMap: Record<string, AgeAppearanceVariant> = { ...(entry.variants || {}) };
+  for (const v of variants) {
+    if (!nextVariantsMap[v.id]) {
+      nextVariantsMap[v.id] = v;
+    }
+  }
+
+  const targetVar = nextVariantsMap[targetVarId];
+  const outfitsSource = targetVar?.outfits || entry.outfits || {};
+  const targetOutfit = outfitsSource[options.outfitId];
+  if (!targetOutfit) {
+    throw new Error(`Outfit "${options.outfitId}" was not found for Age ${ageKey}.`);
+  }
+
+  const updatedOutfits: Record<string, AgeOutfitAsset> = { ...outfitsSource };
+  updatedOutfits[options.outfitId] = {
+    ...targetOutfit,
+    name: options.name !== undefined ? options.name.trim() || targetOutfit.name : targetOutfit.name,
+    description: options.description !== undefined ? options.description : targetOutfit.description,
+    category: options.category !== undefined ? options.category : targetOutfit.category,
+    contextTags: options.contextTags !== undefined ? options.contextTags : targetOutfit.contextTags,
+    isDefault: options.isDefault !== undefined ? options.isDefault : targetOutfit.isDefault,
+    updatedAt: now,
+  };
+
+  let nextDefaultOutfitId = targetVar?.defaultOutfitId ?? entry.defaultOutfitId;
+  if (options.isDefault === true) {
+    nextDefaultOutfitId = options.outfitId;
+    for (const [oid, o] of Object.entries(updatedOutfits)) {
+      updatedOutfits[oid] = { ...o, isDefault: oid === options.outfitId };
+    }
+  } else if (options.isDefault === false && nextDefaultOutfitId === options.outfitId) {
+    nextDefaultOutfitId = undefined;
+  }
+
+  if (targetVar) {
+    nextVariantsMap[targetVarId] = {
+      ...targetVar,
+      outfits: updatedOutfits,
+      defaultOutfitId: nextDefaultOutfitId,
+      updatedAt: now,
+    };
+  }
+
+  const isDefaultVariant = !entry.defaultVariantId || entry.defaultVariantId === targetVarId;
+  const nextEntry: AgeAppearanceEntry = {
+    ...entry,
+    ...(isDefaultVariant
+      ? {
+          outfits: updatedOutfits,
+          defaultOutfitId: nextDefaultOutfitId,
+        }
+      : {}),
+    ...(Object.keys(nextVariantsMap).length > 0 ? { variants: nextVariantsMap } : {}),
+    updatedAt: now,
+  };
+
+  const updated: CharacterAsset = {
+    ...char,
+    ageAppearances: {
+      ...(char.ageAppearances || {}),
+      [ageKey]: nextEntry,
+    },
+    updatedAt: now,
+  };
+
+  await repo.saveCharacter(updated);
+  return updated;
+}
+
+/**
+ * Deletes an outfit from a specific age/variant appearance and cleans up any unreferenced blobs.
+ */
+export async function deleteCharacterOutfit(
+  characterId: string,
+  options: {
+    age: number;
+    variantId?: string;
+    outfitId: string;
+  },
+  repo: IAssetRepository = assetRepository
+): Promise<CharacterAsset> {
+  const char = await repo.getCharacter(characterId);
+  if (!char) {
+    throw new Error(`Character "${characterId}" was not found.`);
+  }
+  const now = Date.now();
+  const ageKey = String(Math.max(0, Math.floor(options.age)));
+  const entry = char.ageAppearances?.[ageKey];
+  if (!entry) return char;
+
+  const variants = getAppearanceVariantsForAge(entry);
+  const targetVarId = options.variantId || entry.defaultVariantId || variants[0]?.id || 'default';
+  const nextVariantsMap: Record<string, AgeAppearanceVariant> = { ...(entry.variants || {}) };
+  for (const v of variants) {
+    if (!nextVariantsMap[v.id]) {
+      nextVariantsMap[v.id] = v;
+    }
+  }
+
+  const targetVar = nextVariantsMap[targetVarId];
+  const outfitsSource = { ...(targetVar?.outfits || entry.outfits || {}) };
+  const removedOutfit = outfitsSource[options.outfitId];
+  if (!removedOutfit) return char;
+
+  delete outfitsSource[options.outfitId];
+  const nextDefaultOutfitId =
+    (targetVar?.defaultOutfitId ?? entry.defaultOutfitId) === options.outfitId
+      ? undefined
+      : targetVar?.defaultOutfitId ?? entry.defaultOutfitId;
+
+  if (targetVar) {
+    nextVariantsMap[targetVarId] = {
+      ...targetVar,
+      outfits: Object.keys(outfitsSource).length > 0 ? outfitsSource : undefined,
+      defaultOutfitId: nextDefaultOutfitId,
+      activeOutfitId:
+        targetVar.activeOutfitId === options.outfitId ? undefined : targetVar.activeOutfitId,
+      updatedAt: now,
+    };
+  }
+
+  const isDefaultVariant = !entry.defaultVariantId || entry.defaultVariantId === targetVarId;
+  const nextEntry: AgeAppearanceEntry = {
+    ...entry,
+    ...(isDefaultVariant
+      ? {
+          outfits: Object.keys(outfitsSource).length > 0 ? outfitsSource : undefined,
+          defaultOutfitId: nextDefaultOutfitId,
+          activeOutfitId:
+            entry.activeOutfitId === options.outfitId ? undefined : entry.activeOutfitId,
+        }
+      : {}),
+    ...(Object.keys(nextVariantsMap).length > 0 ? { variants: nextVariantsMap } : {}),
+    updatedAt: now,
+  };
+
+  const updatedChar: CharacterAsset = {
+    ...char,
+    ageAppearances: {
+      ...(char.ageAppearances || {}),
+      [ageKey]: nextEntry,
+    },
+    updatedAt: now,
+  };
+
+  for (const expr of Object.values(removedOutfit.expressions || {})) {
+    if (expr?.blobId && !isBlobReferencedByCharacter(updatedChar, expr.blobId)) {
+      await repo.deleteBlob(expr.blobId);
+    }
+  }
+
+  await repo.saveCharacter(updatedChar);
+  return updatedChar;
+}
+
 
 

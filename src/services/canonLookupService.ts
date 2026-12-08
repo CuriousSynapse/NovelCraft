@@ -88,12 +88,14 @@ export async function lookupExternalCanonReference(params: {
     throw new Error('Please enter a character, location, spell, or event name to look up.');
   }
 
-  // 1. Check local verified canon database first — avoid unnecessary web search!
+  // 1. Check local canon database first — avoid unnecessary web search!
   if (!params.forceRefresh) {
     const localMatches = searchCanonEntries(params.collection, cleanQuery);
     const exactOrVerified = localMatches.find(
       (e) =>
-        e.verificationStatus === 'verified_canon' &&
+        (e.verificationStatus === 'verified_canon' ||
+          e.verificationStatus === 'external_cached' ||
+          e.verificationStatus === 'user_custom') &&
         (e.canonicalName.toLowerCase() === cleanQuery.toLowerCase() ||
           e.aliases.some((a) => a.toLowerCase() === cleanQuery.toLowerCase()))
     );
@@ -131,7 +133,32 @@ export async function lookupExternalCanonReference(params: {
 
   if (!response.ok) {
     const errPayload = await response.json().catch(() => ({}));
-    throw new Error(errPayload?.error || `External canon lookup failed (HTTP ${response.status}).`);
+    let message =
+      typeof errPayload?.error === 'string' && errPayload.error.trim()
+        ? errPayload.error.trim()
+        : `External canon lookup failed (HTTP ${response.status}).`;
+
+    // Defensive unwrap in case an upstream error string contains raw JSON
+    if (message.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(message);
+        const inner = parsed?.error?.message || parsed?.message;
+        if (typeof inner === 'string' && inner.trim()) {
+          message = inner.trim();
+        }
+      } catch {
+        // Keep message as-is
+      }
+    }
+
+    const err: any = new Error(message);
+    err.status = response.status;
+    err.errorCode = errPayload?.errorCode;
+    err.isInsufficientBalance = Boolean(
+      errPayload?.isInsufficientBalance || response.status === 402
+    );
+    err.unavailable = Boolean(errPayload?.unavailable);
+    throw err;
   }
 
   const data = await response.json();

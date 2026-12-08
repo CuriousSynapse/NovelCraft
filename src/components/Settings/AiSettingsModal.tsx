@@ -149,6 +149,19 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const [fishDefaultVoiceId, setFishDefaultVoiceId] = useState<string>(
     () => loadFishAudioSettings().defaultVoiceId
   );
+  const [fishNarratorVoiceId, setFishNarratorVoiceId] = useState<string>(() => {
+    const loaded = loadFishAudioSettings();
+    return loaded.narratorVoiceId || loaded.characterVoices['Narrator'] || '';
+  });
+  const [fishNarrativeTtsEnabled, setFishNarrativeTtsEnabled] = useState<boolean>(
+    () => loadFishAudioSettings().narrativeTtsEnabled !== false
+  );
+  const [fishDialogueTtsEnabled, setFishDialogueTtsEnabled] = useState<boolean>(
+    () => loadFishAudioSettings().dialogueTtsEnabled !== false
+  );
+  const [fishAutoPlayNarrative, setFishAutoPlayNarrative] = useState<boolean>(
+    () => loadFishAudioSettings().autoPlayNarrative !== false
+  );
   const [fishAutoEmotionEnabled, setFishAutoEmotionEnabled] = useState<boolean>(
     () => loadFishAudioSettings().autoEmotionEnabled !== false
   );
@@ -228,6 +241,10 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     clearFishAudioSettings();
     setFishAudioModel('s2-pro');
     setFishDefaultVoiceId('');
+    setFishNarratorVoiceId('');
+    setFishNarrativeTtsEnabled(true);
+    setFishDialogueTtsEnabled(true);
+    setFishAutoPlayNarrative(true);
     setFishAutoEmotionEnabled(true);
     setVoiceRows(buildInitialVoiceRows(characters, activeStory, {}));
   };
@@ -276,6 +293,10 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
       saveFishAudioSettings({
         model: fishAudioModel,
         defaultVoiceId: fishDefaultVoiceId.trim(),
+        narratorVoiceId: fishNarratorVoiceId.trim(),
+        narrativeTtsEnabled: fishNarrativeTtsEnabled,
+        dialogueTtsEnabled: fishDialogueTtsEnabled,
+        autoPlayNarrative: fishAutoPlayNarrative,
         characterVoices: nextCharacterVoices,
         autoEmotionEnabled: fishAutoEmotionEnabled,
       });
@@ -954,6 +975,91 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                     className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono placeholder:text-slate-500"
                   />
                 </div>
+              </div>
+
+              {/* Independent Narrator Voice Configuration */}
+              <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 space-y-2.5">
+                <div>
+                  <label
+                    htmlFor="fish-audio-narrator-voice-input"
+                    className="block text-[11px] font-medium text-slate-200 mb-1"
+                  >
+                    Narrator Voice <code className="text-amber-300 font-mono">reference_id</code> (Scene Narration)
+                  </label>
+                  <input
+                    id="fish-audio-narrator-voice-input"
+                    type="text"
+                    value={fishNarratorVoiceId}
+                    onChange={(e) => setFishNarratorVoiceId(e.target.value)}
+                    placeholder="Independent narrator Fish Audio reference_id (defaults to Fallback if blank)"
+                    className="w-full px-3 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono placeholder:text-slate-500"
+                  />
+                  <span className="block mt-1 text-[10px] text-slate-400">
+                    Used strictly for scene narration and narrative descriptions — kept completely separate from character voices.
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                  <label
+                    htmlFor="fish-audio-narrative-tts-toggle"
+                    className="flex items-start gap-2 p-2 rounded-lg bg-slate-950/70 border border-slate-800 cursor-pointer hover:border-slate-700 transition-colors"
+                  >
+                    <input
+                      id="fish-audio-narrative-tts-toggle"
+                      type="checkbox"
+                      checked={fishNarrativeTtsEnabled}
+                      onChange={(e) => setFishNarrativeTtsEnabled(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/40"
+                    />
+                    <div className="space-y-0.5">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Narrative Voice Playback
+                      </span>
+                      <span className="block text-[10px] text-slate-400">
+                        Enable reading narrative descriptions aloud using the Narrator voice.
+                      </span>
+                    </div>
+                  </label>
+
+                  <label
+                    htmlFor="fish-audio-dialogue-tts-toggle"
+                    className="flex items-start gap-2 p-2 rounded-lg bg-slate-950/70 border border-slate-800 cursor-pointer hover:border-slate-700 transition-colors"
+                  >
+                    <input
+                      id="fish-audio-dialogue-tts-toggle"
+                      type="checkbox"
+                      checked={fishDialogueTtsEnabled}
+                      onChange={(e) => setFishDialogueTtsEnabled(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/40"
+                    />
+                    <div className="space-y-0.5">
+                      <span className="block text-xs font-medium text-slate-200">
+                        Character Dialogue Playback
+                      </span>
+                      <span className="block text-[10px] text-slate-400">
+                        Enable character dialogue speech using each character&apos;s assigned voice.
+                      </span>
+                    </div>
+                  </label>
+                </div>
+
+                {fishNarrativeTtsEnabled && (
+                  <label
+                    htmlFor="fish-audio-autoplay-narrative-toggle"
+                    className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-slate-950/50 border border-slate-800/80 cursor-pointer hover:border-slate-700 transition-colors"
+                  >
+                    <input
+                      id="fish-audio-autoplay-narrative-toggle"
+                      type="checkbox"
+                      checked={fishAutoPlayNarrative}
+                      onChange={(e) => setFishAutoPlayNarrative(e.target.checked)}
+                      className="rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/40"
+                    />
+                    <span className="text-[11px] text-slate-300">
+                      Automatically speak narrative segment when displayed
+                    </span>
+                  </label>
+                )}
               </div>
 
               <label

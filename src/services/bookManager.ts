@@ -12,6 +12,9 @@ import {
   BookInitializationWorkflow,
   SerializedCharacterExport,
   StoryBiblePolicy,
+  SerializedCustomFontExport,
+  SerializedInteractionAssetExport,
+  DiaryEntry,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
 import { StoryImporterService } from './storyImporter';
@@ -26,7 +29,27 @@ import {
   serializeCharacterForExport,
   deserializeCharacterFromImport,
 } from './characterAgeService';
+import {
+  deleteBookPrivateInteractions,
+  deserializeInteractionFromImport,
+  isInteractionAccessibleToBook,
+  listAllInteractionAssets,
+  remapInteractionParticipantIds,
+  serializeInteractionForExport,
+} from './interactionAssetService';
 import { filterScenesForBook } from './scenePersistenceService';
+import {
+  deleteAllDiaryEntriesForBook,
+  ensureDefaultParchmentBlob,
+  getBookDiaryEntries,
+  saveDiaryEntryRecord,
+} from './diaryService';
+import {
+  importSerializedCustomFont,
+  listCustomFonts,
+  serializeCustomFontForExport,
+} from './customFontService';
+import { DEFAULT_PARCHMENT_BLOB_ID } from './diaryTimelineService';
 
 export interface CreateOptionAParams {
   title: string;
@@ -494,6 +517,9 @@ export class BookManagerService {
       characterIds: [...(sourceBook.characterIds || [])],
       backgroundIds: [...(sourceBook.backgroundIds || [])],
       sceneIds: [...(sourceBook.sceneIds || [])],
+      ...(sourceBook.interactionIds?.length
+        ? { interactionIds: [...sourceBook.interactionIds] }
+        : {}),
       characterStagingDefaults: sourceBook.characterStagingDefaults
         ? JSON.parse(JSON.stringify(sourceBook.characterStagingDefaults))
         : undefined,
@@ -564,6 +590,43 @@ export class BookManagerService {
     const allScenes = await repo.getScenes();
     const relevantScenes = filterScenesForBook(allScenes, book);
 
+    // Gather book-scoped & shared interaction assets used by this book
+    const allInteractions = await listAllInteractionAssets(repo);
+    const relevantInteractions = allInteractions.filter((item) =>
+      isInteractionAccessibleToBook(item, book)
+    );
+    const packagedInteractions: SerializedInteractionAssetExport[] = [];
+    for (const item of relevantInteractions) {
+      const serialized = await serializeInteractionForExport(item, repo);
+      if (serialized) {
+        packagedInteractions.push(serialized);
+      }
+    }
+
+    // Gather book-specific Personal Diary entries, selected custom font, and parchment background
+    const diaryEntries = await getBookDiaryEntries(book.id, repo);
+    const customFonts: SerializedCustomFontExport[] = [];
+    const selectedFontId = book.diarySettings?.selectedFontId;
+    if (selectedFontId) {
+      const allFonts = await listCustomFonts(repo);
+      const selectedFont = allFonts.find((f) => f.id === selectedFontId);
+      if (selectedFont) {
+        const serializedFont = await serializeCustomFontForExport(selectedFont, repo);
+        if (serializedFont) {
+          customFonts.push(serializedFont);
+        }
+      }
+    }
+
+    let diaryBackgroundBase64: string | undefined;
+    const bgBlobId = book.diarySettings?.backgroundBlobId;
+    const bgBlob = bgBlobId
+      ? await repo.getBlob(bgBlobId)
+      : (await repo.getBlob(DEFAULT_PARCHMENT_BLOB_ID)) || (await ensureDefaultParchmentBlob(repo));
+    if (bgBlob) {
+      diaryBackgroundBase64 = await blobToBase64Universal(bgBlob);
+    }
+
     return {
       version: 1,
       type: 'novelcraft_book_package',
@@ -573,6 +636,10 @@ export class BookManagerService {
       backgrounds: packagedBgs,
       characters: packagedChars,
       scenes: relevantScenes,
+      ...(packagedInteractions.length > 0 ? { interactions: packagedInteractions } : {}),
+      ...(diaryEntries.length > 0 ? { diaryEntries } : {}),
+      ...(customFonts.length > 0 ? { customFonts } : {}),
+      ...(diaryBackgroundBase64 ? { diaryBackgroundBase64 } : {}),
     };
   }
 
@@ -780,6 +847,39 @@ export class BookManagerService {
       }
     }
 
+    // Restore interaction assets with deduplication & book scoping
+    const interactionIdMap: Record<string, string> = {};
+    const existingInteractions = await listAllInteractionAssets(repo);
+    if (pkg.interactions?.length) {
+      for (const inter of pkg.interactions) {
+        const existingMatch = existingInteractions.find((item) => item.id === inter.id);
+        if (
+          existingMatch &&
+          (existingMatch.isShared === true || existingMatch.bookId === bookId)
+        ) {
+          interactionIdMap[inter.id] = existingMatch.id;
+          continue;
+        }
+
+        const collides = Boolean(existingMatch) && existingMatch?.bookId !== bookId;
+        const targetInteractionId = collides
+          ? `${normalizeAssetSlug(inter.id) || inter.id}_${normalizeAssetSlug(bookId).slice(-8)}`
+          : inter.id;
+        interactionIdMap[inter.id] = targetInteractionId;
+
+        await deserializeInteractionFromImport(
+          inter,
+          {
+            targetBookId: bookId,
+            targetId: targetInteractionId,
+            charIdMap,
+            timestamp,
+          },
+          repo
+        );
+      }
+    }
+
     // Remap continuationPoint references if any asset IDs were deduplicated or re-scoped
     const remappedContinuationBg =
       bgIdMap[pkg.story.continuationPoint?.backgroundId] ||
@@ -790,6 +890,35 @@ export class BookManagerService {
         characterId: charIdMap[c.characterId] || c.characterId,
       })
     );
+    const origActiveInteraction = pkg.story.continuationPoint?.activeInteraction;
+    const remappedActiveInteraction = origActiveInteraction
+      ? {
+          ...origActiveInteraction,
+          interactionId:
+            interactionIdMap[origActiveInteraction.interactionId] ||
+            origActiveInteraction.interactionId,
+          participantIds: remapInteractionParticipantIds(
+            origActiveInteraction.participantIds || [],
+            charIdMap
+          ),
+          ...(origActiveInteraction.previousSceneState
+            ? {
+                previousSceneState: {
+                  ...origActiveInteraction.previousSceneState,
+                  backgroundId:
+                    bgIdMap[origActiveInteraction.previousSceneState.backgroundId] ||
+                    origActiveInteraction.previousSceneState.backgroundId,
+                  characters: (origActiveInteraction.previousSceneState.characters || []).map(
+                    (c) => ({
+                      ...c,
+                      characterId: charIdMap[c.characterId] || c.characterId,
+                    })
+                  ),
+                },
+              }
+            : {}),
+        }
+      : origActiveInteraction;
 
     // Prepare restored story
     const restoredStory: ImportedStoryRecord = {
@@ -800,6 +929,9 @@ export class BookManagerService {
         ...pkg.story.continuationPoint,
         backgroundId: remappedContinuationBg,
         characters: remappedContinuationChars,
+        ...(remappedActiveInteraction !== undefined
+          ? { activeInteraction: remappedActiveInteraction }
+          : {}),
       },
       updatedAt: timestamp,
     };
@@ -818,6 +950,12 @@ export class BookManagerService {
       new Set([
         ...(pkg.book.sceneIds || []).map((id) => sceneIdMap[id] || id),
         ...Object.values(sceneIdMap),
+      ])
+    );
+    const nextInteractionIds = Array.from(
+      new Set([
+        ...(pkg.book.interactionIds || []).map((id) => interactionIdMap[id] || id),
+        ...Object.values(interactionIdMap),
       ])
     );
     const nextLastEditedSceneId = pkg.book.lastEditedSceneId
@@ -849,6 +987,44 @@ export class BookManagerService {
         )
       : undefined;
 
+    // Restore any packaged Custom Fonts (SHA-256 deduplicated across workspace)
+    const fontIdMap: Record<string, string> = {};
+    if (pkg.customFonts?.length) {
+      for (const fontPkg of pkg.customFonts) {
+        const restoredFont = await importSerializedCustomFont(fontPkg, repo);
+        fontIdMap[fontPkg.id] = restoredFont.id;
+      }
+    }
+
+    // Restore packaged Diary parchment background if present
+    let restoredDiaryBgBlobId = pkg.book.diarySettings?.backgroundBlobId || null;
+    if (pkg.diaryBackgroundBase64) {
+      const bgBlob = base64ToBlobUniversal(pkg.diaryBackgroundBase64);
+      if (pkg.book.diarySettings?.backgroundBlobId) {
+        restoredDiaryBgBlobId = `diary_bg_${bookId}_${timestamp}`;
+        await repo.saveBlob(restoredDiaryBgBlobId, bgBlob);
+      } else {
+        const existingDefault = await repo.getBlob(DEFAULT_PARCHMENT_BLOB_ID);
+        if (!existingDefault) {
+          await repo.saveBlob(DEFAULT_PARCHMENT_BLOB_ID, bgBlob);
+        }
+      }
+    }
+
+    const remappedDiarySettings = pkg.book.diarySettings
+      ? {
+          ...pkg.book.diarySettings,
+          ...(pkg.book.diarySettings.selectedFontId
+            ? {
+                selectedFontId:
+                  fontIdMap[pkg.book.diarySettings.selectedFontId] ||
+                  pkg.book.diarySettings.selectedFontId,
+              }
+            : {}),
+          backgroundBlobId: restoredDiaryBgBlobId,
+        }
+      : undefined;
+
     // Prepare restored book
     const restoredBook: BookRecord = {
       ...pkg.book,
@@ -858,12 +1034,19 @@ export class BookManagerService {
       backgroundIds: nextBackgroundIds,
       characterIds: nextCharacterIds,
       sceneIds: nextSceneIds,
+      ...(nextInteractionIds.length > 0 ? { interactionIds: nextInteractionIds } : {}),
       lastEditedSceneId: nextLastEditedSceneId,
       ...(remappedStagingDefaults !== undefined
         ? { characterStagingDefaults: remappedStagingDefaults }
         : {}),
       ...(remappedAgeStates !== undefined
         ? { characterAgeStates: remappedAgeStates }
+        : {}),
+      ...(remappedDiarySettings !== undefined
+        ? { diarySettings: remappedDiarySettings }
+        : {}),
+      ...(typeof pkg.book.displayPlayerSprite === 'boolean'
+        ? { displayPlayerSprite: pkg.book.displayPlayerSprite }
         : {}),
       createdAt: shouldRename ? timestamp : pkg.book.createdAt || timestamp,
       updatedAt: timestamp,
@@ -872,6 +1055,26 @@ export class BookManagerService {
 
     await repo.saveImportedStory(restoredStory);
     await repo.saveBook(restoredBook);
+
+    // Restore book-specific Personal Diary entries cleanly scoped to `bookId`
+    if (pkg.diaryEntries?.length) {
+      const existingEntries = await getBookDiaryEntries(bookId, repo);
+      const existingIds = new Set(existingEntries.map((e) => e.id));
+      for (let i = 0; i < pkg.diaryEntries.length; i++) {
+        const entry = pkg.diaryEntries[i];
+        const nextEntryId =
+          shouldRename || existingIds.has(entry.id)
+            ? `diary_${bookId}_${timestamp}_${i}_${Math.random().toString(36).slice(2, 6)}`
+            : entry.id;
+        existingIds.add(nextEntryId);
+        const restoredEntry: DiaryEntry = {
+          ...entry,
+          id: nextEntryId,
+          bookId,
+        };
+        await saveDiaryEntryRecord(restoredEntry, repo);
+      }
+    }
 
     return { book: restoredBook, story: restoredStory };
   }
@@ -953,7 +1156,21 @@ export class BookManagerService {
       }
     }
 
-    // 3. Delete the book record from storage
+    // 3. Delete book-specific Personal Diary entries (leaving shared custom fonts intact)
+    try {
+      await deleteAllDiaryEntriesForBook(bookId, repo);
+    } catch (diaryErr) {
+      console.warn(`Could not delete diary entries for book ${bookId}:`, diaryErr);
+    }
+
+    // 4. Delete book-private interaction assets (never deletes shared assets or ordinary character sprites)
+    try {
+      await deleteBookPrivateInteractions(bookId, repo);
+    } catch (interErr) {
+      console.warn(`Could not delete book-private interactions for book ${bookId}:`, interErr);
+    }
+
+    // 5. Delete the book record from storage
     await repo.deleteBook(bookId);
 
     return { success: true, fallbackBookId };

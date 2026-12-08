@@ -164,6 +164,28 @@ export function stripStageDirectionsForTts(rawText: string): string {
 }
 
 /**
+ * Prepares narrative prose for Fish Audio TTS while keeping italicized emphasis words intact
+ * (unlike dialogue stage directions) and stripping markdown formatting / raw TTS tags.
+ */
+export function stripMarkdownForNarrationTts(rawText: string): string {
+  if (!rawText) return '';
+
+  return rawText
+    .replace(/^\s*\[[^\]\n]{1,80}\]\s*/g, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/\*([^*\n]+)\*/g, '$1')
+    .replace(/_([^_\n]+)_/g, '$1')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/[*_]/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s+([,.;!?])/g, '$1')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
  * Extracts inline stage cues (*whispers*, [sighs], (dryly)) from raw dialogue before stripping
  * them out of the spoken text, so performance cues can inform Fish Audio emotional direction.
  */
@@ -581,10 +603,18 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     } else if (PLAYFUL_RE.test(combinedAll)) {
       chosenTone = 'playful';
       reason = 'Detected playful/teasing cue.';
-    } else if (beatAnalysis.detectedEmotion === 'amused') {
+    } else if (
+      beatAnalysis.detectedEmotion === 'amused' ||
+      beatAnalysis.detectedEmotion === 'smirking' ||
+      beatAnalysis.detectedEmotion === 'grinning' ||
+      beatAnalysis.detectedEmotion === 'laughing'
+    ) {
       chosenTone = 'amused';
       reason = 'Detected amused cue.';
-    } else if (beatAnalysis.detectedEmotion === 'happy') {
+    } else if (
+      beatAnalysis.detectedEmotion === 'happy' ||
+      beatAnalysis.detectedEmotion === 'smiling'
+    ) {
       chosenTone = 'amused';
       if (/\b(warm|delighted|excited|joy|glad|cheerful)\b/i.test(combinedAll)) {
         chosenTone = 'sincere';
@@ -781,6 +811,112 @@ export function prepareFishAudioDialogue(
 
   return {
     originalDialogue,
+    cleanSpokenText,
+    ttsText,
+    resolution,
+  };
+}
+
+export interface NarrationTtsInput {
+  narrationText: string;
+  model?: FishAudioModel | string;
+  autoToneEnabled?: boolean;
+  manualToneOverride?: TtsManualToneSelection | null;
+}
+
+export interface PreparedFishAudioNarration {
+  originalNarration: string;
+  cleanSpokenText: string;
+  ttsText: string;
+  resolution: TtsToneResolution;
+}
+
+/**
+ * Resolves narrative delivery independently from any character dialogue or prior speaker tone.
+ * Ordinary scene narration remains natural/untagged unless the user selects an explicit override.
+ */
+export function analyzeNarrationEmotionalTone(
+  input: NarrationTtsInput
+): TtsToneResolution {
+  const manualNorm = input.manualToneOverride?.trim();
+  if (manualNorm && manualNorm.toLowerCase() !== 'auto') {
+    const lower = manualNorm.toLowerCase();
+    if (lower === 'neutral' || lower === 'natural') {
+      return {
+        toneKey: 'neutral',
+        instructionText: null,
+        instructionTag: null,
+        source: 'manual_override',
+        reason: 'Manual narrator override set to natural neutral delivery.',
+        modelSyntax: 'square_bracket_natural_language',
+      };
+    }
+    if (lower === 'off' || lower === 'disabled') {
+      return {
+        toneKey: 'disabled',
+        instructionText: null,
+        instructionTag: null,
+        source: 'disabled',
+        reason: 'Narrator tone tag disabled.',
+        modelSyntax: 'square_bracket_natural_language',
+      };
+    }
+
+    const presetInstr = PRESET_TO_INSTRUCTION.get(lower);
+    const customInstr = presetInstr || manualNorm;
+    return {
+      toneKey: presetInstr ? (lower as TtsEmotionToneKey) : 'custom',
+      instructionText: customInstr,
+      instructionTag: formatFishAudioInstructionTag(customInstr, input.model),
+      source: 'manual_override',
+      reason: `Manual narrator tone override: "${customInstr}".`,
+      modelSyntax: 'square_bracket_natural_language',
+    };
+  }
+
+  if (input.autoToneEnabled === false) {
+    return {
+      toneKey: 'disabled',
+      instructionText: null,
+      instructionTag: null,
+      source: 'disabled',
+      reason: 'Automatic emotional tone detection is disabled.',
+      modelSyntax: 'square_bracket_natural_language',
+    };
+  }
+
+  return {
+    toneKey: 'neutral',
+    instructionText: null,
+    instructionTag: null,
+    source: 'neutral_natural',
+    reason: 'Narrative prose uses steady, natural narrator delivery without inheriting character tone.',
+    modelSyntax: 'square_bracket_natural_language',
+  };
+}
+
+export function prepareFishAudioNarration(
+  input: NarrationTtsInput
+): PreparedFishAudioNarration {
+  const originalNarration = input.narrationText || '';
+  const cleanSpokenText = stripMarkdownForNarrationTts(originalNarration);
+  const resolution = analyzeNarrationEmotionalTone(input);
+
+  if (!cleanSpokenText) {
+    return {
+      originalNarration,
+      cleanSpokenText: '',
+      ttsText: '',
+      resolution,
+    };
+  }
+
+  const ttsText = resolution.instructionTag
+    ? `${resolution.instructionTag} ${cleanSpokenText}`
+    : cleanSpokenText;
+
+  return {
+    originalNarration,
     cleanSpokenText,
     ttsText,
     resolution,

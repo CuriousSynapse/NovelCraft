@@ -9,7 +9,12 @@ import { resolveCharacterSpriteForStage } from './characterAgeService';
 
 export type CanonicalEmotionalState =
   | 'happy'
+  | 'grinning'
+  | 'smiling'
+  | 'laughing'
+  | 'smirking'
   | 'amused'
+  | 'raised_eyebrow'
   | 'frustrated'
   | 'sad'
   | 'nervous'
@@ -42,6 +47,7 @@ export interface ExpressionSelectionDiagnostic {
   aiRequestedEmotion: string | null;
   aiRequestedExpression: string | null;
   selectedExpression: string;
+  resolvedAssetId?: string | null;
   availableExpressions: string[];
   usedFallback: boolean;
   reason: ExpressionSelectionReason;
@@ -49,8 +55,10 @@ export interface ExpressionSelectionDiagnostic {
 }
 
 /**
- * Ordered emotional compatibility preferences (strictly semantic, never cross-contaminating
- * calm/serious/analytical states into confused/worried/angry sprites).
+ * Ordered emotional compatibility preferences (strictly semantic:
+ * - Never maps grin/smile/amused/smirk to raised_eyebrow or laughing
+ * - Never maps raised_eyebrow/curious/thoughtful to happy/grinning/laughing
+ * - Never maps calm/serious/analytical states into confused/worried/angry sprites)
  */
 export const EMOTION_COMPATIBILITY_MAP: Record<string, string[]> = {
   neutral: [
@@ -91,9 +99,7 @@ export const EMOTION_COMPATIBILITY_MAP: Record<string, string[]> = {
     'proud',
     'composed',
     'calm',
-    'smirk',
     'neutral',
-    'happy',
   ],
   thoughtful: [
     'thoughtful',
@@ -116,15 +122,33 @@ export const EMOTION_COMPATIBILITY_MAP: Record<string, string[]> = {
     'thoughtful',
     'neutral',
   ],
+  raised_eyebrow: [
+    'raised_eyebrow',
+    'eyebrow_raised',
+    'arched_eyebrow',
+    'cocked_eyebrow',
+    'eyebrow',
+    'skeptical',
+    'sceptical',
+    'quizzical',
+    'dubious',
+    'incredulous',
+    'unimpressed',
+    'suspicious',
+    'curious',
+    'intrigued',
+    'thoughtful',
+    'neutral',
+  ],
   curious: [
     'curious',
     'intrigued',
     'interested',
+    'inquisitive',
     'thoughtful',
     'thinking',
+    'raised_eyebrow',
     'neutral',
-    'amused',
-    'happy',
   ],
   intrigued: [
     'intrigued',
@@ -132,19 +156,76 @@ export const EMOTION_COMPATIBILITY_MAP: Record<string, string[]> = {
     'interested',
     'thoughtful',
     'thinking',
-    'amused',
-    'smirk',
+    'raised_eyebrow',
     'neutral',
-    'happy',
   ],
-  amused: [
-    'amused',
+  smirking: [
+    'smirking',
     'smirk',
-    'playful',
-    'teasing',
+    'sly_smile',
+    'half_smile',
+    'amused',
+    'wry',
+    'grinning',
+    'grin',
     'smile',
     'smiling',
     'happy',
+    'neutral',
+  ],
+  amused: [
+    'amused',
+    'subtle_amusement',
+    'smirk',
+    'smirking',
+    'playful',
+    'teasing',
+    'wry',
+    'smile',
+    'smiling',
+    'happy',
+    'neutral',
+  ],
+  grinning: [
+    'grinning',
+    'grin',
+    'broad_grin',
+    'sly_grin',
+    'subtle_grin',
+    'beaming',
+    'smile',
+    'smiling',
+    'happy',
+    'amused',
+    'neutral',
+  ],
+  smiling: [
+    'smiling',
+    'smile',
+    'soft_smile',
+    'warm_smile',
+    'gentle_smile',
+    'faint_smile',
+    'slight_smile',
+    'pleased',
+    'content',
+    'happy',
+    'warm',
+    'amused',
+    'neutral',
+  ],
+  laughing: [
+    'laughing',
+    'laugh',
+    'chuckling',
+    'chuckle',
+    'giggling',
+    'giggle',
+    'happy',
+    'grinning',
+    'grin',
+    'smile',
+    'smiling',
     'neutral',
   ],
   happy: [
@@ -158,10 +239,9 @@ export const EMOTION_COMPATIBILITY_MAP: Record<string, string[]> = {
     'delighted',
     'excited',
     'relieved',
-    'amused',
     'warm',
     'content',
-    'laughing',
+    'amused',
     'grinning',
     'affectionate',
     'neutral',
@@ -173,8 +253,11 @@ export const EMOTION_COMPATIBILITY_MAP: Record<string, string[]> = {
     'fond',
     'warm',
     'soft',
+    'soft_smile',
+    'warm_smile',
     'happy',
     'smile',
+    'smiling',
     'blushing',
     'blush',
     'neutral',
@@ -184,6 +267,7 @@ export const EMOTION_COMPATIBILITY_MAP: Record<string, string[]> = {
     'puzzled',
     'perplexed',
     'baffled',
+    'bewildered',
     'uncertain',
     'curious',
     'thoughtful',
@@ -334,23 +418,63 @@ const ALIAS_TO_CANONICAL_EMOTION: Record<string, CanonicalEmotionalState> = {
   assertive: 'confident',
   bold: 'confident',
 
-  // Curious
+  // Raised Eyebrow / Skeptical / Curious
+  raised_eyebrow: 'raised_eyebrow',
+  eyebrow_raised: 'raised_eyebrow',
+  arched_eyebrow: 'raised_eyebrow',
+  cocked_eyebrow: 'raised_eyebrow',
+  eyebrow_raise: 'raised_eyebrow',
+  eyebrow: 'raised_eyebrow',
+  skeptical: 'raised_eyebrow',
+  sceptical: 'raised_eyebrow',
+  quizzical: 'raised_eyebrow',
+  dubious: 'raised_eyebrow',
+  incredulous: 'raised_eyebrow',
+  unimpressed: 'raised_eyebrow',
+  suspicious: 'raised_eyebrow',
   curious: 'curious',
   intrigued: 'curious',
   interested: 'curious',
   inquisitive: 'curious',
   wondering: 'curious',
 
-  // Amused / Happy / Affectionate
+  // Distinct Grinning / Smiling / Laughing / Smirking / Amused / Happy / Affectionate
+  grin: 'grinning',
+  grinning: 'grinning',
+  broad_grin: 'grinning',
+  sly_grin: 'grinning',
+  subtle_grin: 'grinning',
+  beaming: 'grinning',
+
+  smile: 'smiling',
+  smiling: 'smiling',
+  soft_smile: 'smiling',
+  warm_smile: 'smiling',
+  gentle_smile: 'smiling',
+  faint_smile: 'smiling',
+  slight_smile: 'smiling',
+
+  laugh: 'laughing',
+  laughing: 'laughing',
+  chuckle: 'laughing',
+  chuckling: 'laughing',
+  giggle: 'laughing',
+  giggling: 'laughing',
+  snicker: 'laughing',
+  cackle: 'laughing',
+
+  smirk: 'smirking',
+  smirking: 'smirking',
+  half_smile: 'smirking',
+  sly_smile: 'smirking',
+
   amused: 'amused',
-  smirk: 'amused',
-  smirking: 'amused',
+  subtle_amusement: 'amused',
   playful: 'amused',
   teasing: 'amused',
   wry: 'amused',
+
   happy: 'happy',
-  smile: 'happy',
-  smiling: 'happy',
   joy: 'happy',
   joyful: 'happy',
   cheerful: 'happy',
@@ -360,8 +484,7 @@ const ALIAS_TO_CANONICAL_EMOTION: Record<string, CanonicalEmotionalState> = {
   relieved: 'happy',
   warm: 'happy',
   content: 'happy',
-  laughing: 'happy',
-  grinning: 'happy',
+
   affectionate: 'affectionate',
   loving: 'affectionate',
   tender: 'affectionate',
@@ -464,8 +587,18 @@ export function normalizeCanonicalEmotionalState(raw?: string | null): Canonical
   if (ALIAS_TO_CANONICAL_EMOTION[slug]) {
     return ALIAS_TO_CANONICAL_EMOTION[slug];
   }
+  const baseNoAge = slug.replace(/_\d+$/, '');
+  if (ALIAS_TO_CANONICAL_EMOTION[baseNoAge]) {
+    return ALIAS_TO_CANONICAL_EMOTION[baseNoAge];
+  }
+  const tokens = baseNoAge.split('_').filter(Boolean);
+  for (const token of tokens) {
+    if (ALIAS_TO_CANONICAL_EMOTION[token]) {
+      return ALIAS_TO_CANONICAL_EMOTION[token];
+    }
+  }
   for (const [alias, canonical] of Object.entries(ALIAS_TO_CANONICAL_EMOTION)) {
-    if (alias.length >= 4 && (slug.includes(alias) || alias.includes(slug))) {
+    if (alias.length >= 4 && (baseNoAge.includes(alias) || alias.includes(baseNoAge))) {
       return canonical;
     }
   }
@@ -502,7 +635,8 @@ export function getAvailableCharacterExpressions(
 /**
  * Safely resolves any requested emotion/expression label strictly to an expression slug
  * that genuinely exists in `char`'s active appearance asset library.
- * Never invents nonexistent asset IDs and never crosses age/variant boundaries.
+ * Never invents nonexistent asset IDs, never borrows another character's asset,
+ * and falls back to `neutral` / character default before unrelated expressions.
  */
 export function resolveValidExpressionForCharacter(
   char: CharacterAsset | null | undefined,
@@ -554,7 +688,7 @@ export function resolveValidExpressionForCharacter(
 
   // 2. Semantic compatibility resolution strictly constrained to actually available slugs
   if (requestedExpression) {
-    const reqNorm = normalizeAssetSlug(requestedExpression);
+    const reqNorm = normalizeAssetSlug(requestedExpression).replace(/_\d+$/, '');
     const explicitPref = EMOTION_COMPATIBILITY_MAP[reqNorm];
     if (explicitPref) {
       for (const term of explicitPref) {
@@ -563,8 +697,12 @@ export function resolveValidExpressionForCharacter(
       }
     }
 
-    const mappedCanonical = ALIAS_TO_CANONICAL_EMOTION[reqNorm];
-    if (mappedCanonical && EMOTION_COMPATIBILITY_MAP[mappedCanonical]) {
+    const mappedCanonical = ALIAS_TO_CANONICAL_EMOTION[reqNorm] || normalizeCanonicalEmotionalState(reqNorm);
+    if (
+      mappedCanonical &&
+      (mappedCanonical !== 'neutral' || ALIAS_TO_CANONICAL_EMOTION[reqNorm] === 'neutral') &&
+      EMOTION_COMPATIBILITY_MAP[mappedCanonical]
+    ) {
       for (const term of EMOTION_COMPATIBILITY_MAP[mappedCanonical]) {
         const matched = findExact(term);
         if (matched) return matched;
@@ -580,20 +718,23 @@ export function resolveValidExpressionForCharacter(
       }
     }
 
-    // Substring match against available expression slugs (e.g. "happy_12" <-> "happy", "confident_20" <-> "confident")
+    // Age-suffix / same-canonical token matching only (never loose unrelated substring matching)
     for (const slug of available) {
       const slugNorm = normalizeAssetSlug(slug);
       const basePrefix = slugNorm.replace(/_\d+$/, '');
+      if (basePrefix === reqNorm) {
+        return slug;
+      }
       if (
-        (slugNorm.length >= 3 && (reqNorm.includes(slugNorm) || slugNorm.includes(reqNorm))) ||
-        (basePrefix.length >= 3 && (reqNorm === basePrefix || reqNorm.includes(basePrefix)))
+        mappedCanonical !== 'neutral' &&
+        normalizeCanonicalEmotionalState(basePrefix) === mappedCanonical
       ) {
         return slug;
       }
     }
   }
 
-  // 3. Safe fallback: previous valid expression -> character default -> neutral -> first neutral-safe / available
+  // 3. Safe fallback: explicit fallback -> neutral -> character defaultExpression -> first available
   const safeFallback =
     findExact(options?.fallbackExpression) ||
     findExact('neutral') ||
@@ -632,9 +773,52 @@ function collectCharacterNamePatterns(
   return patterns;
 }
 
+function findEarliestPatternIndex(text: string, patterns: RegExp[]): number {
+  let earliest = Infinity;
+  for (const re of patterns) {
+    const m = re.exec(text);
+    if (m && m.index < earliest) {
+      earliest = m.index;
+    }
+  }
+  return earliest;
+}
+
+function stripEmbeddedQuotesFromNarration(text: string): string {
+  return text.replace(/["“”][^"“”]{0,400}["“”]/g, ' ');
+}
+
+function splitIntoNarrativeClauses(text: string): string[] {
+  const sentences = text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const clauses: string[] = [];
+  for (const sentence of sentences) {
+    const firstSplit = sentence.split(
+      /\s*(?:;|—|--|\b(?:while|whereas)\b|,\s*(?:as|while|when|before|after|though|although|and|but)\s+)\s*/i
+    );
+    for (const part of firstSplit) {
+      const subParts = part
+        .split(/\s*,\s+(?=(?:[Yy]ou|[Hh]e|[Ss]he|[Tt]hey|I|[A-Z][a-z]{2,})\b)/)
+        .map((c) => c.trim())
+        .filter(Boolean);
+      clauses.push(...subParts);
+    }
+  }
+  return clauses;
+}
+
+const PERCEPTION_VERB_RE =
+  /^\s*(?:you|he|she|they|[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\s+(?:watch(?:es|ed|ing)?|see(?:s|n)?|saw|hear(?:s|d)?|listen(?:s|ed|ing)?\s+to|notic(?:es|ed|ing)|observ(?:es|ed|ing)|glanc(?:es|ed|ing)\s+at|look(?:s|ed|ing)?\s+at|star(?:es|ed|ing)\s+at)\b/i;
+
 /**
- * Extracts ONLY sentences in narration that directly reference THIS specific character
- * (so general scene atmosphere, written signs, or another character's emotions never bleed over).
+ * Extracts ONLY narrative clauses whose grammatical subject / facial action belongs
+ * to THIS specific character — preventing cross-character bleed such as:
+ *   - "Draco laughs loudly as you enter" attributing laughter to the protagonist
+ *   - "Draco grins while Hermione raises an eyebrow" mixing their expressions
+ *   - "You watch Draco laugh" attributing Draco's laughter to the player
  */
 export function extractCharacterAttributableNarration(
   narration: string | undefined | null,
@@ -643,41 +827,106 @@ export function extractCharacterAttributableNarration(
   allCharacters: CharacterAsset[]
 ): string {
   if (!narration || !narration.trim()) return '';
-  const sentences = narration
-    .split(/(?<=[.!?])\s+|\n+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const unquoted = stripEmbeddedQuotesFromNarration(narration);
+  const clauses = splitIntoNarrativeClauses(unquoted);
 
   const ownPatterns = collectCharacterNamePatterns(char, isProtagonist);
   const otherPatterns = allCharacters
     .filter((other) => normalizeComparisonKey(other.id) !== normalizeComparisonKey(char.id))
     .flatMap((other) => collectCharacterNamePatterns(other, false));
+  // If evaluating an NPC, also guard against second-person "you" being attributed to that NPC
+  const otherWithYouPatterns = isProtagonist
+    ? otherPatterns
+    : [...otherPatterns, /\b(you|your|yourself)\b/i];
 
   const kept: string[] = [];
   let lastSubjectWasSelf = false;
 
-  for (const sentence of sentences) {
-    // Strip embedded quoted text spoken by someone else so quoted tone doesn't bleed
-    const mentionsSelf = ownPatterns.some((re) => re.test(sentence));
-    const mentionsOther = otherPatterns.some((re) => re.test(sentence));
+  for (const clause of clauses) {
+    const selfPos = findEarliestPatternIndex(clause, ownPatterns);
+    const otherPos = findEarliestPatternIndex(clause, otherWithYouPatterns);
+    const mentionsSelf = Number.isFinite(selfPos);
+    const mentionsOther = Number.isFinite(otherPos);
 
-    if (mentionsSelf) {
-      kept.push(sentence);
-      lastSubjectWasSelf = !mentionsOther;
+    if (mentionsSelf && !mentionsOther) {
+      kept.push(clause);
+      lastSubjectWasSelf = true;
       continue;
     }
 
-    // Immediate pronoun follow-up sentence when previous sentence belonged strictly to this character
+    if (mentionsSelf && mentionsOther) {
+      // Perception clauses ("You watch Draco laugh", "Fiona sees Hermione frown"):
+      // the emotion/facial action after the perception verb belongs strictly to the observed character.
+      if (selfPos < otherPos && PERCEPTION_VERB_RE.test(clause.slice(selfPos))) {
+        lastSubjectWasSelf = false;
+        continue;
+      }
+      if (otherPos < selfPos && PERCEPTION_VERB_RE.test(clause.slice(otherPos))) {
+        kept.push(clause.slice(selfPos));
+        lastSubjectWasSelf = true;
+        continue;
+      }
+      // Keep only when `self` is the leading grammatical subject before `other`
+      if (selfPos < otherPos) {
+        kept.push(clause);
+        lastSubjectWasSelf = false;
+      } else {
+        lastSubjectWasSelf = false;
+      }
+      continue;
+    }
+
+    // Immediate pronoun follow-up clause when previous clause belonged strictly to this character
     if (
       lastSubjectWasSelf &&
       !mentionsOther &&
-      /^(he|she|they|her|his|their)\b/i.test(sentence)
+      /^(he|she|they|her|his|their)\b/i.test(clause)
     ) {
-      kept.push(sentence);
+      kept.push(clause);
       continue;
     }
 
     lastSubjectWasSelf = false;
+  }
+
+  return kept.join(' ').trim();
+}
+
+/**
+ * Extracts only self-attributed clauses from player action text so phrases like
+ * "Watch Draco laugh" or "Listen to Hermione chuckle" never falsely infer player laughter.
+ */
+export function extractProtagonistAttributablePlayerAction(
+  playerAction: string | undefined | null,
+  protagonist: CharacterAsset | null | undefined,
+  allCharacters: CharacterAsset[]
+): string {
+  if (!playerAction || !playerAction.trim()) return '';
+  const clauses = splitIntoNarrativeClauses(playerAction.trim());
+  const otherPatterns = allCharacters
+    .filter(
+      (other) =>
+        !protagonist || normalizeComparisonKey(other.id) !== normalizeComparisonKey(protagonist.id)
+    )
+    .flatMap((other) => collectCharacterNamePatterns(other, false));
+
+  const kept: string[] = [];
+  for (const clause of clauses) {
+    const otherPos = findEarliestPatternIndex(clause, otherPatterns);
+    if (!Number.isFinite(otherPos)) {
+      kept.push(clause);
+      continue;
+    }
+    // Check if the player action mentions another character merely as observer target ("watch Draco laugh")
+    // or as prepositional target of player's own emotion ("laugh at Draco", "grin toward Draco")
+    const beforeOther = clause.slice(0, otherPos).trim();
+    const isObservingOther =
+      /\b(?:watch(?:es|ed|ing)?|see(?:s|n)?|saw|hear(?:s|d)?|notic(?:es|ed|ing)|observ(?:es|ed|ing)|let(?:s|ting)?)\s*$/i.test(
+        beforeOther
+      ) || otherPos === 0;
+    if (!isObservingOther && beforeOther.length > 0) {
+      kept.push(beforeOther);
+    }
   }
 
   return kept.join(' ').trim();
@@ -694,7 +943,13 @@ export interface BeatEmotionAnalysis {
   hasAngerCue: boolean;
   hasSadnessCue: boolean;
   hasSurpriseCue: boolean;
+  hasLaughCue: boolean;
+  hasGrinCue: boolean;
+  hasSmileCue: boolean;
+  hasSmirkCue: boolean;
+  hasRaisedEyebrowCue: boolean;
   hasAmusementOrWarmthCue: boolean;
+  hasExplicitFacialActionCue: boolean;
 }
 
 const CONCEALED_OR_SARCASM_RE =
@@ -722,16 +977,31 @@ const GENUINE_SAD_RE =
   /\b(tears?|sob(?:s|bed|bing)?|weeping|cry(?:ing)?|heart\s+(?:sinks?|aches?|breaks?)|grief|sorrow|mournful|downcast|eyes?\s+(?:sting|water|blur)|choke(?:s|d)?\s+back|disappointed|hurt\s+by|hollow\s+ache|melancholy|miserable|gloomily)\b/i;
 
 const GENUINE_AFFECTIONATE_RE =
-  /\b(warmth\s+spreads?|fond(?:ly|ness)?|tender(?:ly)?|soft\s+smile|heart\s+(?:melts?|flutters?)|affection(?:ate(?:ly)?)?|cherish|holds?\s+close|gently\s+touches?)\b/i;
+  /\b(warmth\s+spreads?|fond(?:ly|ness)?|tender(?:ly)?|heart\s+(?:melts?|flutters?)|affection(?:ate(?:ly)?)?|cherish|holds?\s+close|gently\s+touches?)\b/i;
+
+const GENUINE_LAUGH_RE =
+  /\b(laugh(?:s|ed|ing)?|laughter|burst\s+out\s+laughing|crack(?:s|ed|ing)?\s+up|roar(?:s|ed|ing)?\s+with\s+laughter|guffaw(?:s|ed|ing)?|cackle(?:s|d|ing)?|giggle(?:s|d|ing)?|haha+|hehe+)\b/i;
+
+const GENUINE_GRIN_RE =
+  /\b(grin(?:s|ned|ning)?|broad\s+grin|sly\s+grin|wolfish\s+grin|mischievous\s+grin|subtle\s+grin|faint\s+grin|tooth(?:y|ily)\s+grin|beaming)\b/i;
+
+const GENUINE_SMIRK_RE =
+  /\b(smirk(?:s|ed|ing)?|half[- ]smile|sly\s+smile|crooked\s+smile|lopsided\s+smile)\b/i;
+
+const GENUINE_SMILE_RE =
+  /\b(you\s+(?:also\s+|warmly\s+|softly\s+|brightly\s+|faintly\s+)?smile|smil(?:es|ed|ing)|soft\s+smile|warm\s+smile|gentle\s+smile|faint\s+smile|slight\s+smile|subtle\s+smile)\b/i;
 
 const GENUINE_AMUSED_RE =
-  /\b(amused|smirk(?:s|ed|ing)?|chuckle(?:s|d|ing)?|snort(?:s|ed|ing)?\s+(?:softly|in\s+amusement)|wry(?:ly)?|half[- ]smile|corners?\s+of\s+(?:her|his|their|your)\s+(?:mouth|lips)\s+(?:twitch|curl|lift)|teasing(?:ly)?|playful(?:ly)?|dry\s+humor)\b/i;
+  /\b(amused|amusement|chuckle(?:s|d|ing)?|snort(?:s|ed|ing)?\s+(?:softly|in\s+amusement)|wry(?:ly)?|corners?\s+of\s+(?:her|his|their|your)\s+(?:mouth|lips)\s+(?:twitch|curl|lift)|teasing(?:ly)?|playful(?:ly)?|dry\s+humor)\b/i;
 
 const GENUINE_HAPPY_RE =
-  /\b(laugh(?:s|ed|ing)?|grin(?:s|ned|ning)?|smile(?:s|d|ing)?\s+(?:brightly|warmly|broadly|back)|beaming|delighted|relieved|relief\s+washes|cheerful|excited|joyful|glad\s+to\s+hear)\b/i;
+  /\b(delighted|relieved|relief\s+washes|cheerful|excited|joyful|glad\s+to\s+hear)\b/i;
+
+const GENUINE_RAISED_EYEBROW_RE =
+  /\b(rais(?:es|ed|ing)\s+(?:an|one|her|his|their|your)\s+eyebrow|arch(?:es|ed|ing)\s+(?:an|one|her|his|their|your)\s+eyebrow|cock(?:s|ed|ing)\s+(?:an|one|her|his|their|your)\s+eyebrow|lift(?:s|ed|ing)\s+(?:an|one|her|his|their|your)\s+eyebrow|eyebrow\s+(?:rises|rose|lifts|lifted|quirks|quirked|twitches|arches|arched)|quirk(?:s|ed|ing)?\s+(?:an|one|her|his|their|your)\s+eyebrow|skeptical(?:ly)?|sceptical(?:ly)?|quizzical(?:ly)?|incredulous(?:ly)?|dubious(?:ly)?)\b/i;
 
 const GENUINE_CURIOUS_RE =
-  /\b(curious(?:ly)?|intrigued|raises?\s+(?:an|one)\s+eyebrow|tilts?\s+(?:her|his|their|your)\s+head|studying\s+(?:him|her|them)|fascinated|fascinating|interesting|tell\s+me\s+more|how\s+does\s+that\s+work)\b/i;
+  /\b(curious(?:ly)?|intrigued|tilts?\s+(?:her|his|their|your)\s+head|studying\s+(?:him|her|them)|fascinated|fascinating|interesting|tell\s+me\s+more|how\s+does\s+that\s+work)\b/i;
 
 const CALM_EXPLANATORY_RE =
   /\b(perfectly\s+reasonable|reasonable\s+exercise|makes\s+sense|naturally|of\s+course|obviously|simply|in\s+principle|the\s+reason\s+is|great\s+deal\s+(?:harder|easier)|standard\s+(?:practice|theory|rule|exercise)|textbook|precisely|exactly\s+so|calmly|matter[- ]of[- ]factly|patiently|steadily|evenly|quietly\s+explains|explains|points?\s+out|notes?\s+calmly|reminds?|confident(?:ly)?|assured(?:ly)?|composed)\b/i;
@@ -741,7 +1011,8 @@ const CALM_DISAGREEMENT_RE =
 
 /**
  * Analyzes ONLY a character's own dialogue + character-attributable narration.
- * Never infers confusion from "?" alone or sadness from a tense scene backdrop.
+ * Never infers confusion from "?" alone, never conflates grin/smile/laugh/raised_eyebrow,
+ * and never infers sadness from a tense scene backdrop.
  */
 export function analyzeCharacterBeatEmotion(params: {
   dialogueText?: string;
@@ -763,7 +1034,13 @@ export function analyzeCharacterBeatEmotion(params: {
       hasAngerCue: false,
       hasSadnessCue: false,
       hasSurpriseCue: false,
+      hasLaughCue: false,
+      hasGrinCue: false,
+      hasSmileCue: false,
+      hasSmirkCue: false,
+      hasRaisedEyebrowCue: false,
       hasAmusementOrWarmthCue: false,
+      hasExplicitFacialActionCue: false,
     };
   }
 
@@ -776,8 +1053,13 @@ export function analyzeCharacterBeatEmotion(params: {
   const hasFrustratedCue = GENUINE_FRUSTRATED_RE.test(combined);
   const hasSadnessCue = GENUINE_SAD_RE.test(combined);
   const hasAffectionateCue = GENUINE_AFFECTIONATE_RE.test(combined);
+  const hasLaughCue = GENUINE_LAUGH_RE.test(combined);
+  const hasGrinCue = GENUINE_GRIN_RE.test(combined);
+  const hasSmirkCue = GENUINE_SMIRK_RE.test(combined);
+  const hasSmileCue = !hasConcealedOrSarcasticCue && GENUINE_SMILE_RE.test(combined);
   const hasAmusedCue = GENUINE_AMUSED_RE.test(combined);
   const hasHappyCue = GENUINE_HAPPY_RE.test(combined);
+  const hasRaisedEyebrowCue = GENUINE_RAISED_EYEBROW_RE.test(combined);
   const hasCuriousCue = GENUINE_CURIOUS_RE.test(combined);
 
   const hasDistressOrConfusionCue =
@@ -791,6 +1073,28 @@ export function analyzeCharacterBeatEmotion(params: {
     hasAngerCue ||
     hasFrustratedCue ||
     hasSadnessCue;
+
+  const hasExplicitPositiveOrEyebrowCue =
+    hasLaughCue ||
+    hasGrinCue ||
+    hasSmirkCue ||
+    hasSmileCue ||
+    hasAmusedCue ||
+    hasHappyCue ||
+    hasAffectionateCue ||
+    hasRaisedEyebrowCue;
+
+  const hasExplicitFacialActionCue =
+    hasEmbarrassedCue ||
+    hasSurpriseCue ||
+    hasAngerCue ||
+    hasSadnessCue ||
+    hasConfusionCue ||
+    hasLaughCue ||
+    hasGrinCue ||
+    hasSmirkCue ||
+    hasSmileCue ||
+    hasRaisedEyebrowCue;
 
   const hasAllCapsShouting = /\b[A-Z]{4,}\b/.test(dlg);
   const hasExclamationDrama = /!{2,}|\?!/.test(dlg);
@@ -814,9 +1118,7 @@ export function analyzeCharacterBeatEmotion(params: {
   const looksLikeCalmExplanatoryProse =
     Boolean(dlg) &&
     !hasStrongNegativeOrShockCue &&
-    !hasHappyCue &&
-    !hasAmusedCue &&
-    !hasAffectionateCue &&
+    !hasExplicitPositiveOrEyebrowCue &&
     !hasAllCapsShouting &&
     !hasExclamationDrama &&
     (hasCalmExplanatoryMarkers ||
@@ -826,52 +1128,54 @@ export function analyzeCharacterBeatEmotion(params: {
   const isCalmOrExplanatory =
     hasCalmExplanatoryMarkers || looksLikeCalmExplanatoryProse || isCalmQuestion || isCalmDisagreement;
 
-  // Determine strongest genuine character-scoped emotion cue
+  // Determine strongest genuine character-scoped emotion cue.
+  // Physical facial actions explicitly attributed to this character in narration (`act`)
+  // take precedence over incidental emotion words spoken inside dialogue (e.g. "when you're startled!").
+  const detectFromSource = (
+    src: string
+  ): { emotion: CanonicalEmotionalState; confidence: 'high' | 'medium' } | null => {
+    if (!src) return null;
+    if (GENUINE_EMBARRASSED_RE.test(src)) return { emotion: 'embarrassed', confidence: 'high' };
+    if (GENUINE_SURPRISE_RE.test(src)) return { emotion: 'surprised', confidence: 'high' };
+    if (GENUINE_ANGER_RE.test(src)) return { emotion: 'angry', confidence: 'high' };
+    if (GENUINE_SAD_RE.test(src)) return { emotion: 'sad', confidence: 'high' };
+    if (GENUINE_FRUSTRATED_RE.test(src)) return { emotion: 'frustrated', confidence: 'high' };
+    if (GENUINE_CONFUSION_RE.test(src)) return { emotion: 'confused', confidence: 'high' };
+    if (GENUINE_NERVOUS_RE.test(src)) return { emotion: 'nervous', confidence: 'high' };
+    if (GENUINE_LAUGH_RE.test(src)) return { emotion: 'laughing', confidence: 'high' };
+    if (GENUINE_GRIN_RE.test(src)) return { emotion: 'grinning', confidence: 'high' };
+    if (GENUINE_SMIRK_RE.test(src)) return { emotion: 'smirking', confidence: 'high' };
+    if (GENUINE_RAISED_EYEBROW_RE.test(src)) return { emotion: 'raised_eyebrow', confidence: 'high' };
+    if (GENUINE_AFFECTIONATE_RE.test(src)) return { emotion: 'affectionate', confidence: 'medium' };
+    if (!hasConcealedOrSarcasticCue && GENUINE_SMILE_RE.test(src)) {
+      return { emotion: 'smiling', confidence: 'medium' };
+    }
+    if (GENUINE_AMUSED_RE.test(src)) return { emotion: 'amused', confidence: 'medium' };
+    if (GENUINE_HAPPY_RE.test(src)) return { emotion: 'happy', confidence: 'medium' };
+    if (GENUINE_CURIOUS_RE.test(src)) return { emotion: 'curious', confidence: 'medium' };
+    return null;
+  };
+
   let detectedEmotion: CanonicalEmotionalState | null = null;
   let confidence: BeatEmotionAnalysis['confidence'] = 'none';
 
-  if (hasEmbarrassedCue) {
-    detectedEmotion = 'embarrassed';
-    confidence = 'high';
-  } else if (hasSurpriseCue) {
-    detectedEmotion = 'surprised';
-    confidence = 'high';
-  } else if (hasAngerCue) {
-    detectedEmotion = 'angry';
-    confidence = 'high';
-  } else if (hasSadnessCue) {
-    detectedEmotion = 'sad';
-    confidence = 'high';
-  } else if (hasFrustratedCue) {
-    detectedEmotion = 'frustrated';
-    confidence = 'high';
-  } else if (hasConfusionCue) {
-    detectedEmotion = 'confused';
-    confidence = 'high';
-  } else if (hasNervousCue) {
-    detectedEmotion = 'nervous';
-    confidence = 'high';
-  } else if (hasAffectionateCue) {
-    detectedEmotion = 'affectionate';
-    confidence = 'medium';
-  } else if (hasAmusedCue) {
-    detectedEmotion = 'amused';
-    confidence = 'medium';
-  } else if (hasHappyCue) {
-    detectedEmotion = 'happy';
-    confidence = 'medium';
-  } else if (hasCuriousCue) {
-    detectedEmotion = 'curious';
-    confidence = 'medium';
+  const actMatch = detectFromSource(act);
+  const dlgMatch = !actMatch ? detectFromSource(dlg) : null;
+  const chosenCue = actMatch || dlgMatch;
+
+  if (chosenCue) {
+    detectedEmotion = chosenCue.emotion;
+    confidence = chosenCue.confidence;
   } else if (hasCalmExplanatoryMarkers) {
     detectedEmotion = /\b(confident|assured|perfectly\s+reasonable|composed)\b/i.test(combined)
       ? 'confident'
       : 'neutral';
     confidence = 'medium';
   } else if (isCalmQuestion || isCalmDisagreement || looksLikeCalmExplanatoryProse) {
-    detectedEmotion = isCalmQuestion && /\b(wonder|curious|interesting|why|how)\b/i.test(dlg)
-      ? 'curious'
-      : 'neutral';
+    detectedEmotion =
+      isCalmQuestion && /\b(wonder|curious|interesting|why|how)\b/i.test(dlg)
+        ? 'curious'
+        : 'neutral';
     confidence = 'medium';
   }
 
@@ -886,9 +1190,36 @@ export function analyzeCharacterBeatEmotion(params: {
     hasAngerCue,
     hasSadnessCue,
     hasSurpriseCue,
-    hasAmusementOrWarmthCue: hasAffectionateCue || hasAmusedCue || hasHappyCue,
+    hasLaughCue,
+    hasGrinCue,
+    hasSmileCue,
+    hasSmirkCue,
+    hasRaisedEyebrowCue,
+    hasAmusementOrWarmthCue:
+      hasAffectionateCue || hasAmusedCue || hasHappyCue || hasLaughCue || hasGrinCue || hasSmileCue || hasSmirkCue,
+    hasExplicitFacialActionCue,
   };
 }
+
+const POSITIVE_MILD_STATES = new Set<CanonicalEmotionalState>([
+  'grinning',
+  'smiling',
+  'smirking',
+  'amused',
+  'happy',
+  'affectionate',
+]);
+
+const POSITIVE_ALL_STATES = new Set<CanonicalEmotionalState>([
+  ...POSITIVE_MILD_STATES,
+  'laughing',
+]);
+
+const CURIOUS_EYEBROW_STATES = new Set<CanonicalEmotionalState>([
+  'raised_eyebrow',
+  'curious',
+  'thoughtful',
+]);
 
 /**
  * Checks whether a requested emotion/expression is visibly contradictory to THIS character's
@@ -907,22 +1238,101 @@ export function isExpressionContradictoryToBeat(
 
   const reqCanon = normalizeCanonicalEmotionalState(requestedSlugOrEmotion);
 
+  // Explicit physical facial action in character's own prose must not be overwritten by
+  // mismatched or stale labels (e.g., Draco grins -> raised_eyebrow / laughing / neutral).
+  if (analysis.hasExplicitFacialActionCue && analysis.detectedEmotion) {
+    const det = analysis.detectedEmotion;
+
+    if (det === 'grinning') {
+      if (reqCanon === 'raised_eyebrow' || reqCanon === 'curious') {
+        return {
+          contradictory: true,
+          reason: 'Character is grinning in prose; must not display raised_eyebrow/curious.',
+        };
+      }
+      if (reqCanon === 'laughing' && !analysis.hasLaughCue) {
+        return {
+          contradictory: true,
+          reason: 'Character is grinning (not laughing); must not exaggerate to laughing.',
+        };
+      }
+      if (reqCanon === 'neutral') {
+        return {
+          contradictory: true,
+          reason: 'Character explicitly grins in prose; overriding generic neutral.',
+        };
+      }
+    }
+
+    if (det === 'smiling' || det === 'amused' || det === 'smirking') {
+      if (reqCanon === 'raised_eyebrow' || reqCanon === 'curious') {
+        return {
+          contradictory: true,
+          reason: `Character shows ${det} in prose; must not display raised_eyebrow/curious.`,
+        };
+      }
+      if (reqCanon === 'laughing' && !analysis.hasLaughCue) {
+        return {
+          contradictory: true,
+          reason: `Character shows ${det} (not laughing); must not exaggerate to laughing.`,
+        };
+      }
+      if (reqCanon === 'neutral') {
+        return {
+          contradictory: true,
+          reason: `Character explicitly shows ${det} in prose; overriding generic neutral.`,
+        };
+      }
+    }
+
+    if (det === 'laughing') {
+      if (reqCanon === 'raised_eyebrow' || reqCanon === 'curious' || reqCanon === 'neutral') {
+        return {
+          contradictory: true,
+          reason: `Character is laughing in prose; "${requestedSlugOrEmotion}" does not match.`,
+        };
+      }
+    }
+
+    if (det === 'raised_eyebrow') {
+      if (POSITIVE_ALL_STATES.has(reqCanon) || reqCanon === 'neutral') {
+        return {
+          contradictory: true,
+          reason: `Character raises an eyebrow in prose; "${requestedSlugOrEmotion}" does not match.`,
+        };
+      }
+    }
+
+    if (det === 'surprised' && !CURIOUS_EYEBROW_STATES.has(reqCanon) && reqCanon !== 'surprised') {
+      if (POSITIVE_ALL_STATES.has(reqCanon) || reqCanon === 'neutral') {
+        return {
+          contradictory: true,
+          reason: `Character shows surprise in prose; "${requestedSlugOrEmotion}" does not match.`,
+        };
+      }
+    }
+  }
+
   // Neutral / composed / serious / thoughtful / confident are safe for calm lines
   if (
     reqCanon === 'neutral' ||
     reqCanon === 'thoughtful' ||
     reqCanon === 'serious' ||
     reqCanon === 'confident' ||
-    reqCanon === 'curious'
+    reqCanon === 'curious' ||
+    reqCanon === 'raised_eyebrow'
   ) {
-    // Only reject happy/smiling when character is explicitly furious or sobbing? Wait - even then, polite masks exist,
-    // while neutral/thoughtful/serious/confident aren't contradictory to calm prose.
     if (
       reqCanon === 'confident' &&
       analysis.confidence === 'high' &&
-      (analysis.detectedEmotion === 'sad' || analysis.detectedEmotion === 'nervous' || analysis.detectedEmotion === 'embarrassed')
+      (analysis.detectedEmotion === 'sad' ||
+        analysis.detectedEmotion === 'nervous' ||
+        analysis.detectedEmotion === 'embarrassed')
     ) {
-      return { contradictory: true, reason: `Character shows ${analysis.detectedEmotion} rather than confident.` };
+      return {
+        contradictory: true,
+        reason: `Character shows ${analysis.detectedEmotion} rather than confident.`,
+      };
     }
     return { contradictory: false };
   }
@@ -971,7 +1381,7 @@ export function isExpressionContradictoryToBeat(
   if (analysis.confidence === 'high') {
     if (
       (analysis.detectedEmotion === 'angry' || analysis.detectedEmotion === 'sad') &&
-      (reqCanon === 'happy' || reqCanon === 'amused' || reqCanon === 'affectionate')
+      POSITIVE_ALL_STATES.has(reqCanon)
     ) {
       return {
         contradictory: true,
@@ -979,7 +1389,7 @@ export function isExpressionContradictoryToBeat(
       };
     }
     if (
-      (analysis.detectedEmotion === 'happy' || analysis.detectedEmotion === 'amused') &&
+      POSITIVE_ALL_STATES.has(analysis.detectedEmotion as CanonicalEmotionalState) &&
       (reqCanon === 'angry' || reqCanon === 'sad' || reqCanon === 'nervous')
     ) {
       return {
@@ -1010,11 +1420,12 @@ function isDistressedExpressionSlug(slug?: string | null): boolean {
  * Full 5-step Context-Aware & Asset-Constrained Expression Resolver for any character (NPC or Protagonist).
  *
  * 1. Inspect available expressions strictly from the character's active appearance/age/outfit.
- * 2. Evaluate requested emotion/expression against this character's own dialogue & action beat.
- * 3. Reject contradictory labels (e.g. calm explanatory dialogue erroneously tagged worried/confused/uncertain).
- * 4. Fall back cleanly to closest emotionally compatible existing expression on active appearance.
- * 5. Preserve previous expression across consecutive beats when emotion hasn't meaningfully shifted,
- *    or fall back safely to character default / neutral.
+ * 2. Evaluate requested emotion/expression against this character's own dialogue & attributable action beat.
+ * 3. Reject contradictory/mismatched labels (e.g. calm explanatory dialogue tagged worried/confused,
+ *    or "Draco grinned" tagged raised_eyebrow, or protagonist defaulting to laughing when another NPC laughs).
+ * 4. Fall back cleanly to closest emotionally compatible existing expression on active appearance,
+ *    or strictly to neutral/default when unavailable.
+ * 5. Preserve previous expression ONLY across consecutive intra-turn beats when emotion hasn't shifted.
  */
 export function selectCharacterExpressionForBeat(params: {
   character: CharacterAsset;
@@ -1024,6 +1435,7 @@ export function selectCharacterExpressionForBeat(params: {
   requestedEmotion?: string | null;
   dialogueText?: string;
   narrationText?: string;
+  playerAction?: string;
   allCharacters: CharacterAsset[];
   previousExpression?: string | null;
   outfitId?: string;
@@ -1042,6 +1454,7 @@ export function selectCharacterExpressionForBeat(params: {
     requestedEmotion,
     dialogueText,
     narrationText,
+    playerAction,
     allCharacters,
     previousExpression,
     outfitId,
@@ -1063,9 +1476,14 @@ export function selectCharacterExpressionForBeat(params: {
     isProtagonist,
     allCharacters
   );
+  const protagonistActionText = isProtagonist
+    ? extractProtagonistAttributablePlayerAction(playerAction, character, allCharacters)
+    : '';
+  const combinedCharAction = [charActionText, protagonistActionText].filter(Boolean).join(' ');
+
   const analysis = analyzeCharacterBeatEmotion({
     dialogueText: isSpeaking ? dialogueText : '',
-    characterActionText: charActionText,
+    characterActionText: combinedCharAction,
   });
 
   const aiReqExpr = requestedExpression?.trim() || null;
@@ -1089,6 +1507,7 @@ export function selectCharacterExpressionForBeat(params: {
   // Validate previousExpression on the active appearance (never keep stale expression from another age/variant)
   const validPrev = findExactAvailable(previousExpression);
   const safePrevForFallback =
+    preferPersistenceOnNeutralBeat &&
     validPrev &&
     !(analysis.isCalmOrExplanatory && isDistressedExpressionSlug(validPrev) && !analysis.hasConcealedOrSarcasticCue)
       ? validPrev
@@ -1105,53 +1524,84 @@ export function selectCharacterExpressionForBeat(params: {
     character.defaultExpression ||
     'neutral';
 
-  // Step 1 & 2: Check requested emotion/expression for emotional contradiction
+  // Step 1 & 2: Check requested emotion/expression for emotional contradiction or protagonist unjustified joy/laughter
   let candidateRequest = primaryRequest;
   let wasRejectedForContradiction = false;
   let contradictionReason = '';
 
   if (candidateRequest) {
-    const contra = isExpressionContradictoryToBeat(candidateRequest, analysis);
-    if (contra.contradictory) {
-      wasRejectedForContradiction = true;
-      contradictionReason = contra.reason || 'Requested expression contradicts character beat.';
-      candidateRequest = null;
-    } else if (
-      aiReqExpr &&
-      aiReqEmotion &&
+    const reqCanon = normalizeCanonicalEmotionalState(candidateRequest);
+
+    // Protagonist neutrality rule: never allow laughing/smiling/happy/grinning/amused
+    // on the player unless protagonist's own prose, speech, or explicit player action supports it.
+    if (
+      isProtagonist &&
+      POSITIVE_ALL_STATES.has(reqCanon) &&
+      !analysis.hasAmusementOrWarmthCue &&
       !analysis.hasConcealedOrSarcasticCue
     ) {
-      const reqExprCanon = normalizeCanonicalEmotionalState(aiReqExpr);
-      const reqEmotionCanon = normalizeCanonicalEmotionalState(aiReqEmotion);
-      const calmEmotionStates = new Set<CanonicalEmotionalState>([
-        'neutral',
-        'confident',
-        'thoughtful',
-        'serious',
-        'curious',
-      ]);
-      const distressedExprStates = new Set<CanonicalEmotionalState>([
-        'confused',
-        'nervous',
-        'embarrassed',
-        'angry',
-        'frustrated',
-        'sad',
-        'surprised',
-      ]);
-      if (calmEmotionStates.has(reqEmotionCanon) && distressedExprStates.has(reqExprCanon)) {
+      wasRejectedForContradiction = true;
+      contradictionReason = `Protagonist has no laughing/smiling/happy cue in own action or dialogue; rejecting "${candidateRequest}" to keep protagonist neutral.`;
+      candidateRequest = null;
+    }
+
+    if (candidateRequest) {
+      const contra = isExpressionContradictoryToBeat(candidateRequest, analysis);
+      if (contra.contradictory) {
         wasRejectedForContradiction = true;
-        contradictionReason = `Requested expression "${aiReqExpr}" contradicts character's internal emotion "${aiReqEmotion}".`;
+        contradictionReason = contra.reason || 'Requested expression contradicts character beat.';
         candidateRequest = null;
+      } else if (
+        aiReqExpr &&
+        aiReqEmotion &&
+        !analysis.hasConcealedOrSarcasticCue
+      ) {
+        const reqExprCanon = normalizeCanonicalEmotionalState(aiReqExpr);
+        const reqEmotionCanon = normalizeCanonicalEmotionalState(aiReqEmotion);
+        const calmEmotionStates = new Set<CanonicalEmotionalState>([
+          'neutral',
+          'confident',
+          'thoughtful',
+          'serious',
+          'curious',
+        ]);
+        const distressedExprStates = new Set<CanonicalEmotionalState>([
+          'confused',
+          'nervous',
+          'embarrassed',
+          'angry',
+          'frustrated',
+          'sad',
+          'surprised',
+        ]);
+        if (calmEmotionStates.has(reqEmotionCanon) && distressedExprStates.has(reqExprCanon)) {
+          wasRejectedForContradiction = true;
+          contradictionReason = `Requested expression "${aiReqExpr}" contradicts character's internal emotion "${aiReqEmotion}".`;
+          candidateRequest = null;
+        }
       }
     }
   }
 
   // If AI requested an emotion separately from expression and expression contradicted, try emotion if non-contradictory
+  // (unless prose has an explicit physical facial action that should take precedence over a generic emotion label).
   if (!candidateRequest && aiReqEmotion && aiReqExpr) {
-    const emotionContra = isExpressionContradictoryToBeat(aiReqEmotion, analysis);
-    if (!emotionContra.contradictory) {
-      candidateRequest = aiReqEmotion;
+    const emotionCanon = normalizeCanonicalEmotionalState(aiReqEmotion);
+    const blockedProtPositive =
+      isProtagonist &&
+      POSITIVE_ALL_STATES.has(emotionCanon) &&
+      !analysis.hasAmusementOrWarmthCue &&
+      !analysis.hasConcealedOrSarcasticCue;
+    const explicitActionTakesPrecedence =
+      !analysis.hasConcealedOrSarcasticCue &&
+      analysis.hasExplicitFacialActionCue &&
+      Boolean(analysis.detectedEmotion && analysis.detectedEmotion !== 'neutral') &&
+      emotionCanon !== analysis.detectedEmotion;
+    if (!blockedProtPositive && !explicitActionTakesPrecedence) {
+      const emotionContra = isExpressionContradictoryToBeat(aiReqEmotion, analysis);
+      if (!emotionContra.contradictory) {
+        candidateRequest = aiReqEmotion;
+      }
     }
   }
 
@@ -1161,12 +1611,10 @@ export function selectCharacterExpressionForBeat(params: {
   let explanation = 'Defaulted to neutral/composed asset.';
 
   if (candidateRequest) {
-    // Check if emotion shifted meaningfully from neutral or if request was explicitly neutral while calm
     const reqCanon = normalizeCanonicalEmotionalState(candidateRequest);
     const prevCanon = validPrev ? normalizeCanonicalEmotionalState(validPrev) : null;
 
-    // If AI only emitted a generic 'neutral' on an ongoing emotional beat where character is continuing
-    // without a calm/neutral reset, optionally retain previous non-distressed emotion across consecutive segments
+    // Preserve previous expression ONLY on consecutive intra-turn beats where caller opted in
     if (
       preferPersistenceOnNeutralBeat &&
       reqCanon === 'neutral' &&
@@ -1188,17 +1636,17 @@ export function selectCharacterExpressionForBeat(params: {
         reason = 'requested_exact_fit';
         explanation = `Matched requested expression "${candidateRequest}" on active appearance.`;
       } else {
-        // Missing exact asset -> pick closest emotionally compatible existing expression (or safe neutral)
+        // Missing exact asset -> pick closest emotionally compatible existing expression, or strictly neutral/default
         const mapped = resolveValidExpressionForCharacter(character, candidateRequest, {
           outfitId,
-          fallbackExpression: safePrevForFallback || neutralSafeDefault,
+          fallbackExpression: neutralSafeDefault,
           activeBook,
           allBooks,
         });
         selectedExpression = mapped;
         usedFallback = true;
         reason = 'missing_asset_compatible_fallback';
-        explanation = `Requested "${candidateRequest}" not present on active appearance; resolved to compatible "${mapped}".`;
+        explanation = `Requested "${candidateRequest}" not present on active appearance; resolved to "${mapped}".`;
       }
     }
   } else if (wasRejectedForContradiction) {
@@ -1209,16 +1657,18 @@ export function selectCharacterExpressionForBeat(params: {
     if (desiredEmotion && desiredEmotion !== 'neutral') {
       selectedExpression = resolveValidExpressionForCharacter(character, desiredEmotion, {
         outfitId,
-        fallbackExpression: safePrevForFallback || neutralSafeDefault,
+        fallbackExpression: neutralSafeDefault,
         activeBook,
         allBooks,
       });
       reason = 'contradictory_request_corrected';
       explanation = `${contradictionReason} Corrected to "${selectedExpression}" (matching beat tone "${desiredEmotion}").`;
     } else if (
+      preferPersistenceOnNeutralBeat &&
       safePrevForFallback &&
       !isDistressedExpressionSlug(safePrevForFallback) &&
-      normalizeCanonicalEmotionalState(safePrevForFallback) !== 'happy'
+      normalizeCanonicalEmotionalState(safePrevForFallback) !== 'happy' &&
+      !POSITIVE_ALL_STATES.has(normalizeCanonicalEmotionalState(safePrevForFallback))
     ) {
       selectedExpression = safePrevForFallback;
       reason = 'contradictory_request_corrected';
@@ -1235,7 +1685,7 @@ export function selectCharacterExpressionForBeat(params: {
       analysis.detectedEmotion,
       {
         outfitId,
-        fallbackExpression: safePrevForFallback || neutralSafeDefault,
+        fallbackExpression: neutralSafeDefault,
         activeBook,
         allBooks,
       }
@@ -1243,7 +1693,7 @@ export function selectCharacterExpressionForBeat(params: {
     usedFallback = true;
     reason = 'emotion_inferred_from_beat';
     explanation = `Inferred "${analysis.detectedEmotion}" from character-attributable beat -> "${selectedExpression}".`;
-  } else if (safePrevForFallback) {
+  } else if (preferPersistenceOnNeutralBeat && safePrevForFallback) {
     selectedExpression = safePrevForFallback;
     usedFallback = true;
     reason = 'preserved_previous_expression';
@@ -1255,6 +1705,11 @@ export function selectCharacterExpressionForBeat(params: {
     explanation = `No conflicting emotional cue; using neutral/default "${selectedExpression}".`;
   }
 
+  const resolvedSprite = resolveCharacterSpriteForStage(character, selectedExpression, outfitId, {
+    book: activeBook,
+    allBooks,
+  });
+
   return {
     selectedExpression,
     diagnostic: {
@@ -1263,10 +1718,11 @@ export function selectCharacterExpressionForBeat(params: {
       isProtagonist,
       isSpeaking,
       dialogueBeat:
-        (isSpeaking ? dialogueText || '' : charActionText || dialogueText || '').trim().slice(0, 140),
+        (isSpeaking ? dialogueText || '' : combinedCharAction || dialogueText || '').trim().slice(0, 140),
       aiRequestedEmotion: aiReqEmotion,
       aiRequestedExpression: aiReqExpr,
       selectedExpression,
+      resolvedAssetId: resolvedSprite.imageBlobId || null,
       availableExpressions: available,
       usedFallback,
       reason,

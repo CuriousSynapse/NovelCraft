@@ -1,7 +1,10 @@
 import {
+  ActiveInteractionState,
   BookRecord,
   CharacterAsset,
   ImportedStoryRecord,
+  InteractionAsset,
+  InteractionAssetType,
   PlayerCharacterProfile,
   SceneCharacterPlacement,
   SceneConfig,
@@ -14,7 +17,10 @@ import {
   resolveCharacterAsset,
 } from './assetMatcher';
 import {
+  analyzeCharacterBeatEmotion,
   ExpressionSelectionDiagnostic,
+  extractCharacterAttributableNarration,
+  extractProtagonistAttributablePlayerAction,
   findPriorSegmentExpressionForCharacter,
   getAvailableCharacterExpressions,
   resolveValidExpressionForCharacter,
@@ -32,6 +38,23 @@ import {
   getPositionPresetX,
 } from './stagePositioning';
 import { STARTER_SCENE_IDS } from './scenePersistenceService';
+import { DEFAULT_OUTFIT_SENTINEL, resolveCharacterSpriteForStage } from './characterAgeService';
+import {
+  detectSceneOutfitContext,
+  shouldIgnoreLegacyStaleOutfit,
+} from './characterOutfitService';
+import {
+  filterInteractionsForBook,
+  isProtagonistParticipantRef,
+} from './interactionAssetService';
+import {
+  isGenericPlayerRoleLabel,
+  isPlayerReference,
+  isPlayerSpriteVisibleForBook,
+  resolveCharacterAssetWithPlayer,
+  resolvePlayerCharacterIdentity,
+  resolvePlayerSpeakerName,
+} from './playerCharacterProfileService';
 
 export { getAvailableCharacterExpressions, resolveValidExpressionForCharacter };
 export type { ExpressionSelectionDiagnostic };
@@ -72,12 +95,21 @@ export interface StoryPlayStageDiagnostics {
   protagonistRequestedExpression: string | null;
   protagonistResolvedExpression: string | null;
   protagonistAvailableExpressions: string[];
+  playerSpriteHidden?: boolean;
+}
+
+export interface ActiveInteractionRenderState {
+  interaction: InteractionAsset;
+  mode: InteractionAssetType;
+  isSpeaking: boolean;
+  speakerParticipantNames: string[];
 }
 
 export interface DirectStoryPlayStageResult {
   renderedCharacters: SceneCharacterPlacement[];
   protagonistResolvedExpression: string | null;
   resolvedCharacterExpressions: Record<string, string>;
+  activeInteractionRender?: ActiveInteractionRenderState | null;
   diagnostics: StoryPlayStageDiagnostics;
 }
 
@@ -85,7 +117,7 @@ export interface DirectStoryPlayStageResult {
 
 /**
  * Identifies the protagonist's registered CharacterAsset (if one exists in the book/library)
- * without mutating any stored records.
+ * using the unified player identity resolver without mutating any stored records.
  */
 export function identifyProtagonistCharacter(
   allCharacters: CharacterAsset[],
@@ -93,50 +125,21 @@ export function identifyProtagonistCharacter(
   activeBook?: BookRecord | null,
   activeStory?: ImportedStoryRecord | null
 ): CharacterAsset | null {
-  if (!Array.isArray(allCharacters) || allCharacters.length === 0) {
-    return null;
-  }
-
-  const effectiveProfile =
-    playerProfile || activeStory?.playerCharacterProfile || activeBook?.playerCharacterProfile || null;
-
-  if (effectiveProfile?.name && effectiveProfile.name.trim()) {
-    const byProfile = resolveCharacterAsset(
-      effectiveProfile.name,
-      effectiveProfile.name,
-      allCharacters
-    );
-    if (byProfile) return byProfile;
-  }
-
-  // Fallback: explicit role/tag/id marking a character as the protagonist or player
-  for (const char of allCharacters) {
-    const roleLower = (char.role || '').toLowerCase().trim();
-    const tagsLower = (char.tags || []).map((t) => t.toLowerCase().trim());
-    const idLower = char.id.toLowerCase().trim();
-    if (
-      roleLower === 'protagonist' ||
-      roleLower === 'player' ||
-      roleLower === 'mc' ||
-      roleLower.includes('protagonist') ||
-      roleLower.includes('player character') ||
-      tagsLower.includes('protagonist') ||
-      tagsLower.includes('player') ||
-      idLower === 'protagonist' ||
-      idLower === 'player'
-    ) {
-      return char;
-    }
-  }
-
-  return null;
+  return resolvePlayerCharacterIdentity({
+    characters: allCharacters,
+    playerCharacterProfile: playerProfile,
+    activeBook,
+    activeStory,
+  }).character;
 }
 
 function matchesCharacter(
   nameOrId: string | undefined | null,
-  char: CharacterAsset | null | undefined
+  char: CharacterAsset | null | undefined,
+  treatGenericPlayerRolesAsMatch = false
 ): boolean {
   if (!nameOrId || !char) return false;
+  if (treatGenericPlayerRolesAsMatch && isGenericPlayerRoleLabel(nameOrId)) return true;
   const target = normalizeComparisonKey(nameOrId);
   if (!target) return false;
   if (normalizeComparisonKey(char.id) === target) return true;
@@ -147,61 +150,11 @@ function matchesCharacter(
   return false;
 }
 
-const CONTEXTUAL_EMOTION_PATTERNS: Array<{ emotion: string; pattern: RegExp; weight: number }> = [
-  {
-    emotion: 'embarrassed',
-    pattern:
-      /\b(blush(?:es|ed|ing)?|flushed|flustered|embarrassed|cheeks?\s+(?:burn|heat|turn\s+red|crimson)|stammer(?:s|ed|ing)?|shyly|sheepish(?:ly)?|awkwardly)\b/i,
-    weight: 3,
-  },
-  {
-    emotion: 'surprised',
-    pattern:
-      /\b(gasp(?:s|ed|ing)?|wide[- ]eyed|stunned|shocked|startled|astonished|blink(?:s|ed)?\s+in\s+(?:surprise|disbelief)|jaw\s+drop(?:s|ped)?|caught\s+off\s+guard|wait—what|what\?!)\b/i,
-    weight: 3,
-  },
-  {
-    emotion: 'angry',
-    pattern:
-      /\b(furious|glar(?:es|ed|ing)|scowl(?:s|ed|ing)|snarl(?:s|ed|ing)|clench(?:es|ed|ing)\s+(?:your|her|his|their)\s+(?:jaw|fists?)|snap(?:s|ped)?\s+back|anger\s+flares?|outraged|defiant(?:ly)?|how\s+dare|enough!|irritated|frustrated)\b/i,
-    weight: 3,
-  },
-  {
-    emotion: 'sad',
-    pattern:
-      /\b(tears?|sob(?:s|bed|bing)?|heart\s+(?:sinks?|aches?|breaks?)|grief|sorrow|mournful|downcast|eyes?\s+(?:sting|water|blur)|choke(?:s|d)?\s+back|disappointed|hurt\s+by|hollow\s+ache|melancholy)\b/i,
-    weight: 3,
-  },
-  {
-    emotion: 'affectionate',
-    pattern:
-      /\b(warmth\s+spreads?|fond(?:ly|ness)?|tender(?:ly)?|soft\s+smile|heart\s+(?:melts?|flutters?)|affection(?:ate)?|cherish|holds?\s+close|gently\s+touches?)\b/i,
-    weight: 2,
-  },
-  {
-    emotion: 'happy',
-    pattern:
-      /\b(laugh(?:s|ed|ing)?|chuckle(?:s|d)?|grin(?:s|ned|ning)?|smile(?:s|d|ing)?\s+(?:brightly|warmly|broadly|back)|beaming|delighted|relieved|relief\s+washes|cheerful|excited|joyful)\b/i,
-    weight: 2,
-  },
-  {
-    emotion: 'intrigued',
-    pattern:
-      /\b(intrigued|curious(?:ly)?|raises?\s+(?:an|a)\s+eyebrow|tilts?\s+(?:your|her|his|their)\s+head|studying\s+(?:him|her|them)|fascinated|puzzled|wondering|thoughtful(?:ly)?|smirk(?:s|ed)?)\b/i,
-    weight: 2,
-  },
-  {
-    emotion: 'uncertain',
-    pattern:
-      /\b(hesitat(?:es|ed|ing)|nervous(?:ly)?|anxious(?:ly)?|uneasy|worried|heart\s+pounding|tense|swallows?\s+hard|uncertain(?:ly)?|bites?\s+(?:your|her|his|their)\s+lip|cautious(?:ly)?)\b/i,
-    weight: 2,
-  },
-];
-
 /**
- * Infers a protagonist emotional reaction ONLY when structured AI metadata specifies it
- * OR clear emotional cues exist in the current beat / player action.
- * Avoids jitter/flicker by keeping `previousExpression` when no meaningful emotional cue is present.
+ * Infers a protagonist emotional reaction ONLY when structured AI metadata (validated against
+ * protagonist's own attributable prose/action) specifies it OR clear self-attributed cues exist
+ * in the protagonist's own actions, spoken dialogue, or explicit player action.
+ * Never infers protagonist emotion from NPC laughter, humorous room mood, or NPC lines addressing "you".
  */
 export function resolveProtagonistDynamicExpression(params: {
   protagonist: CharacterAsset;
@@ -230,16 +183,19 @@ export function resolveProtagonistDynamicExpression(params: {
 
   const isProtagonistSpeaking = Boolean(
     activeSegment?.speaker
-      ? matchesCharacter(activeSegment.speaker, protagonist)
-      : matchesCharacter(turn.speaker, protagonist)
+      ? matchesCharacter(activeSegment.speaker, protagonist, true)
+      : matchesCharacter(turn.speaker, protagonist, true)
   );
 
-  const priorSegExpr = findPriorSegmentExpressionForCharacter(
-    turn,
-    activeSegment,
-    protagonist,
-    true
-  );
+  const activeSegIdx =
+    activeSegment && turn.segments
+      ? turn.segments.findIndex((s) => s.id === activeSegment.id)
+      : 0;
+  const isConsecutiveIntraTurnBeat = activeSegIdx > 0;
+
+  const priorSegExpr = isConsecutiveIntraTurnBeat
+    ? findPriorSegmentExpressionForCharacter(turn, activeSegment, protagonist, true)
+    : null;
 
   // Priority 1: Explicit structured per-segment protagonist expression (or speaker expression when protagonist speaks)
   const explicitCandidate =
@@ -270,12 +226,16 @@ export function resolveProtagonistDynamicExpression(params: {
       requestedExpression: explicitCandidate.trim(),
       requestedEmotion: explicitEmotion,
       dialogueText: isProtagonistSpeaking ? beatDialogue : '',
-      narrationText: [beatNarration, playerAction].filter(Boolean).join(' '),
+      narrationText: beatNarration,
+      playerAction,
       allCharacters,
-      previousExpression,
+      previousExpression: isConsecutiveIntraTurnBeat ? previousExpression : null,
       outfitId,
       activeBook,
       allBooks,
+      preferPersistenceOnNeutralBeat: Boolean(
+        isConsecutiveIntraTurnBeat && (priorSegExpr || previousExpression)
+      ),
     });
     return {
       requested: explicitCandidate.trim(),
@@ -284,75 +244,64 @@ export function resolveProtagonistDynamicExpression(params: {
     };
   }
 
-  // Priority 2: Contextual emotional inference from current beat prose + player action
-  // Focus on sentences referencing the protagonist ("you", "your", protagonist name) or spoken by protagonist
-  const protagonistFirstName = protagonist.name.trim().split(/\s+/)[0] || '';
-  const protagonistMentionRe = protagonistFirstName
-    ? new RegExp(`\\b(you|your|yourself|i|my|${protagonistFirstName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})\\b`, 'i')
-    : /\b(you|your|yourself|i|my)\b/i;
+  // Priority 2: Subject-attributed emotional inference strictly from protagonist's own clauses + dialogue + playerAction
+  const protNarration = extractCharacterAttributableNarration(
+    beatNarration,
+    protagonist,
+    true,
+    allCharacters
+  );
+  const protAction = extractProtagonistAttributablePlayerAction(
+    playerAction,
+    protagonist,
+    allCharacters
+  );
+  const combinedProtAction = [protNarration, protAction].filter(Boolean).join(' ');
+  const analysis = analyzeCharacterBeatEmotion({
+    dialogueText: isProtagonistSpeaking ? beatDialogue : '',
+    characterActionText: combinedProtAction,
+  });
 
-  const candidateTexts: string[] = [];
-  if (playerAction && playerAction.trim()) {
-    candidateTexts.push(playerAction.trim());
-  }
-  if (beatNarration) {
-    const relevantSentences = beatNarration
-      .split(/(?<=[.!?])\s+/)
-      .filter((s) => protagonistMentionRe.test(s));
-    if (relevantSentences.length > 0) {
-      candidateTexts.push(relevantSentences.join(' '));
-    }
-  }
-  if (beatDialogue && (isProtagonistSpeaking || protagonistMentionRe.test(beatDialogue))) {
-    candidateTexts.push(beatDialogue);
-  }
-
-  const combinedText = candidateTexts.join(' ');
-  if (combinedText) {
-    let bestEmotion: string | null = null;
-    let bestScore = 0;
-
-    for (const rule of CONTEXTUAL_EMOTION_PATTERNS) {
-      if (rule.pattern.test(combinedText)) {
-        if (rule.weight > bestScore) {
-          bestScore = rule.weight;
-          bestEmotion = rule.emotion;
-        }
-      }
-    }
-
-    if (bestEmotion) {
-      const resolved = resolveValidExpressionForCharacter(protagonist, bestEmotion, {
-        outfitId,
-        fallbackExpression: previousExpression,
-        activeBook,
-        allBooks,
-      });
-      return {
-        requested: bestEmotion,
-        resolved,
-        diagnostic: {
-          characterId: protagonist.id,
-          characterName: protagonist.name,
-          isProtagonist: true,
-          isSpeaking: isProtagonistSpeaking,
-          dialogueBeat: (isProtagonistSpeaking ? beatDialogue : combinedText).slice(0, 140),
-          aiRequestedEmotion: explicitEmotion || null,
-          aiRequestedExpression: null,
-          selectedExpression: resolved,
-          availableExpressions: getAvailableCharacterExpressions(protagonist, outfitId, activeBook, allBooks),
-          usedFallback: resolved !== bestEmotion,
-          reason: 'emotion_inferred_from_beat',
-          explanation: `Inferred protagonist reaction "${bestEmotion}" -> "${resolved}".`,
-        },
-      };
-    }
+  if (analysis.detectedEmotion && analysis.detectedEmotion !== 'neutral') {
+    const neutralDefault = resolveValidExpressionForCharacter(
+      protagonist,
+      protagonist.defaultExpression || 'neutral',
+      { outfitId, activeBook, allBooks }
+    );
+    const resolved = resolveValidExpressionForCharacter(protagonist, analysis.detectedEmotion, {
+      outfitId,
+      fallbackExpression: neutralDefault,
+      activeBook,
+      allBooks,
+    });
+    const spriteInfo = resolveCharacterSpriteForStage(protagonist, resolved, outfitId, {
+      book: activeBook,
+      allBooks,
+    });
+    return {
+      requested: analysis.detectedEmotion,
+      resolved,
+      diagnostic: {
+        characterId: protagonist.id,
+        characterName: protagonist.name,
+        isProtagonist: true,
+        isSpeaking: isProtagonistSpeaking,
+        dialogueBeat: (isProtagonistSpeaking ? beatDialogue : combinedProtAction).slice(0, 140),
+        aiRequestedEmotion: explicitEmotion || null,
+        aiRequestedExpression: null,
+        selectedExpression: resolved,
+        resolvedAssetId: spriteInfo.imageBlobId || null,
+        availableExpressions: getAvailableCharacterExpressions(protagonist, outfitId, activeBook, allBooks),
+        usedFallback: resolved !== analysis.detectedEmotion,
+        reason: 'emotion_inferred_from_beat',
+        explanation: `Inferred protagonist reaction "${analysis.detectedEmotion}" -> "${resolved}".`,
+      },
+    };
   }
 
-  // Priority 3: Explicit neutral on turn placement, or preserve previous stable expression / default neutral
+  // Priority 3: Neutral/default expression (preserve previous only within same turn when prior segment explicitly shifted)
   const stableFallback =
-    turnProtagonistPlacement?.expression ||
-    previousExpression ||
+    (isConsecutiveIntraTurnBeat && previousExpression ? previousExpression : null) ||
     protagonist.defaultExpression ||
     'neutral';
 
@@ -360,6 +309,10 @@ export function resolveProtagonistDynamicExpression(params: {
     outfitId,
     fallbackExpression: protagonist.defaultExpression || 'neutral',
     activeBook,
+    allBooks,
+  });
+  const spriteInfo = resolveCharacterSpriteForStage(protagonist, resolved, outfitId, {
+    book: activeBook,
     allBooks,
   });
 
@@ -375,12 +328,14 @@ export function resolveProtagonistDynamicExpression(params: {
       aiRequestedEmotion: explicitEmotion || null,
       aiRequestedExpression: turnProtagonistPlacement?.expression || null,
       selectedExpression: resolved,
+      resolvedAssetId: spriteInfo.imageBlobId || null,
       availableExpressions: getAvailableCharacterExpressions(protagonist, outfitId, activeBook, allBooks),
       usedFallback: resolved !== (turnProtagonistPlacement?.expression || ''),
-      reason: previousExpression && !turnProtagonistPlacement?.expression
-        ? 'preserved_previous_expression'
-        : 'default_neutral_fallback',
-      explanation: `Maintained stable protagonist expression "${resolved}".`,
+      reason:
+        isConsecutiveIntraTurnBeat && previousExpression
+          ? 'preserved_previous_expression'
+          : 'default_neutral_fallback',
+      explanation: `Protagonist expression set to "${resolved}".`,
     },
   };
 }
@@ -395,18 +350,20 @@ function textInvolvesProtagonist(
 ): boolean {
   if (!text || !text.trim()) return false;
   const namesToCheck: string[] = [];
-  if (protagonist?.name) {
-    namesToCheck.push(protagonist.name);
-    const first = protagonist.name.trim().split(/\s+/)[0];
-    if (first && first.length >= 3) namesToCheck.push(first);
-  }
-  if (playerProfile?.name) {
-    namesToCheck.push(playerProfile.name);
-    const first = playerProfile.name.trim().split(/\s+/)[0];
-    if (first && first.length >= 3) namesToCheck.push(first);
-  }
+  const addRealName = (raw?: string | null) => {
+    if (!raw || !raw.trim() || isGenericPlayerRoleLabel(raw)) return;
+    namesToCheck.push(raw.trim());
+    const first = raw.trim().split(/\s+/)[0];
+    if (first && first.length >= 3 && !isGenericPlayerRoleLabel(first)) {
+      namesToCheck.push(first);
+    }
+  };
+  addRealName(protagonist?.name);
+  addRealName(playerProfile?.name);
   for (const alias of protagonist?.aliases || []) {
-    if (alias && alias.length >= 3) namesToCheck.push(alias);
+    if (alias && alias.length >= 3 && !isGenericPlayerRoleLabel(alias)) {
+      namesToCheck.push(alias);
+    }
   }
   for (const name of namesToCheck) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -463,6 +420,8 @@ export interface DirectStoryPlayStageParams {
   previousProtagonistExpression?: string | null;
   previousCharacterExpressions?: Record<string, string> | null;
   lastPlayerAction?: string;
+  activeInteraction?: ActiveInteractionState | null;
+  allInteractions?: InteractionAsset[];
 }
 
 /**
@@ -504,52 +463,115 @@ export function directStoryPlayStage(
     previousProtagonistExpression = null,
     previousCharacterExpressions = null,
     lastPlayerAction,
+    activeInteraction,
+    allInteractions = [],
   } = params;
 
-  const protagonist = identifyProtagonistCharacter(
-    allCharacters,
+  const playerIdentity = resolvePlayerCharacterIdentity({
+    characters: allCharacters,
     playerCharacterProfile,
     activeBook,
-    activeStory
-  );
+    activeStory,
+  });
+  const protagonist = playerIdentity.character;
+  const showPlayerSprite = isPlayerSpriteVisibleForBook(activeBook);
   const protagonistKey = protagonist
     ? getCanonicalStagingKey(protagonist.id, protagonist.name, allCharacters)
     : null;
 
+  const effectiveBeatSceneState =
+    activeSegment?.beatSceneState || (!activeSegment ? turn.beatSceneState : undefined);
+  const beatTurnCharacters: SceneCharacterPlacement[] =
+    activeSegment?.beatSceneState
+      ? activeSegment.beatSceneState.presentCharacters
+      : activeSegment?.characters && activeSegment.characters.length > 0
+      ? activeSegment.characters
+      : turn.characters || [];
+  const hasBeatAuthoritativeRoster = Boolean(
+    activeSegment?.beatSceneState ||
+      (activeSegment?.characters && activeSegment.characters.length > 0) ||
+      (!activeSegment && turn.beatSceneState)
+  );
+
+  const normalizedActiveSpeakerForStaging = resolvePlayerSpeakerName(
+    effectiveSpeaker,
+    playerIdentity
+  );
+
   // Step 1: Resolve baseline physical scene placements using unified Global Default + Sparse Override pipeline
   const basePlacements = resolveStagePlacementsForPlay({
-    turnCharacters: turn.characters || [],
+    turnCharacters: beatTurnCharacters.map((pl) => {
+      if (
+        protagonist &&
+        (isPlayerReference(pl.characterId, playerIdentity) ||
+          isPlayerReference(pl.characterName, playerIdentity))
+      ) {
+        return {
+          ...pl,
+          characterId: protagonist.id,
+          characterName: protagonist.name,
+        };
+      }
+      return pl;
+    }),
     authoritativeScene,
     allCharacters,
     activeBook,
     storyUpdatedAt,
     activeSpeaker:
-      isConversationStage && hasSpokenDialogue && effectiveSpeaker
-        ? effectiveSpeaker
+      isConversationStage && hasSpokenDialogue && normalizedActiveSpeakerForStaging
+        ? normalizedActiveSpeakerForStaging
         : '__none__',
     explicitSceneMatch,
+    allowSceneRosterFallback: !hasBeatAuthoritativeRoster,
   });
 
   // Deduplicate scenePresentCharacters by canonical key
   const presentMap = new Map<string, SceneCharacterPlacement>();
   for (const pl of basePlacements) {
-    const key = getCanonicalStagingKey(pl.characterId, pl.characterName, allCharacters);
+    const resolvedPl = resolveCharacterAssetWithPlayer(
+      pl.characterId,
+      pl.characterName,
+      allCharacters,
+      playerIdentity
+    );
+    if (
+      !resolvedPl &&
+      isNonSpriteSpeaker(pl.characterId || pl.characterName, playerIdentity.displayName) &&
+      (!pl.characterName || isNonSpriteSpeaker(pl.characterName, playerIdentity.displayName))
+    ) {
+      continue;
+    }
+    const effectivePl = resolvedPl
+      ? { ...pl, characterId: resolvedPl.id, characterName: resolvedPl.name }
+      : pl;
+    const key = getCanonicalStagingKey(
+      effectivePl.characterId,
+      effectivePl.characterName,
+      allCharacters
+    );
     if (!key) continue;
     if (!presentMap.has(key)) {
-      presentMap.set(key, pl);
+      presentMap.set(key, effectivePl);
     }
   }
 
   // Ensure active segment speaker (if a real character, not Narrator/System) is known in presentMap
-  const cleanActiveSpeaker = (effectiveSpeaker || '').trim();
+  const cleanActiveSpeaker = resolvePlayerSpeakerName(effectiveSpeaker, playerIdentity);
   const activeSpeakerAsset =
     cleanActiveSpeaker && cleanActiveSpeaker.toLowerCase() !== 'narrator'
-      ? resolveCharacterAsset(cleanActiveSpeaker, cleanActiveSpeaker, allCharacters)
+      ? resolveCharacterAssetWithPlayer(
+          activeSegment?.characterId || cleanActiveSpeaker,
+          cleanActiveSpeaker,
+          allCharacters,
+          playerIdentity
+        )
       : null;
   const activeSpeakerIsProtagonist = Boolean(
-    protagonist &&
-      (matchesCharacter(cleanActiveSpeaker, protagonist) ||
-        (activeSegment?.characterId && matchesCharacter(activeSegment.characterId, protagonist)))
+    isPlayerReference(effectiveSpeaker, playerIdentity) ||
+      isPlayerReference(cleanActiveSpeaker, playerIdentity) ||
+      (activeSegment?.characterId && isPlayerReference(activeSegment.characterId, playerIdentity)) ||
+      (protagonist && activeSpeakerAsset && activeSpeakerAsset.id === protagonist.id)
   );
 
   let activeSpeakerKey: string | null = null;
@@ -563,7 +585,7 @@ export function directStoryPlayStage(
     );
   } else if (
     cleanActiveSpeaker &&
-    !isNonSpriteSpeaker(cleanActiveSpeaker, playerCharacterProfile?.name)
+    !isNonSpriteSpeaker(cleanActiveSpeaker, playerIdentity.displayName)
   ) {
     activeSpeakerKey = getCanonicalStagingKey(
       activeSegment?.characterId || cleanActiveSpeaker,
@@ -571,6 +593,74 @@ export function directStoryPlayStage(
       allCharacters
     );
   }
+
+  const turnSceneOutfitSignals = detectSceneOutfitContext({
+    backgroundId:
+      effectiveBeatSceneState?.locationId ||
+      activeSegment?.backgroundId ||
+      turn.backgroundId,
+    locationName:
+      effectiveBeatSceneState?.locationName ||
+      activeSegment?.locationName ||
+      turn.locationName,
+    locationDescription:
+      effectiveBeatSceneState?.locationDescription ||
+      activeSegment?.locationDescription ||
+      turn.locationDescription,
+    narration: effectiveNarration,
+    dialogue: effectiveDialogue,
+    playerAction: lastPlayerAction || activeStory?.lastPlayerAction,
+    timeOfDay: activeBook?.timeEngine?.timeOfDay || activeBook?.storyTimeline?.currentTimeOfDay,
+    weekday: activeBook?.timeEngine?.currentWeekday,
+  });
+
+  const resolveEffectiveOutfitForChar = (
+    charAsset: CharacterAsset | null | undefined,
+    placementOutfitId: string | undefined,
+    fallbackResolvedOutfitId: string | undefined
+  ): { placementOutfitId: string | undefined; evalOutfitId: string | undefined } => {
+    if (charAsset && Array.isArray(turn.outfitDecisions) && turn.outfitDecisions.length > 0) {
+      const charCanonKey = getCanonicalStagingKey(charAsset.id, charAsset.name, allCharacters);
+      const decision = turn.outfitDecisions.find(
+        (d) =>
+          d.characterId === charAsset.id ||
+          getCanonicalStagingKey(d.characterId, d.characterName, allCharacters) === charCanonKey
+      );
+      if (decision) {
+        return {
+          placementOutfitId: decision.resolvedOutfitId,
+          evalOutfitId: decision.resolvedOutfitId ?? DEFAULT_OUTFIT_SENTINEL,
+        };
+      }
+    }
+    const chosen = placementOutfitId ?? fallbackResolvedOutfitId;
+    if (
+      charAsset &&
+      !chosen &&
+      shouldIgnoreLegacyStaleOutfit(charAsset, activeBook, turnSceneOutfitSignals, allBooks)
+    ) {
+      return {
+        placementOutfitId: undefined,
+        evalOutfitId: DEFAULT_OUTFIT_SENTINEL,
+      };
+    }
+    if (
+      charAsset &&
+      chosen &&
+      !activeBook?.characterAgeStates?.[charAsset.id]?.outfitState &&
+      activeBook?.characterAgeStates?.[charAsset.id]?.activeOutfitId === chosen &&
+      shouldIgnoreLegacyStaleOutfit(charAsset, activeBook, turnSceneOutfitSignals, allBooks)
+    ) {
+      return {
+        placementOutfitId: undefined,
+        evalOutfitId: DEFAULT_OUTFIT_SENTINEL,
+      };
+    }
+    return {
+      placementOutfitId: chosen,
+      evalOutfitId: chosen,
+    };
+  };
 
   // Build placement for a character ID preserving saved scale/y/flip/outfit from Global Default + Scene Override
   const buildPlacementForSlot = (
@@ -602,16 +692,24 @@ export function directStoryPlayStage(
         ? existingPlacement.flipped
         : resolved.config.flipped;
 
-    let finalX: number;
-    if (slot === 'LEFT') {
-      finalX = savedX < 45 ? savedX : PROTAGONIST_LEFT_X;
-    } else {
-      finalX = savedX > 55 ? savedX : PARTNER_RIGHT_X;
-    }
+    const finalX =
+      slot === 'LEFT'
+        ? savedX < 45
+          ? savedX
+          : PROTAGONIST_LEFT_X
+        : savedX > 55
+        ? savedX
+        : PARTNER_RIGHT_X;
+
+    const outfitResolution = resolveEffectiveOutfitForChar(
+      charAsset,
+      existingPlacement?.outfitId,
+      resolved.config.outfitId
+    );
 
     const validExpr = charAsset
       ? resolveValidExpressionForCharacter(charAsset, expressionOverride, {
-          outfitId: existingPlacement?.outfitId ?? resolved.config.outfitId,
+          outfitId: outfitResolution.evalOutfitId,
           fallbackExpression: charAsset.defaultExpression,
           activeBook,
           allBooks,
@@ -622,7 +720,9 @@ export function directStoryPlayStage(
       characterId: charAsset?.id || existingPlacement?.characterId || charId,
       characterName: charAsset?.name || charName || existingPlacement?.characterName,
       expression: validExpr,
-      outfitId: existingPlacement?.outfitId ?? resolved.config.outfitId,
+      ...(outfitResolution.placementOutfitId
+        ? { outfitId: outfitResolution.placementOutfitId }
+        : {}),
       position: 'custom',
       x: finalX,
       y: typeof savedY === 'number' ? savedY : DEFAULT_CHARACTER_Y,
@@ -683,10 +783,10 @@ export function directStoryPlayStage(
     if (!seg.text || !seg.text.trim()) continue;
     const spk = (seg.speaker || '').trim();
     if (!spk || spk.toLowerCase() === 'narrator') continue;
-    if (protagonist && matchesCharacter(spk, protagonist)) {
+    if (isPlayerReference(spk, playerIdentity) || (seg.characterId && isPlayerReference(seg.characterId, playerIdentity))) {
       protagonistSpeaksInTurn = true;
       if (protagonistKey) turnSpeakerKeys.add(protagonistKey);
-    } else if (!isNonSpriteSpeaker(spk, playerCharacterProfile?.name)) {
+    } else if (!isNonSpriteSpeaker(spk, playerIdentity.displayName)) {
       const matched = resolveCharacterAsset(seg.characterId || spk, spk, allCharacters);
       const k = getCanonicalStagingKey(matched?.id || seg.characterId || spk, matched?.name || spk, allCharacters);
       if (k) {
@@ -738,18 +838,23 @@ export function directStoryPlayStage(
   const isMultiNpcDialogueWithoutProtagonist =
     turnNpcSpeakerKeys.size >= 2 && !protagonistSpeaksInTurn;
 
-  // Rule C trigger: ONLY NPCs are talking and protagonist is not involved in this exchange
+  // Rule C trigger: ONLY NPCs are explicitly conversing with each other and protagonist is NOT involved
   const isNpcOnlyExchange = Boolean(
     activeNpcSpeaking &&
-      (!protagonist ||
-        (!activeLineMentionsProtagonist &&
+      (!protagonist
+        ? !activeLineMentionsProtagonist &&
+          !activeLineAddressesSecondPerson &&
+          (addressedOtherNpcKey !== null || presentNpcs.length <= 1)
+        : !activeLineMentionsProtagonist &&
+          !activeLineAddressesSecondPerson &&
           (addressedOtherNpcKey !== null ||
-            (isMultiNpcDialogueWithoutProtagonist &&
-              (!activeLineAddressesSecondPerson || addressedOtherNpcKey !== null)) ||
-            (!protagonistInScene && !activeLineAddressesSecondPerson))))
+            (isMultiNpcDialogueWithoutProtagonist && !protagonistInScene)))
   );
 
   // Resolve protagonist dynamic expression (strictly valid asset expression)
+  const protagonistOutfitResolution = protagonist
+    ? resolveEffectiveOutfitForChar(protagonist, protagonistInScene?.placement.outfitId, undefined)
+    : null;
   const protagonistExprOutcome = protagonist
     ? resolveProtagonistDynamicExpression({
         protagonist,
@@ -759,7 +864,7 @@ export function directStoryPlayStage(
         playerAction: lastPlayerAction || activeStory?.lastPlayerAction,
         previousExpression:
           previousCharacterExpressions?.[protagonist.id] || previousProtagonistExpression,
-        outfitId: protagonistInScene?.placement.outfitId,
+        outfitId: protagonistOutfitResolution?.evalOutfitId,
         activeBook,
         allBooks,
         allCharacters,
@@ -785,23 +890,32 @@ export function directStoryPlayStage(
       );
     }
 
+    const activeSegIdx =
+      activeSegment && turn.segments
+        ? turn.segments.findIndex((s) => s.id === activeSegment.id)
+        : 0;
+    const isConsecutiveIntraTurnBeat = activeSegIdx > 0;
+
     const npcCanonicalKey = getCanonicalStagingKey(npcAsset.id, npcAsset.name, allCharacters);
-    const prevNpcExpr =
-      (npcCanonicalKey && previousCharacterExpressions?.[npcCanonicalKey]) ||
-      previousCharacterExpressions?.[npcAsset.id] ||
-      null;
+    const prevNpcExpr = isConsecutiveIntraTurnBeat
+      ? (npcCanonicalKey && previousCharacterExpressions?.[npcCanonicalKey]) ||
+        previousCharacterExpressions?.[npcAsset.id] ||
+        null
+      : null;
 
-    const priorSegMeta = findPriorSegmentExpressionForCharacter(
-      turn,
-      activeSegment,
-      npcAsset,
-      false
-    );
+    const priorSegMeta = isConsecutiveIntraTurnBeat
+      ? findPriorSegmentExpressionForCharacter(turn, activeSegment, npcAsset, false)
+      : null;
 
-    const turnCharEntry = (turn.characters || []).find(
-      (c) =>
-        getCanonicalStagingKey(c.characterId, c.characterName, allCharacters) === npcCanonicalKey
-    );
+    const turnCharEntry =
+      beatTurnCharacters.find(
+        (c) =>
+          getCanonicalStagingKey(c.characterId, c.characterName, allCharacters) === npcCanonicalKey
+      ) ||
+      (turn.characters || []).find(
+        (c) =>
+          getCanonicalStagingKey(c.characterId, c.characterName, allCharacters) === npcCanonicalKey
+      );
 
     const isBeatSpeaker =
       isSpeakingNow ||
@@ -816,10 +930,15 @@ export function directStoryPlayStage(
     const requestedEmotion =
       (isBeatSpeaker ? activeSegment?.emotion : undefined) ||
       priorSegMeta?.emotion ||
-      turnCharEntry?.emotion ||
+      (turnCharEntry && 'emotion' in turnCharEntry ? turnCharEntry.emotion : undefined) ||
       undefined;
 
     const hasExplicitSegOverride = Boolean(isBeatSpeaker && activeSegment?.expression);
+    const npcOutfitResolution = resolveEffectiveOutfitForChar(
+      npcAsset,
+      npcPlacement?.outfitId,
+      undefined
+    );
     const result = selectCharacterExpressionForBeat({
       character: npcAsset,
       isProtagonist: false,
@@ -830,10 +949,11 @@ export function directStoryPlayStage(
       narrationText: effectiveNarration,
       allCharacters,
       previousExpression: prevNpcExpr,
-      outfitId: npcPlacement?.outfitId,
+      outfitId: npcOutfitResolution.evalOutfitId,
       activeBook,
       allBooks,
-      preferPersistenceOnNeutralBeat: !hasExplicitSegOverride && Boolean(priorSegMeta || prevNpcExpr),
+      preferPersistenceOnNeutralBeat:
+        isConsecutiveIntraTurnBeat && !hasExplicitSegOverride && Boolean(priorSegMeta || prevNpcExpr),
     });
 
     expressionDiagnostics.push(result.diagnostic);
@@ -849,7 +969,8 @@ export function directStoryPlayStage(
   let conversationMode: StoryStageConversationMode = 'narration_cast';
 
   if (isNpcOnlyExchange && activeSpeakerKey) {
-    // RULE C: Protagonist temporarily hidden; display ONLY the currently speaking NPC on the RIGHT
+    // RULE C: Protagonist temporarily hidden when NPCs converse directly with each other;
+    // display ONLY the currently speaking NPC on the RIGHT
     conversationMode = 'npc_only_speaker';
     const speakingEntry = presentMap.get(activeSpeakerKey);
     const speakingAsset = resolveCharacterAsset(
@@ -872,160 +993,257 @@ export function directStoryPlayStage(
     renderedCharacters.push(npcRightPlacement);
     conversationParticipantIds.push(npcRightPlacement.characterId);
   } else if (protagonist && protagonistKey && protagonistExprOutcome) {
-    // RULE B: Protagonist participating -> Protagonist on LEFT + most relevant active NPC on RIGHT (max 2)
-    const shouldShowProtagonist =
-      Boolean(protagonistInScene) ||
-      activeSpeakerIsProtagonist ||
-      activeLineMentionsProtagonist ||
-      activeLineAddressesSecondPerson ||
-      Boolean(lastPlayerAction && lastPlayerAction.trim());
-
-    if (shouldShowProtagonist) {
-      const protagonistLeftPlacement = buildPlacementForSlot(
-        protagonist.id,
-        protagonist.name,
-        protagonistInScene?.placement,
-        'LEFT',
-        protagonistExprOutcome.resolved,
-        isConversationStage && hasSpokenDialogue && activeSpeakerIsProtagonist
-      );
+    // RULE B: Player character is ALWAYS displayed on LEFT + at most ONE active speaking NPC on RIGHT.
+    // Silent, mentioned, or non-speaking physically present NPCs do NOT appear automatically.
+    const protagonistLeftPlacement = buildPlacementForSlot(
+      protagonist.id,
+      protagonist.name,
+      protagonistInScene?.placement,
+      'LEFT',
+      protagonistExprOutcome.resolved,
+      isConversationStage && hasSpokenDialogue && activeSpeakerIsProtagonist
+    );
+    if (showPlayerSprite) {
       renderedCharacters.push(protagonistLeftPlacement);
-      conversationParticipantIds.push(protagonistLeftPlacement.characterId);
-      resolvedCharacterExpressions[protagonist.id] = protagonistLeftPlacement.expression;
-      resolvedCharacterExpressions[protagonistKey] = protagonistLeftPlacement.expression;
-      if (protagonistExprOutcome.diagnostic) {
-        expressionDiagnostics.push({
-          ...protagonistExprOutcome.diagnostic,
-          selectedExpression: protagonistLeftPlacement.expression,
-        });
-      }
+    }
+    conversationParticipantIds.push(protagonistLeftPlacement.characterId);
+    resolvedCharacterExpressions[protagonist.id] = protagonistLeftPlacement.expression;
+    resolvedCharacterExpressions[protagonistKey] = protagonistLeftPlacement.expression;
+    if (protagonistExprOutcome.diagnostic) {
+      expressionDiagnostics.push({
+        ...protagonistExprOutcome.diagnostic,
+        selectedExpression: protagonistLeftPlacement.expression,
+      });
     }
 
-    // Choose the single most relevant NPC partner for the RIGHT slot
-    let chosenNpc: { key: string; placement: SceneCharacterPlacement } | null = null;
+    let partnerNpc: { key: string; placement: SceneCharacterPlacement } | null = null;
     if (activeNpcSpeaking && activeSpeakerKey && presentMap.has(activeSpeakerKey)) {
-      chosenNpc = { key: activeSpeakerKey, placement: presentMap.get(activeSpeakerKey)! };
-    } else if (presentNpcs.length > 0) {
-      // Prefer an NPC who speaks in this turn, then flagged isSpeaking, then first present NPC
-      const turnSpeakingNpc = presentNpcs.find((n) => turnNpcSpeakerKeys.has(n.key));
-      const flaggedSpeakingNpc = presentNpcs.find((n) => n.placement.isSpeaking);
-      chosenNpc = turnSpeakingNpc || flaggedSpeakingNpc || presentNpcs[0];
+      partnerNpc = { key: activeSpeakerKey, placement: presentMap.get(activeSpeakerKey)! };
+    } else if (hasSpokenDialogue && !activeSpeakerIsProtagonist) {
+      partnerNpc = presentNpcs.find((n) => n.placement.isSpeaking) || null;
     }
 
-    if (chosenNpc) {
+    if (partnerNpc) {
       const npcAsset = resolveCharacterAsset(
-        chosenNpc.placement.characterId,
-        chosenNpc.placement.characterName,
+        partnerNpc.placement.characterId,
+        partnerNpc.placement.characterName,
         allCharacters
       );
-      const isChosenNpcSpeaking = Boolean(
-        isConversationStage && hasSpokenDialogue && activeSpeakerKey === chosenNpc.key
+      const isThisNpcSpeaking = Boolean(
+        isConversationStage &&
+          hasSpokenDialogue &&
+          (activeSpeakerKey ? activeSpeakerKey === partnerNpc.key : partnerNpc.placement.isSpeaking)
       );
-      const dynamicNpcExpr = resolveNpcExpression(
-        npcAsset,
-        chosenNpc.placement,
-        isChosenNpcSpeaking
-      );
-
+      const dynamicNpcExpr = resolveNpcExpression(npcAsset, partnerNpc.placement, isThisNpcSpeaking);
       const npcRightPlacement = buildPlacementForSlot(
-        npcAsset?.id || chosenNpc.placement.characterId,
-        npcAsset?.name || chosenNpc.placement.characterName,
-        chosenNpc.placement,
+        npcAsset?.id || partnerNpc.placement.characterId,
+        npcAsset?.name || partnerNpc.placement.characterName,
+        partnerNpc.placement,
         'RIGHT',
         dynamicNpcExpr,
-        isChosenNpcSpeaking
+        isThisNpcSpeaking
       );
-
       renderedCharacters.push(npcRightPlacement);
       conversationParticipantIds.push(npcRightPlacement.characterId);
-      conversationMode = shouldShowProtagonist ? 'protagonist_and_partner' : 'npc_only_speaker';
-    } else if (shouldShowProtagonist) {
+      conversationMode = 'protagonist_and_partner';
+    } else {
       conversationMode = 'protagonist_solo';
     }
   } else {
     // No registered protagonist sprite asset in this book:
-    // Cap strictly at MAX 2 sprites; if an NPC is speaking, prioritize them on the RIGHT
+    // Show ONLY the currently active speaking character on RIGHT (never multiple simultaneous NPCs or silent prose NPCs).
     conversationMode = activeNpcSpeaking ? 'npc_only_speaker' : 'narration_cast';
 
+    let soloNpc: { key: string; placement: SceneCharacterPlacement } | null = null;
     if (activeNpcSpeaking && activeSpeakerKey && presentMap.has(activeSpeakerKey)) {
-      const speakingEntry = presentMap.get(activeSpeakerKey)!;
-      const speakingAsset = resolveCharacterAsset(
-        speakingEntry.characterId,
-        speakingEntry.characterName,
+      soloNpc = { key: activeSpeakerKey, placement: presentMap.get(activeSpeakerKey)! };
+    } else if (hasSpokenDialogue) {
+      soloNpc = scenePresentList.find((item) => item.placement.isSpeaking) || null;
+    }
+
+    if (soloNpc) {
+      const itemAsset = resolveCharacterAsset(
+        soloNpc.placement.characterId,
+        soloNpc.placement.characterName,
         allCharacters
       );
-      const isSpeakingNow = isConversationStage && hasSpokenDialogue;
-      const dynamicNpcExpr = resolveNpcExpression(speakingAsset, speakingEntry, isSpeakingNow);
-      const rightPlacement = buildPlacementForSlot(
-        speakingAsset?.id || speakingEntry.characterId,
-        speakingAsset?.name || speakingEntry.characterName,
-        speakingEntry,
+      const isItemSpeaking = Boolean(isConversationStage && hasSpokenDialogue);
+      const expr = resolveNpcExpression(itemAsset, soloNpc.placement, isItemSpeaking);
+      const placement = buildPlacementForSlot(
+        soloNpc.placement.characterId,
+        soloNpc.placement.characterName,
+        soloNpc.placement,
         'RIGHT',
-        dynamicNpcExpr,
-        isSpeakingNow
+        expr,
+        isItemSpeaking
       );
-      renderedCharacters.push(rightPlacement);
-      conversationParticipantIds.push(rightPlacement.characterId);
-    } else {
-      // Narration / silent cast without protagonist sprite: render at most 2 present scene characters
-      const capped = scenePresentList.slice(0, MAX_VISIBLE_STAGE_CHARACTERS);
-      if (capped.length === 1) {
-        const only = capped[0];
-        const onlyAsset = resolveCharacterAsset(
-          only.placement.characterId,
-          only.placement.characterName,
-          allCharacters
-        );
-        const expr = resolveNpcExpression(onlyAsset, only.placement, false);
-        const placement = buildPlacementForSlot(
-          only.placement.characterId,
-          only.placement.characterName,
-          only.placement,
-          'RIGHT',
-          expr,
-          false
-        );
-        renderedCharacters.push(placement);
-        conversationParticipantIds.push(placement.characterId);
-      } else if (capped.length === 2) {
-        const leftItem = capped[0];
-        const rightItem = capped[1];
-        const leftAsset = resolveCharacterAsset(
-          leftItem.placement.characterId,
-          leftItem.placement.characterName,
-          allCharacters
-        );
-        const rightAsset = resolveCharacterAsset(
-          rightItem.placement.characterId,
-          rightItem.placement.characterName,
-          allCharacters
-        );
-        const leftExpr = resolveNpcExpression(leftAsset, leftItem.placement, false);
-        const rightExpr = resolveNpcExpression(rightAsset, rightItem.placement, false);
-        const leftPlacement = buildPlacementForSlot(
-          leftItem.placement.characterId,
-          leftItem.placement.characterName,
-          leftItem.placement,
-          'LEFT',
-          leftExpr,
-          false
-        );
-        const rightPlacement = buildPlacementForSlot(
-          rightItem.placement.characterId,
-          rightItem.placement.characterName,
-          rightItem.placement,
-          'RIGHT',
-          rightExpr,
-          false
-        );
-        renderedCharacters.push(leftPlacement, rightPlacement);
-        conversationParticipantIds.push(leftPlacement.characterId, rightPlacement.characterId);
-      }
+      renderedCharacters.push(placement);
+      conversationParticipantIds.push(placement.characterId);
     }
   }
 
   // Final hard safety invariant: NEVER exceed MAX_VISIBLE_STAGE_CHARACTERS (2)
-  const finalRendered = renderedCharacters.slice(0, MAX_VISIBLE_STAGE_CHARACTERS);
+  let finalRendered = renderedCharacters.slice(0, MAX_VISIBLE_STAGE_CHARACTERS);
+
+  // Interaction Asset stage override:
+  // - Type B ('full_scene'): suppress all individual sprites so complete composition renders cleanly
+  // - Type A ('character_sprite'): temporarily hide participating characters; never inject unrelated silent prose characters
+  let activeInteractionRender: ActiveInteractionRenderState | null = null;
+  const effectiveActiveInteraction =
+    activeInteraction !== undefined
+      ? activeInteraction
+      : activeSegment && activeSegment.activeInteraction !== undefined
+      ? activeSegment.activeInteraction
+      : turn.activeInteraction ?? null;
+  if (effectiveActiveInteraction?.interactionId) {
+    const enabledBookInteractions = filterInteractionsForBook(allInteractions, activeBook, {
+      enabledOnly: true,
+    });
+    const matchedInteraction = enabledBookInteractions.find(
+      (item) => item.id === effectiveActiveInteraction.interactionId
+    );
+
+    if (matchedInteraction) {
+      const participantKeys = new Set<string>();
+      const speakerParticipantNames: string[] = [];
+      let includesProtagonist = false;
+
+      for (const pid of matchedInteraction.participantIds || []) {
+        if (isProtagonistParticipantRef(pid, protagonist, playerCharacterProfile)) {
+          includesProtagonist = true;
+          if (protagonistKey) participantKeys.add(protagonistKey);
+          if (protagonist?.id) participantKeys.add(protagonist.id);
+          const pName = protagonist?.name || playerCharacterProfile?.name || 'Protagonist';
+          speakerParticipantNames.push(pName);
+        } else {
+          const matchedChar = resolveCharacterAsset(pid, pid, allCharacters);
+          const cKey = getCanonicalStagingKey(
+            matchedChar?.id || pid,
+            matchedChar?.name || pid,
+            allCharacters
+          );
+          if (cKey) participantKeys.add(cKey);
+          if (matchedChar?.id) participantKeys.add(matchedChar.id);
+          speakerParticipantNames.push(matchedChar?.name || pid);
+        }
+      }
+
+      const normActiveSpeaker = normalizeComparisonKey(cleanActiveSpeaker);
+      const isParticipantSpeaking = Boolean(
+        isConversationStage &&
+          hasSpokenDialogue &&
+          ((includesProtagonist && activeSpeakerIsProtagonist) ||
+            (activeSpeakerKey && participantKeys.has(activeSpeakerKey)) ||
+            (normActiveSpeaker &&
+              speakerParticipantNames.some(
+                (name) => normalizeComparisonKey(name) === normActiveSpeaker
+              )))
+      );
+
+      activeInteractionRender = {
+        interaction: matchedInteraction,
+        mode: matchedInteraction.type,
+        isSpeaking: isParticipantSpeaking,
+        speakerParticipantNames,
+      };
+
+      if (matchedInteraction.type === 'full_scene') {
+        finalRendered = [];
+      } else {
+        const isParticipatingPlacement = (pl: SceneCharacterPlacement): boolean => {
+          const key = getCanonicalStagingKey(pl.characterId, pl.characterName, allCharacters);
+          if (key && participantKeys.has(key)) return true;
+          if (participantKeys.has(pl.characterId)) return true;
+          if (
+            includesProtagonist &&
+            isProtagonistParticipantRef(
+              pl.characterName || pl.characterId,
+              protagonist,
+              playerCharacterProfile
+            )
+          ) {
+            return true;
+          }
+          return false;
+        };
+
+        finalRendered = finalRendered.filter((pl) => !isParticipatingPlacement(pl));
+
+        // Preserve all explicitly staged non-participating characters (excluding silent prose extractions)
+        // without imposing an arbitrary 2-character limitation when Type A replaces 2, 3, 4+ participants.
+        const alreadyRenderedKeys = new Set(
+          finalRendered.map((pl) =>
+            getCanonicalStagingKey(pl.characterId, pl.characterName, allCharacters) || pl.characterId
+          )
+        );
+        const explicitTurnNonParticipants = presentNpcs.filter((n) => {
+          if (participantKeys.has(n.key) || isParticipatingPlacement(n.placement)) return false;
+          if (alreadyRenderedKeys.has(n.key) || alreadyRenderedKeys.has(n.placement.characterId)) {
+            return false;
+          }
+          const beatCharMatch = effectiveBeatSceneState?.presentCharacters?.find(
+            (bc) =>
+              getCanonicalStagingKey(bc.characterId, bc.characterName, allCharacters) === n.key ||
+              bc.characterId === n.placement.characterId
+          );
+          const src =
+            beatCharMatch?.presenceSource ??
+            ('presenceSource' in n.placement
+              ? (n.placement as { presenceSource?: string }).presenceSource
+              : undefined);
+          return src !== 'narrative_action' && src !== 'carried_same_location';
+        });
+
+        for (let bIdx = 0; bIdx < explicitTurnNonParticipants.length; bIdx++) {
+          const bystander = explicitTurnNonParticipants[bIdx];
+          const npcAsset = resolveCharacterAsset(
+            bystander.placement.characterId,
+            bystander.placement.characterName,
+            allCharacters
+          );
+          const isSpeakingNow = Boolean(
+            isConversationStage && hasSpokenDialogue && activeSpeakerKey === bystander.key
+          );
+          const dynExpr = resolveNpcExpression(npcAsset, bystander.placement, isSpeakingNow);
+          const slot: 'LEFT' | 'RIGHT' =
+            finalRendered.length === 0 ? 'RIGHT' : bIdx % 2 === 0 ? 'RIGHT' : 'LEFT';
+          const placement = buildPlacementForSlot(
+            npcAsset?.id || bystander.placement.characterId,
+            npcAsset?.name || bystander.placement.characterName,
+            bystander.placement,
+            slot,
+            dynExpr,
+            isSpeakingNow
+          );
+          if (finalRendered.length >= 1) {
+            // Offset additional unrelated bystanders cleanly so they don't overlap identically
+            const offset = Math.min(12, finalRendered.length * 7);
+            placement.x = slot === 'RIGHT' ? Math.min(88, (placement.x ?? 72) + offset) : Math.max(12, (placement.x ?? 28) - offset);
+          }
+          finalRendered.push(placement);
+        }
+      }
+    }
+  }
+
+  // Purely visual player sprite visibility invariant: when `displayPlayerSprite` is disabled
+  // for this book, never render the player's individual sprite (or any empty slot/placeholder)
+  // in Normal Play, Focus Mode, during Type A/B interactions, or after restoring from interactions,
+  // while keeping all protagonist identity, speaker, voice, memory, and interaction behavior intact.
+  if (!showPlayerSprite && (protagonistKey || protagonist || playerIdentity.displayName)) {
+    finalRendered = finalRendered.filter((pl) => {
+      const plKey = getCanonicalStagingKey(pl.characterId, pl.characterName, allCharacters);
+      if (protagonistKey && plKey === protagonistKey) return false;
+      if (protagonist && pl.characterId === protagonist.id) return false;
+      if (
+        isPlayerReference(pl.characterId, playerIdentity) ||
+        isPlayerReference(pl.characterName, playerIdentity)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }
 
   const activeSceneSource: StoryPlayStageDiagnostics['activeSceneSource'] = !authoritativeScene
     ? 'none'
@@ -1036,24 +1254,32 @@ export function directStoryPlayStage(
   const diagnostics: StoryPlayStageDiagnostics = {
     activeSceneId: authoritativeScene?.id || null,
     activeSceneSource,
-    effectiveBackgroundId: authoritativeScene?.backgroundId || turn.backgroundId || '',
+    effectiveBackgroundId:
+      effectiveBeatSceneState?.locationId ||
+      activeSegment?.backgroundId ||
+      authoritativeScene?.backgroundId ||
+      turn.backgroundId ||
+      '',
     bookCharacterIds: allCharacters.map((c) => c.id),
     sceneAssignedCharacterIds: (authoritativeScene?.characters || []).map((c) => c.characterId),
     scenePresentCharacterIds: scenePresentList.map((c) => c.placement.characterId),
     conversationParticipantIds,
     renderedCharacterIds: finalRendered.map((c) => c.characterId),
-    renderedSlots: finalRendered.map((c) => ({
-      characterId: c.characterId,
-      characterName: c.characterName || c.characterId,
-      slot: (c.x ?? PARTNER_RIGHT_X) < 50 ? 'LEFT' : 'RIGHT',
-      x: c.x ?? PARTNER_RIGHT_X,
-      expression: c.expression,
-      isProtagonist: Boolean(
-        protagonistKey &&
-          getCanonicalStagingKey(c.characterId, c.characterName, allCharacters) === protagonistKey
-      ),
-      isSpeaking: Boolean(c.isSpeaking),
-    })),
+    renderedSlots: finalRendered.map((c) => {
+      const xVal = c.x ?? PARTNER_RIGHT_X;
+      return {
+        characterId: c.characterId,
+        characterName: c.characterName || c.characterId,
+        slot: xVal < 50 ? 'LEFT' : 'RIGHT',
+        x: xVal,
+        expression: c.expression,
+        isProtagonist: Boolean(
+          protagonistKey &&
+            getCanonicalStagingKey(c.characterId, c.characterName, allCharacters) === protagonistKey
+        ),
+        isSpeaking: Boolean(c.isSpeaking),
+      };
+    }),
     expressionDiagnostics,
     conversationMode,
     activeSpeaker: cleanActiveSpeaker || '(none)',
@@ -1064,17 +1290,19 @@ export function directStoryPlayStage(
     protagonistAvailableExpressions: protagonist
       ? getAvailableCharacterExpressions(
           protagonist,
-          protagonistInScene?.placement.outfitId,
+          protagonistOutfitResolution?.evalOutfitId,
           activeBook,
           allBooks
         )
       : [],
+    playerSpriteHidden: Boolean(!showPlayerSprite && (protagonist || playerIdentity.displayName)),
   };
 
   return {
     renderedCharacters: finalRendered,
     protagonistResolvedExpression: protagonistExprOutcome?.resolved || null,
     resolvedCharacterExpressions,
+    activeInteractionRender,
     diagnostics,
   };
 }

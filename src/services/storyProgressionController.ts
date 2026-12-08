@@ -2,6 +2,7 @@ import {
   AiDirectionConfig,
   AiProviderConfig,
   BackgroundAsset,
+  BookAuthoritativeLocationState,
   BookCanonConfig,
   BookCanonDeviation,
   BookRecord,
@@ -11,18 +12,22 @@ import {
   GenerationFailureInfo,
   ImportedMessage,
   ImportedStoryRecord,
+  InteractionAsset,
   LiveGenerationTelemetry,
   SceneCharacterPlacement,
   SceneConfig,
   StoryBeatSegment,
   StoryChoice,
   StoryTurn,
+  ExplicitLocationTransitionTarget,
 } from '../types/vn';
 import { AiOrchestrator, GenerateStoryBeatParams } from './aiOrchestrator';
 import {
   detectMissingAssetsForTurn,
+  normalizeAssetSlug,
   syncPendingAssetsRegistry,
 } from './assetMatcher';
+import { buildUpdatedBookAgeStateFromOutfitDecision } from './characterOutfitService';
 import { DeepSeekParser } from './deepseekParser';
 import {
   inferFailureState,
@@ -32,6 +37,14 @@ import {
   StoryGenerationError,
 } from './streamReliability';
 import { IAssetRepository } from './storage/assetRepository';
+import {
+  buildAntiRepetitionCorrectionFeedback,
+  buildContinuationDirective,
+  CanonicalPlayerAction,
+  detectRepeatedTurnContent,
+  extractTurnProseParts,
+  normalizeCanonicalPlayerAction,
+} from './playerActionService';
 import {
   getUsableStoryBibleText,
   shouldInjectStoryBibleIntoPrompt,
@@ -49,8 +62,37 @@ import {
   retrieveRelevantCanonForPrompt,
 } from './canonKnowledgeService';
 import { validateTurnAgainstCanon } from './canonValidationService';
+import {
+  resolveAuthoritativeStoryTimeline,
+  validateTurnContinuityAndPerspective,
+} from './storyContinuityEngine';
 import { findAuthoritativeSceneForPlay } from './scenePersistenceService';
-import { areLocationsEquivalent } from './sceneTransitionService';
+import {
+  applyResolvedTurnToAuthoritativeLocation,
+  areLocationsEquivalent,
+  pickNewestAuthoritativeLocation,
+  reconcileAsyncTurnWithAuthoritativeLocation,
+  resolveAuthoritativeLocationForBook,
+} from './sceneTransitionService';
+import {
+  applyValidatedTurnTimeTransition,
+  ensureBookTimeEngineInitialized,
+  formatDisplayDateFromIso,
+  syncStoryTimelineWithTimeEngine,
+} from './timeEngineService';
+import {
+  ensureBookScheduleInitialized,
+  resolveProtagonistHouseAndYear,
+  resolveScheduleContext,
+} from './scheduleEngineService';
+import {
+  buildEventLedgerStats,
+  commitTurnEventsToLedger,
+} from './eventLedgerService';
+import {
+  filterInteractionsForBook,
+  listInteractionsForBook,
+} from './interactionAssetService';
 
 export type StoryGenerationPhase =
   | 'idle'
@@ -243,7 +285,8 @@ export function buildRollingContinuitySummary(
  */
 export function restoreTurnStateFromStory(
   story: ImportedStoryRecord,
-  backgrounds: BackgroundAsset[]
+  backgrounds: BackgroundAsset[],
+  activeBook?: BookRecord | null
 ): {
   turn: StoryTurn;
   history: HistoryBeat[];
@@ -319,20 +362,42 @@ export function restoreTurnStateFromStory(
     ? extractedChoices
     : [];
 
+  const newestAuthLoc = pickNewestAuthoritativeLocation(
+    activeBook?.authoritativeLocation,
+    cp.authoritativeLocation
+  );
+
   const hasExplicitOrClearedLocation =
-    cp.backgroundId !== undefined || Boolean(cp.locationName);
-  const resolvedBgId = hasExplicitOrClearedLocation
+    Boolean(newestAuthLoc?.locationId) || cp.backgroundId !== undefined || Boolean(cp.locationName);
+  const resolvedBgId = newestAuthLoc?.locationId
+    ? newestAuthLoc.locationId
+    : hasExplicitOrClearedLocation
     ? cp.backgroundId || ''
     : backgrounds[0]?.id || '';
+  const resolvedLocName = newestAuthLoc?.locationName || cp.locationName;
+  const resolvedLocDesc = newestAuthLoc?.locationDescription || cp.locationDescription;
+  const resolvedSceneId = newestAuthLoc?.sceneId || cp.sceneId;
+  const resolvedManualOverride = Boolean(
+    newestAuthLoc ? newestAuthLoc.overrideActive : cp.manualLocationOverride
+  );
+  const resolvedLocationSource = newestAuthLoc?.source || cp.locationSource;
+  const resolvedLocationVersion = newestAuthLoc?.version ?? cp.locationVersion;
+  const resolvedLocationDecision = newestAuthLoc?.lastDecision || cp.locationDecision;
 
   const turn: StoryTurn = {
-    sceneId: cp.sceneId,
+    sceneId: resolvedSceneId,
     backgroundId: resolvedBgId,
     lighting: cp.lighting,
-    locationName: cp.locationName,
-    locationDescription: cp.locationDescription,
+    locationName: resolvedLocName,
+    locationDescription: resolvedLocDesc,
     ...(cp.sceneUpdate ? { sceneUpdate: cp.sceneUpdate } : {}),
-    ...(cp.manualLocationOverride ? { manualLocationOverride: true } : {}),
+    ...(resolvedManualOverride ? { manualLocationOverride: true } : {}),
+    ...(resolvedLocationSource ? { locationSource: resolvedLocationSource } : {}),
+    ...(typeof resolvedLocationVersion === 'number'
+      ? { locationVersion: resolvedLocationVersion }
+      : {}),
+    ...(resolvedLocationDecision ? { locationDecision: resolvedLocationDecision } : {}),
+    ...(newestAuthLoc ? { authoritativeLocation: newestAuthLoc } : {}),
     characters: cp.characters || [],
     speaker: dialogue ? speaker : '',
     dialogue,
@@ -349,6 +414,9 @@ export function restoreTurnStateFromStory(
     segments: restoredSegments && restoredSegments.length > 1 ? restoredSegments : undefined,
     choices,
     isDecisionPoint: choices.length > 0,
+    ...(cp.beatSceneState ? { beatSceneState: cp.beatSceneState } : {}),
+    ...(cp.activeInteraction !== undefined ? { activeInteraction: cp.activeInteraction } : {}),
+    ...(cp.interactionDecision ? { interactionDecision: cp.interactionDecision } : {}),
     ...(cp.turnId ? { turnId: cp.turnId } : {}),
     ...(cp.lastRequestId ? { requestId: cp.lastRequestId } : {}),
     ...(cp.lastPlayerActionId ? { playerActionId: cp.lastPlayerActionId } : {}),
@@ -555,6 +623,7 @@ export interface ExecuteStoryProgressionParams {
   isRetry?: boolean;
   isRequestActive: () => boolean;
   actionText: string;
+  canonicalAction?: CanonicalPlayerAction;
   aiDirection?: AiDirectionConfig | null;
   currentTurn: StoryTurn;
   history: HistoryBeat[];
@@ -568,15 +637,22 @@ export interface ExecuteStoryProgressionParams {
   effectiveBackgroundId: string;
   aiConfig: AiProviderConfig;
   playerCharacterProfile?: any;
-  repository: Pick<IAssetRepository, 'saveImportedStory' | 'saveBook'>;
+  interactions?: InteractionAsset[];
+  repository: Pick<IAssetRepository, 'saveImportedStory' | 'saveBook'> & {
+    getBook?: (id: string) => Promise<BookRecord | null | undefined>;
+  };
+  getLatestAuthoritativeLocation?: () => BookAuthoritativeLocationState | null;
   generateTurn?: (params: GenerateStoryBeatParams) => Promise<StoryTurn>;
   onPhaseChange?: (phase: StoryGenerationPhase) => void;
   onTelemetry?: (telemetry: LiveGenerationTelemetry) => void;
+  onStreamText?: (accumulatedText: string, delta: string) => void;
+  signal?: AbortSignal;
   onDebugRequestPayload?: (payload: Record<string, unknown>) => void;
   fetchImpl?: typeof fetch;
   streamOverride?: boolean;
   canonCollectionsOverride?: CanonCollection[];
   autoCorrectCanonOverride?: boolean;
+  locationTransitionTarget?: ExplicitLocationTransitionTarget;
 }
 
 export interface PreparedStoryCommitContext {
@@ -596,6 +672,7 @@ export interface PreparedStoryCommitContext {
   authoritativeScene?: SceneConfig | null;
   activeStory?: ImportedStoryRecord | null;
   activeBook?: BookRecord | null;
+  requestStartAuthoritativeLocation?: BookAuthoritativeLocationState | null;
   resolverCtx: {
     characters: CharacterAsset[];
     characterProfiles?: any[];
@@ -691,7 +768,10 @@ export async function commitPreparedStoryTurn(
     resolvedTurn?: StoryTurn;
     addDeviations?: BookCanonDeviation[];
     canonCollectionId?: string;
-    repository: Pick<IAssetRepository, 'saveImportedStory' | 'saveBook'>;
+    repository: Pick<IAssetRepository, 'saveImportedStory' | 'saveBook'> & {
+      getBook?: (id: string) => Promise<BookRecord | null | undefined>;
+    };
+    getLatestAuthoritativeLocation?: () => BookAuthoritativeLocationState | null;
     onPhaseChange?: (phase: StoryGenerationPhase) => void;
     isRequestActive?: () => boolean;
   }
@@ -721,6 +801,7 @@ export async function commitPreparedStoryTurn(
     resolvedProvider,
     resolvedModel,
     timeouts,
+    requestStartAuthoritativeLocation,
   } = prepared;
 
   const isRequestActive = options.isRequestActive || (() => true);
@@ -750,6 +831,35 @@ export async function commitPreparedStoryTurn(
         }
       : {}),
   };
+
+  let persistedLatestBookAuth: BookAuthoritativeLocationState | null = null;
+  if (activeBook?.id && options.repository.getBook) {
+    try {
+      const latestBook = await options.repository.getBook(activeBook.id);
+      persistedLatestBookAuth = latestBook?.authoritativeLocation || null;
+    } catch {
+      persistedLatestBookAuth = null;
+    }
+  }
+
+  const latestKnownAuthLocation = pickNewestAuthoritativeLocation(
+    options.getLatestAuthoritativeLocation?.(),
+    persistedLatestBookAuth,
+    activeBook?.authoritativeLocation,
+    activeStory?.continuationPoint?.authoritativeLocation
+  );
+
+  const asyncReconciliation = reconcileAsyncTurnWithAuthoritativeLocation({
+    requestStartAuth: requestStartAuthoritativeLocation,
+    latestPersistedAuth: latestKnownAuthLocation,
+    resolvedTurn: nextTurn,
+    requestStartedAt: startedAt,
+    timestamp: turnTimestamp,
+  });
+
+  if (asyncReconciliation.preservedManualOverride) {
+    nextTurn = asyncReconciliation.turn;
+  }
 
   const assistantHistoryBeats = buildTurnHistoryBeats(nextTurn, turnTimestamp, turnId);
   const nextHistory = [...synchronousHistory, ...assistantHistoryBeats].slice(-48);
@@ -856,7 +966,66 @@ export async function commitPreparedStoryTurn(
       playerAction: actionText,
       ctx: resolverCtx,
       timestamp: turnTimestamp,
+      activeBook,
+      timelineSnapshot: memoryRetrieval.timelineSnapshot,
     });
+
+    // Application-Owned Time Engine validation & Event Ledger commit
+    const ensuredTimeForCommit = activeBook
+      ? ensureBookTimeEngineInitialized({ book: activeBook, story: activeStory })
+      : null;
+    const baseTimeState = ensuredTimeForCommit?.book.timeEngine;
+    const timeTransitionResult = baseTimeState
+      ? applyValidatedTurnTimeTransition({
+          state: baseTimeState,
+          turn: nextTurn,
+          playerAction: actionText,
+          turnId,
+          timestamp: turnTimestamp,
+          fallbackYear: activeBook?.storyTimeline?.currentStoryYear,
+        })
+      : null;
+    const committedTimeState = timeTransitionResult?.nextState;
+
+    const committedLedger = commitTurnEventsToLedger({
+      bookId: activeBook?.id || activeStory.id,
+      existingLedger: mergedMemoryResult.nextMemory.eventLedger || [],
+      storyEventsFromTurn: mergedMemoryResult.appliedEvents,
+      scheduleProposals: nextTurn.scheduleProposals,
+      timeState: committedTimeState,
+      scheduleConfig: activeBook?.scheduleConfig,
+      turnId,
+      locationName: nextTurn.locationName || mergedMemoryResult.nextMemory.currentLocation,
+      witnesses: (nextTurn.characters || []).map((c) => c.characterName || c.characterId).filter(Boolean),
+      timestamp: turnTimestamp,
+    });
+    mergedMemoryResult.nextMemory.eventLedger = committedLedger;
+
+    const { house: protHouse, year: protYear } = resolveProtagonistHouseAndYear({
+      book: activeBook,
+      story: activeStory,
+      playerCharacterProfile: resolverCtx.playerCharacterProfile as any,
+    });
+    const postCommitSchedule = resolveScheduleContext({
+      timeState: committedTimeState || null,
+      scheduleConfig: activeBook?.scheduleConfig,
+      eventLedger: committedLedger,
+      protagonistHouse: protHouse,
+      protagonistYear: protYear,
+    });
+    const postCommitLedgerStats = buildEventLedgerStats(committedLedger);
+
+    if (committedTimeState && activeBook) {
+      mergedMemoryResult.nextMemory.timelineSnapshot = resolveAuthoritativeStoryTimeline({
+        book: {
+          ...activeBook,
+          timeEngine: committedTimeState,
+          storyTimeline: syncStoryTimelineWithTimeEngine(activeBook, committedTimeState),
+        },
+        story: activeStory,
+        storyMemory: mergedMemoryResult.nextMemory,
+      });
+    }
 
     if (nextTurn.diagnostics) {
       nextTurn = {
@@ -871,6 +1040,18 @@ export async function commitPreparedStoryTurn(
             nextTurn.diagnostics.memorySectionChars ?? memoryRetrieval.promptSection.length,
           memorySummaryPreview:
             nextTurn.diagnostics.memorySummaryPreview ?? (memoryRetrieval.summaryPreview || undefined),
+          retrievedMemoryItems:
+            nextTurn.diagnostics.retrievedMemoryItems ?? memoryRetrieval.retrievedItemsMetadata,
+          omittedMemories:
+            nextTurn.diagnostics.omittedMemories ?? memoryRetrieval.omittedMemories,
+          omittedMemoriesCount:
+            nextTurn.diagnostics.omittedMemoriesCount ?? memoryRetrieval.omittedMemories.length,
+          continuityTimelineSnapshot:
+            mergedMemoryResult.nextMemory.timelineSnapshot ??
+            nextTurn.diagnostics.continuityTimelineSnapshot ??
+            memoryRetrieval.timelineSnapshot,
+          dialogueSuggestionContext:
+            nextTurn.diagnostics.dialogueSuggestionContext ?? memoryRetrieval.dialogueSuggestionContext,
           memoryUpdatesAppliedCount: mergedMemoryResult.updatesAppliedCount,
           retrievedCanonCount:
             nextTurn.diagnostics.retrievedCanonCount ??
@@ -883,6 +1064,55 @@ export async function commitPreparedStoryTurn(
           canonAuOverridesAppliedCount:
             nextTurn.diagnostics.canonAuOverridesAppliedCount ??
             (canonRetrieval.enabled ? canonRetrieval.effectiveDeviations.length : 0),
+          ...(nextTurn.activeInteraction?.interactionId
+            ? { activeInteractionId: nextTurn.activeInteraction.interactionId }
+            : {}),
+          ...(nextTurn.interactionDecision
+            ? { interactionDecision: nextTurn.interactionDecision }
+            : {}),
+          ...(committedTimeState
+            ? {
+                timeAndScheduleDiagnostics: {
+                  authoritativeClock: {
+                    currentDate: committedTimeState.currentDate,
+                    ...(committedTimeState.currentDate
+                      ? { displayDate: formatDisplayDateFromIso(committedTimeState.currentDate) }
+                      : {}),
+                    currentWeekday: committedTimeState.currentWeekday,
+                    currentTime: committedTimeState.currentTime,
+                    timeOfDay: committedTimeState.timeOfDay,
+                    currentLocation: committedTimeState.currentLocation,
+                    timelineStatus: committedTimeState.timelineStatus,
+                    lastUpdatedBy: committedTimeState.lastUpdatedBy,
+                    sourceTurnId:
+                      committedTimeState.sourceTurnId ||
+                      committedTimeState.lastConfirmedUpdate?.sourceTurnId,
+                  },
+                  scheduleSummary: {
+                    protagonistHouse: postCommitSchedule.protagonistHouse,
+                    protagonistYear: postCommitSchedule.protagonistYear,
+                    currentLessonLabel: postCommitSchedule.currentLesson
+                      ? `${postCommitSchedule.currentLesson.subject} (${postCommitSchedule.currentLesson.startTime}–${postCommitSchedule.currentLesson.endTime})`
+                      : undefined,
+                    nextLessonTodayLabel: postCommitSchedule.nextLessonToday
+                      ? `${postCommitSchedule.nextLessonToday.subject} @ ${postCommitSchedule.nextLessonToday.startTime}`
+                      : undefined,
+                    nextChronologicalLessonLabel: postCommitSchedule.nextChronologicalLesson
+                      ? `${postCommitSchedule.nextChronologicalLesson.subject} (${postCommitSchedule.nextChronologicalLesson.weekday} ${postCommitSchedule.nextChronologicalLesson.dateIso} ${postCommitSchedule.nextChronologicalLesson.startTime})`
+                      : undefined,
+                    minutesUntilNextLesson: postCommitSchedule.minutesUntilNextLesson,
+                    todaysRemainingCount: postCommitSchedule.todaysRemainingLessons.length,
+                    tomorrowsCount: postCommitSchedule.tomorrowsLessons.length,
+                    otherCharacterScheduleNotice: postCommitSchedule.otherCharacterScheduleNotice,
+                  },
+                  eventLedgerSummary: postCommitLedgerStats,
+                  aiRequestTemporalContext: memoryRetrieval.promptSection.slice(0, 3000),
+                  timelineChanges: timeTransitionResult?.transitionRecord
+                    ? [timeTransitionResult.transitionRecord]
+                    : (committedTimeState.timelineHistory || []).slice(-5),
+                },
+              }
+            : {}),
         },
       };
     }
@@ -913,6 +1143,24 @@ export async function commitPreparedStoryTurn(
         ? authoritativeScene.lighting
         : nextTurn.lighting);
 
+    const prevAuthState = pickNewestAuthoritativeLocation(
+      latestKnownAuthLocation,
+      activeBook?.authoritativeLocation,
+      activeStory.continuationPoint?.authoritativeLocation,
+      currentTurn.authoritativeLocation
+    );
+    const committedAuthoritativeLocation = asyncReconciliation.preservedManualOverride
+      ? asyncReconciliation.authoritativeLocation
+      : applyResolvedTurnToAuthoritativeLocation({
+          prevState: prevAuthState,
+          turn: {
+            ...nextTurn,
+            ...(resolvedCpSceneId ? { sceneId: resolvedCpSceneId } : {}),
+          },
+          turnId,
+          timestamp: turnTimestamp,
+        });
+
     updatedStory = {
       ...activeStory,
       updatedAt: turnTimestamp,
@@ -931,7 +1179,7 @@ export async function commitPreparedStoryTurn(
         providerResponseId
       ),
       continuationPoint: {
-        sceneId: resolvedCpSceneId,
+        sceneId: committedAuthoritativeLocation?.sceneId || resolvedCpSceneId,
         lastSpeaker: nextTurn.speaker,
         lastDialogue: nextTurn.dialogue,
         narration: nextTurn.narration,
@@ -944,14 +1192,43 @@ export async function commitPreparedStoryTurn(
         ...(nextTurn.segments && nextTurn.segments.length > 0
           ? { segments: nextTurn.segments }
           : {}),
-        backgroundId: nextTurn.backgroundId,
-        ...(nextTurn.locationName ? { locationName: nextTurn.locationName } : {}),
-        ...(nextTurn.locationDescription ? { locationDescription: nextTurn.locationDescription } : {}),
+        backgroundId: committedAuthoritativeLocation?.locationId || nextTurn.backgroundId,
+        ...(committedAuthoritativeLocation?.locationName || nextTurn.locationName
+          ? { locationName: committedAuthoritativeLocation?.locationName || nextTurn.locationName }
+          : {}),
+        ...(committedAuthoritativeLocation?.locationDescription || nextTurn.locationDescription
+          ? {
+              locationDescription:
+                committedAuthoritativeLocation?.locationDescription || nextTurn.locationDescription,
+            }
+          : {}),
         ...(nextTurn.sceneUpdate ? { sceneUpdate: nextTurn.sceneUpdate } : {}),
-        ...(nextTurn.manualLocationOverride ? { manualLocationOverride: true } : {}),
+        ...(committedAuthoritativeLocation?.overrideActive || nextTurn.manualLocationOverride
+          ? { manualLocationOverride: true }
+          : {}),
+        ...(committedAuthoritativeLocation?.source || nextTurn.locationSource
+          ? { locationSource: committedAuthoritativeLocation?.source || nextTurn.locationSource }
+          : {}),
+        ...(typeof (committedAuthoritativeLocation?.version ?? nextTurn.locationVersion) === 'number'
+          ? { locationVersion: committedAuthoritativeLocation?.version ?? nextTurn.locationVersion }
+          : {}),
+        ...(committedAuthoritativeLocation?.lastDecision || nextTurn.locationDecision
+          ? {
+              locationDecision:
+                committedAuthoritativeLocation?.lastDecision || nextTurn.locationDecision,
+            }
+          : {}),
+        ...(committedAuthoritativeLocation
+          ? { authoritativeLocation: committedAuthoritativeLocation }
+          : {}),
         lighting: resolvedCpLighting,
         characters: nextTurn.characters,
+        ...(nextTurn.beatSceneState ? { beatSceneState: nextTurn.beatSceneState } : {}),
         choices: nextTurn.choices,
+        activeInteraction: nextTurn.activeInteraction ?? null,
+        ...(nextTurn.interactionDecision
+          ? { interactionDecision: nextTurn.interactionDecision }
+          : {}),
         turnId,
         lastRequestId: requestId,
         ...(playerActionId ? { lastPlayerActionId: playerActionId } : {}),
@@ -962,9 +1239,39 @@ export async function commitPreparedStoryTurn(
     };
 
     if (activeBook) {
+      const syncedTimeline = committedTimeState
+        ? syncStoryTimelineWithTimeEngine(activeBook, committedTimeState)
+        : activeBook.storyTimeline;
+      let nextCharacterAgeStates = activeBook.characterAgeStates
+        ? { ...activeBook.characterAgeStates }
+        : undefined;
+      if (nextTurn.outfitDecisions && nextTurn.outfitDecisions.length > 0) {
+        nextCharacterAgeStates = nextCharacterAgeStates || {};
+        for (const decision of nextTurn.outfitDecisions) {
+          const charObj = characters.find((c) => c.id === decision.characterId);
+          if (!charObj) continue;
+          const storageKey = nextCharacterAgeStates[charObj.id]
+            ? charObj.id
+            : Object.keys(nextCharacterAgeStates).find(
+                (k) => normalizeAssetSlug(k) === normalizeAssetSlug(charObj.id)
+              ) || charObj.id;
+          nextCharacterAgeStates[storageKey] = buildUpdatedBookAgeStateFromOutfitDecision(
+            { ...activeBook, characterAgeStates: nextCharacterAgeStates },
+            charObj,
+            decision,
+            turnId
+          );
+        }
+      }
       updatedBook = {
         ...activeBook,
+        ...(committedAuthoritativeLocation
+          ? { authoritativeLocation: committedAuthoritativeLocation }
+          : {}),
         ...(updatedCanonSettings ? { canonSettings: updatedCanonSettings } : {}),
+        ...(committedTimeState ? { timeEngine: committedTimeState } : {}),
+        ...(syncedTimeline ? { storyTimeline: syncedTimeline } : {}),
+        ...(nextCharacterAgeStates ? { characterAgeStates: nextCharacterAgeStates } : {}),
         pendingAssets: nextPendingRegistry,
         updatedAt: turnTimestamp,
         lastPlayedAt: turnTimestamp,
@@ -1027,9 +1334,58 @@ export async function commitPreparedStoryTurn(
       });
     }
   } else if (activeBook) {
+    const ensuredTimeOnly = ensureBookTimeEngineInitialized({ book: activeBook, story: null });
+    const timeTransitionOnly = ensuredTimeOnly.book.timeEngine
+      ? applyValidatedTurnTimeTransition({
+          state: ensuredTimeOnly.book.timeEngine,
+          turn: nextTurn,
+          playerAction: actionText,
+          turnId,
+          timestamp: turnTimestamp,
+          fallbackYear: activeBook.storyTimeline?.currentStoryYear,
+        })
+      : null;
+    const nextTimeOnly = timeTransitionOnly?.nextState;
+    const syncedTimelineOnly = nextTimeOnly
+      ? syncStoryTimelineWithTimeEngine(activeBook, nextTimeOnly)
+      : activeBook.storyTimeline;
+    let nextCharacterAgeStatesOnly = activeBook.characterAgeStates
+      ? { ...activeBook.characterAgeStates }
+      : undefined;
+    if (nextTurn.outfitDecisions && nextTurn.outfitDecisions.length > 0) {
+      nextCharacterAgeStatesOnly = nextCharacterAgeStatesOnly || {};
+      for (const decision of nextTurn.outfitDecisions) {
+        const charObj = characters.find((c) => c.id === decision.characterId);
+        if (!charObj) continue;
+        const storageKey = nextCharacterAgeStatesOnly[charObj.id]
+          ? charObj.id
+          : Object.keys(nextCharacterAgeStatesOnly).find(
+              (k) => normalizeAssetSlug(k) === normalizeAssetSlug(charObj.id)
+            ) || charObj.id;
+        nextCharacterAgeStatesOnly[storageKey] = buildUpdatedBookAgeStateFromOutfitDecision(
+          { ...activeBook, characterAgeStates: nextCharacterAgeStatesOnly },
+          charObj,
+          decision,
+          turnId
+        );
+      }
+    }
+    const committedBookOnlyAuth = applyResolvedTurnToAuthoritativeLocation({
+      prevState: pickNewestAuthoritativeLocation(
+        activeBook.authoritativeLocation,
+        currentTurn.authoritativeLocation
+      ),
+      turn: nextTurn,
+      turnId,
+      timestamp: turnTimestamp,
+    });
     updatedBook = {
       ...activeBook,
+      ...(committedBookOnlyAuth ? { authoritativeLocation: committedBookOnlyAuth } : {}),
       ...(updatedCanonSettings ? { canonSettings: updatedCanonSettings } : {}),
+      ...(nextTimeOnly ? { timeEngine: nextTimeOnly } : {}),
+      ...(syncedTimelineOnly ? { storyTimeline: syncedTimelineOnly } : {}),
+      ...(nextCharacterAgeStatesOnly ? { characterAgeStates: nextCharacterAgeStatesOnly } : {}),
       updatedAt: turnTimestamp,
       lastPlayedAt: turnTimestamp,
     };
@@ -1114,7 +1470,8 @@ export async function executeStoryProgression(
     playerActionId,
     isRetry = false,
     isRequestActive,
-    actionText,
+    actionText: rawActionText,
+    canonicalAction: rawCanonicalAction,
     aiDirection,
     currentTurn,
     history,
@@ -1131,10 +1488,17 @@ export async function executeStoryProgression(
     generateTurn = AiOrchestrator.advanceStory.bind(AiOrchestrator),
     onPhaseChange,
     onTelemetry,
+    onStreamText,
+    signal,
     onDebugRequestPayload,
     fetchImpl,
     streamOverride,
   } = params;
+
+  const canonicalAction = rawCanonicalAction
+    ? normalizeCanonicalPlayerAction(rawCanonicalAction)
+    : normalizeCanonicalPlayerAction(rawActionText);
+  const actionText = canonicalAction.text;
 
   const startedAt = Date.now();
   const timeouts = resolveTimeoutConfig(aiConfig);
@@ -1247,26 +1611,54 @@ export async function executeStoryProgression(
       playerCharacterProfile,
     };
 
+    const ensuredTimeResult = activeBook
+      ? ensureBookTimeEngineInitialized({ book: activeBook, story: activeStory })
+      : null;
+    const ensuredScheduleResult = ensuredTimeResult
+      ? ensureBookScheduleInitialized({
+          book: ensuredTimeResult.book,
+          story: activeStory,
+        })
+      : null;
+    const effectiveBook = ensuredScheduleResult?.book || ensuredTimeResult?.book || activeBook;
+
+    const resolvedAuthLoc = resolveAuthoritativeLocationForBook({
+      activeBook: effectiveBook,
+      activeStory,
+      currentTurn,
+      currentScene: authoritativeScene,
+      backgrounds,
+      savedScenes: params.savedScenes,
+    });
+
+    const authoritativeBgId = resolvedAuthLoc?.locationId || effectiveBackgroundId;
     const currentLocationName =
+      resolvedAuthLoc?.locationName ||
       currentTurn.locationName ||
       (authoritativeScene &&
-      areLocationsEquivalent(authoritativeScene.backgroundId, effectiveBackgroundId)
+      areLocationsEquivalent(authoritativeScene.backgroundId, authoritativeBgId)
         ? authoritativeScene.name
         : undefined);
-    const currentLocationDescription = currentTurn.locationDescription;
-    const isManualLocationLocked = Boolean(
-      currentTurn.manualLocationOverride || activeStory?.continuationPoint?.manualLocationOverride
-    );
+    const currentLocationDescription =
+      resolvedAuthLoc?.locationDescription || currentTurn.locationDescription;
+    const isManualLocationLocked = params.locationTransitionTarget
+      ? false
+      : Boolean(
+          resolvedAuthLoc?.overrideActive ||
+            currentTurn.manualLocationOverride ||
+            activeStory?.continuationPoint?.manualLocationOverride
+        );
 
-    const ensuredMemoryResult = ensureStoryMemoryInitialized(activeStory, resolverCtx);
+    const ensuredMemoryResult = ensureStoryMemoryInitialized(activeStory, resolverCtx, effectiveBook);
     const runtimeScene: SceneConfig = {
       id:
-        authoritativeScene &&
-        areLocationsEquivalent(authoritativeScene.backgroundId, effectiveBackgroundId)
+        resolvedAuthLoc?.sceneId ||
+        (authoritativeScene &&
+        areLocationsEquivalent(authoritativeScene.backgroundId, authoritativeBgId)
           ? authoritativeScene.id
-          : currentTurn.sceneId || 'runtime_scene',
+          : currentTurn.sceneId || 'runtime_scene'),
       name: currentLocationName || 'Runtime Scene',
-      backgroundId: effectiveBackgroundId,
+      backgroundId: authoritativeBgId,
       characters: stagedCharacters.map((c) => ({ ...c })),
       lighting: authoritativeScene?.lighting || currentTurn.lighting,
       createdAt: authoritativeScene?.createdAt || Date.now(),
@@ -1278,10 +1670,12 @@ export async function executeStoryProgression(
       playerAction: actionText,
       history: synchronousHistory,
       ctx: resolverCtx,
+      activeBook: effectiveBook,
+      story: activeStory,
     });
 
     const gameBibleText =
-      activeStory?.gameBibleText || activeStory?.originalGameBibleText || activeBook?.gameBibleText;
+      activeStory?.gameBibleText || activeStory?.originalGameBibleText || effectiveBook?.gameBibleText;
 
     const canonCollections = params.canonCollectionsOverride
       ? params.canonCollectionsOverride
@@ -1290,7 +1684,7 @@ export async function executeStoryProgression(
       : getDefaultCanonCollections();
 
     const resolvedCanon = resolveBookCanonConfig({
-      book: activeBook,
+      book: effectiveBook,
       story: activeStory,
       collections: canonCollections,
     });
@@ -1306,25 +1700,52 @@ export async function executeStoryProgression(
       storyMemory: ensuredMemoryResult.memory,
     });
 
-    const rawNextTurn = await generateTurn({
+    const resolvedInteractions = Array.isArray(params.interactions)
+      ? filterInteractionsForBook(params.interactions, effectiveBook)
+      : typeof (repository as Partial<IAssetRepository>).getInteractions === 'function' ||
+          typeof (repository as Partial<IAssetRepository>).getSetting === 'function'
+      ? await listInteractionsForBook(effectiveBook, repository as IAssetRepository)
+      : [];
+
+    const priorHistoryBeforePendingAction =
+      synchronousHistory.length > 0 &&
+      (synchronousHistory[synchronousHistory.length - 1].role === 'user' ||
+        synchronousHistory[synchronousHistory.length - 1].speaker === 'Player')
+        ? synchronousHistory.slice(0, -1)
+        : synchronousHistory;
+
+    const continuationDirective = buildContinuationDirective({
+      action: canonicalAction,
+      previousTurn: currentTurn,
+      priorHistory: priorHistoryBeforePendingAction,
+    });
+
+    const baseGenerateParams: GenerateStoryBeatParams = {
       requestId,
       playerActionId,
       isRetry,
-      bookId: activeBook?.id,
-      activeBook,
+      bookId: effectiveBook?.id,
+      activeBook: effectiveBook,
       savedScenes: params.savedScenes,
       backgrounds,
       characters,
+      interactions: resolvedInteractions,
+      activeInteraction: currentTurn.activeInteraction ?? null,
+      previousTurn: currentTurn,
       detectedCharacters: activeStory?.detectedCharacters,
       storyMemory: ensuredMemoryResult.memory,
       memoryRetrieval,
+      timelineSnapshot: memoryRetrieval.timelineSnapshot,
       canonRetrieval,
       currentScene: runtimeScene,
+      authoritativeLocation: resolvedAuthLoc,
       currentLocationName,
       currentLocationDescription,
       manualLocationOverride: isManualLocationLocked,
       history: synchronousHistory,
       playerAction: actionText,
+      playerActionKind: canonicalAction.kind,
+      ...(continuationDirective ? { continuationDirective } : {}),
       aiDirection,
       aiConfig,
       storyBibleText: activeStoryBibleText,
@@ -1338,6 +1759,14 @@ export async function executeStoryProgression(
           onTelemetry?.(telemetry);
         }
       },
+      onStreamText: onStreamText
+        ? (accumulatedText, delta) => {
+            if (isRequestActive() && !signal?.aborted) {
+              onStreamText(accumulatedText, delta);
+            }
+          }
+        : undefined,
+      signal,
       onDebugRequestPayload: (payload) => {
         if (isRequestActive()) {
           onDebugRequestPayload?.(payload);
@@ -1345,9 +1774,20 @@ export async function executeStoryProgression(
       },
       fetchImpl,
       streamOverride,
-    });
+      locationTransitionTarget: params.locationTransitionTarget,
+    };
 
-    if (!isRequestActive()) {
+    let rawNextTurn: StoryTurn;
+    try {
+      rawNextTurn = await generateTurn(baseGenerateParams);
+    } catch (genErr: any) {
+      if (signal?.aborted || genErr?.name === 'AbortError' || !isRequestActive()) {
+        return { status: 'stale' };
+      }
+      throw genErr;
+    }
+
+    if (!isRequestActive() || signal?.aborted) {
       return { status: 'stale' };
     }
 
@@ -1447,6 +1887,180 @@ export async function executeStoryProgression(
     const turnTimestamp = Date.now();
     const turnId = nextTurn.turnId || `turn_${requestId}`;
 
+    // Pre-commit Anti-Repetition Safeguard:
+    // Detect verbatim or near-verbatim repetition of the immediately preceding turn (or recent
+    // assistant beats) and run up to 2 targeted regenerations against the SAME selected provider
+    // (never silently falling back to another provider). If the provider still loops after retries,
+    // abort commit cleanly rather than writing an infinite duplicate loop into story history.
+    let repetitionCheck = detectRepeatedTurnContent({
+      candidateTurn: nextTurn,
+      previousTurn: currentTurn,
+      recentHistory: priorHistoryBeforePendingAction,
+      action: canonicalAction,
+    });
+    const initialRepetitionSimilarity = repetitionCheck.similarityScore;
+    let repetitionDetected = repetitionCheck.isRepeated;
+    let repetitionRegenerated = false;
+    let repetitionAttempts = 0;
+
+    if (repetitionCheck.isRepeated) {
+      const maxRepetitionRetries = 2;
+      const previousProseForFeedback = extractTurnProseParts(currentTurn);
+
+      for (let attempt = 1; attempt <= maxRepetitionRetries; attempt += 1) {
+        repetitionAttempts = attempt;
+        const feedback = buildAntiRepetitionCorrectionFeedback({
+          repeatedExcerpt:
+            repetitionCheck.repeatedExcerpt ||
+            previousProseForFeedback.closingExcerpt ||
+            extractTurnProseParts(nextTurn).closingExcerpt,
+          previousProse: previousProseForFeedback,
+          action: canonicalAction,
+          reason: repetitionCheck.reason,
+          attemptNumber: attempt,
+        });
+
+        emitPhase('generating');
+        let regeneratedRaw: StoryTurn;
+        try {
+          regeneratedRaw = await generateTurn({
+            ...baseGenerateParams,
+            requestId: `${requestId}_repfix_${attempt}`,
+            isRetry: true,
+            repetitionCorrectionFeedback: feedback,
+          });
+        } catch (repErr: any) {
+          if (signal?.aborted || repErr?.name === 'AbortError' || !isRequestActive()) {
+            return { status: 'stale' };
+          }
+          throw repErr;
+        }
+
+        if (!isRequestActive() || signal?.aborted) {
+          return { status: 'stale' };
+        }
+
+        emitPhase('parsing');
+        const validatedRepTurn = validateGeneratedTurn(regeneratedRaw);
+        const retryCheck = detectRepeatedTurnContent({
+          candidateTurn: validatedRepTurn,
+          previousTurn: currentTurn,
+          recentHistory: priorHistoryBeforePendingAction,
+          action: canonicalAction,
+        });
+
+        repetitionCheck = retryCheck;
+        if (!retryCheck.isRepeated) {
+          nextTurn = validatedRepTurn;
+          repetitionRegenerated = true;
+          break;
+        }
+      }
+
+      if (repetitionCheck.isRepeated) {
+        const repeatMsg =
+          `The ${resolvedProvider === 'deepseek' ? 'DeepSeek' : 'Gemini'} model repeated the previous scene beat even after ${repetitionAttempts} anti-repetition retries. ` +
+          `NovelCraft stopped before saving a duplicate turn. Try clicking Continue Scene again, or type a brief action or AI Direction cue to steer the next beat.`;
+        throw new StoryGenerationError(repeatMsg, {
+          category: 'provider_error',
+          failureState: 'parsing_failed',
+          diagnostics: {
+            timestamp: Date.now(),
+            startedAt,
+            completedAt: Date.now(),
+            elapsedMs: Math.max(0, Date.now() - startedAt),
+            totalGenerationDurationMs: Math.max(0, Date.now() - startedAt),
+            timeoutLimitMs: timeouts.totalTimeoutMs,
+            inactivityLimitMs: timeouts.inactivityTimeoutMs,
+            requestId,
+            ...(playerActionId ? { playerActionId } : {}),
+            isRetry,
+            bookId: activeBook?.id,
+            provider: resolvedProvider,
+            model: nextTurn.diagnostics?.model || resolvedModel,
+            realApiCalled: true,
+            apiStatus: nextTurn.diagnostics?.apiStatus || 200,
+            includedStoryBible: Boolean(activeStoryBibleText),
+            storyBibleLength: (activeStoryBibleText || '').length,
+            includedSummary: Boolean(combinedStorySummary),
+            includedRulesCount: injectStoryBible
+              ? activeStory?.extractedContinuityRules?.length || 0
+              : 0,
+            includedCharacterProfilesCount: injectStoryBible
+              ? activeStory?.extractedCharacterProfiles?.length || 0
+              : 0,
+            includedRecentTurnsCount: synchronousHistory.length,
+            lastPlayerAction: actionText,
+            canonicalPlayerActionKind: canonicalAction.kind,
+            promptPreview: nextTurn.diagnostics?.promptPreview || '',
+            repetitionGuard: {
+              detected: true,
+              regenerated: false,
+              attempts: repetitionAttempts,
+              initialSimilarityScore: initialRepetitionSimilarity,
+              resolvedSimilarityScore: repetitionCheck.similarityScore,
+              blocked: true,
+              reason: repetitionCheck.reason,
+            },
+            failureState: 'parsing_failed',
+            errorDetails: redactSensitiveDetails(repetitionCheck.reason || repeatMsg),
+          },
+        });
+      }
+    }
+
+    // Pre-commit Continuity & Choice-Perspective Validation:
+    // If any error-severity continuity contradiction (repeated first day, repeated first class,
+    // known NPC treated as stranger, protagonist House outsider phrasing in choices, epistemic leak)
+    // is detected, perform 1 targeted regeneration call with explicit correction feedback.
+    let continuityCheck = validateTurnContinuityAndPerspective({
+      turn: nextTurn,
+      storyMemory: ensuredMemoryResult.memory,
+      timelineSnapshot: memoryRetrieval.timelineSnapshot,
+      scheduleContext: memoryRetrieval.scheduleContext,
+      eventLedger: ensuredMemoryResult.memory.eventLedger,
+      playerCharacterProfile,
+      activeBook: effectiveBook,
+      characters,
+      characterProfiles: activeStory?.extractedCharacterProfiles,
+      storyBibleText: activeStoryBibleText,
+    });
+    let continuityRegenerated = false;
+
+    if (!continuityCheck.passed && continuityCheck.issues.some((i) => i.severity === 'error')) {
+      try {
+        emitPhase('generating');
+        const regeneratedRaw = await generateTurn({
+          ...baseGenerateParams,
+          requestId: `${requestId}_contfix`,
+          isRetry: true,
+          continuityCorrectionFeedback: continuityCheck.correctionFeedback,
+        });
+        if (!isRequestActive()) {
+          return { status: 'stale' };
+        }
+        emitPhase('parsing');
+        const validatedRegen = validateGeneratedTurn(regeneratedRaw);
+        nextTurn = validatedRegen;
+        continuityRegenerated = true;
+        continuityCheck = validateTurnContinuityAndPerspective({
+          turn: nextTurn,
+          storyMemory: ensuredMemoryResult.memory,
+          timelineSnapshot: memoryRetrieval.timelineSnapshot,
+          scheduleContext: memoryRetrieval.scheduleContext,
+          eventLedger: ensuredMemoryResult.memory.eventLedger,
+          playerCharacterProfile,
+          activeBook: effectiveBook,
+          characters,
+          characterProfiles: activeStory?.extractedCharacterProfiles,
+          storyBibleText: activeStoryBibleText,
+        });
+      } catch {
+        // If targeted regeneration fails (e.g. network hiccup), continue with original validated turn
+        // and record the continuity check status in diagnostics rather than crashing progress.
+      }
+    }
+
     // Pre-commit Canon Validation: detect contradictions against retrieved/universe canon,
     // honor book-specific AU overrides, auto-correct unambiguous strict-canon errors,
     // and pause for user review when contradictions are ambiguous or in flexible mode.
@@ -1461,27 +2075,87 @@ export async function executeStoryProgression(
     });
 
     nextTurn = canonValidation.validatedTurn;
-    if (nextTurn.diagnostics) {
-      nextTurn = {
-        ...nextTurn,
-        diagnostics: {
-          ...nextTurn.diagnostics,
-          retrievedCanonCount:
-            nextTurn.diagnostics.retrievedCanonCount ??
-            (canonRetrieval.enabled ? canonRetrieval.retrievedEntries.length : 0),
-          canonEntitiesRetrieved:
-            nextTurn.diagnostics.canonEntitiesRetrieved ??
-            (canonRetrieval.enabled ? canonRetrieval.retrievedEntries.map((e) => e.canonicalName) : undefined),
-          canonSectionChars:
-            nextTurn.diagnostics.canonSectionChars ?? canonRetrieval.promptSection.length,
-          canonAuOverridesAppliedCount:
-            nextTurn.diagnostics.canonAuOverridesAppliedCount ??
-            (canonRetrieval.enabled ? canonRetrieval.effectiveDeviations.length : 0),
-          canonContradictionsDetected: canonValidation.report.contradictions.length,
-          canonAutoCorrectedCount: canonValidation.report.autoCorrectedCount,
+    const baseDiag = nextTurn.diagnostics || {
+      timestamp: Date.now(),
+      startedAt,
+      requestId,
+      bookId: activeBook?.id || 'active_book',
+      provider: resolvedProvider,
+      model: resolvedModel,
+      realApiCalled: true,
+      isMock: false,
+      isFallback: false,
+      isCached: false,
+      timeoutLimitMs: timeouts.totalTimeoutMs,
+      inactivityLimitMs: timeouts.inactivityTimeoutMs,
+      includedStoryBible: Boolean(activeStoryBibleText),
+      storyBibleLength: (activeStoryBibleText || '').length,
+      includedSummary: Boolean(combinedStorySummary),
+      includedRulesCount: injectStoryBible ? activeStory?.extractedContinuityRules?.length || 0 : 0,
+      includedCharacterProfilesCount: injectStoryBible
+        ? activeStory?.extractedCharacterProfiles?.length || 0
+        : 0,
+      includedRecentTurnsCount: synchronousHistory.length,
+      lastPlayerAction: actionText,
+      promptPreview: '',
+    };
+    nextTurn = {
+      ...nextTurn,
+      diagnostics: {
+        ...baseDiag,
+        retrievedMemoryCount:
+          baseDiag.retrievedMemoryCount ?? memoryRetrieval.retrievedMemoryCount,
+        memoryCharactersScoped:
+          baseDiag.memoryCharactersScoped ?? memoryRetrieval.charactersScoped,
+        memorySectionChars:
+          baseDiag.memorySectionChars ?? memoryRetrieval.promptSection.length,
+        memorySummaryPreview:
+          baseDiag.memorySummaryPreview ?? (memoryRetrieval.summaryPreview || undefined),
+        retrievedMemoryItems:
+          baseDiag.retrievedMemoryItems ?? memoryRetrieval.retrievedItemsMetadata,
+        omittedMemories: baseDiag.omittedMemories ?? memoryRetrieval.omittedMemories,
+        omittedMemoriesCount:
+          baseDiag.omittedMemoriesCount ?? memoryRetrieval.omittedMemories.length,
+        continuityTimelineSnapshot:
+          baseDiag.continuityTimelineSnapshot ?? memoryRetrieval.timelineSnapshot,
+        dialogueSuggestionContext:
+          baseDiag.dialogueSuggestionContext ?? memoryRetrieval.dialogueSuggestionContext,
+        continuityValidation: {
+          passed: continuityCheck.passed,
+          issues: continuityCheck.issues.map((i) => i.message),
+          regenerated: continuityRegenerated,
         },
-      };
-    }
+        canonicalPlayerActionKind: canonicalAction.kind,
+        repetitionGuard: {
+          detected: repetitionDetected,
+          regenerated: repetitionRegenerated,
+          attempts: repetitionAttempts,
+          initialSimilarityScore: initialRepetitionSimilarity,
+          resolvedSimilarityScore: repetitionCheck.similarityScore,
+          ...(repetitionCheck.reason ? { reason: repetitionCheck.reason } : {}),
+        },
+        retrievedCanonCount:
+          baseDiag.retrievedCanonCount ??
+          (canonRetrieval.enabled ? canonRetrieval.retrievedEntries.length : 0),
+        canonEntitiesRetrieved:
+          baseDiag.canonEntitiesRetrieved ??
+          (canonRetrieval.enabled
+            ? canonRetrieval.retrievedEntries.map((e) => e.canonicalName)
+            : undefined),
+        canonSectionChars: baseDiag.canonSectionChars ?? canonRetrieval.promptSection.length,
+        canonAuOverridesAppliedCount:
+          baseDiag.canonAuOverridesAppliedCount ??
+          (canonRetrieval.enabled ? canonRetrieval.effectiveDeviations.length : 0),
+        canonContradictionsDetected: canonValidation.report.contradictions.length,
+        canonAutoCorrectedCount: canonValidation.report.autoCorrectedCount,
+        ...(nextTurn.activeInteraction?.interactionId
+          ? { activeInteractionId: nextTurn.activeInteraction.interactionId }
+          : {}),
+        ...(nextTurn.interactionDecision
+          ? { interactionDecision: nextTurn.interactionDecision }
+          : {}),
+      },
+    };
 
     const preparedCommit: PreparedStoryCommitContext = {
       requestId,
@@ -1499,7 +2173,8 @@ export async function executeStoryProgression(
       savedScenes: params.savedScenes,
       authoritativeScene,
       activeStory,
-      activeBook,
+      activeBook: effectiveBook,
+      requestStartAuthoritativeLocation: resolvedAuthLoc,
       resolverCtx,
       ensuredMemoryResult,
       memoryRetrieval,
@@ -1525,6 +2200,7 @@ export async function executeStoryProgression(
 
     return await commitPreparedStoryTurn(preparedCommit, {
       repository,
+      getLatestAuthoritativeLocation: params.getLatestAuthoritativeLocation,
       onPhaseChange: emitPhase,
       isRequestActive,
     });

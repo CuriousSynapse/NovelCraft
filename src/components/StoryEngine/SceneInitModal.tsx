@@ -11,6 +11,12 @@ import {
   prettifyAssetName,
 } from '../../services/assetMatcher';
 import {
+  getAvailableSceneCategories,
+  inferPhysicalLocationAndVariant,
+  inferSceneCategory,
+} from '../../services/backgroundOrganizationService';
+import { CategorizedBackgroundSelector } from './CategorizedBackgroundSelector';
+import {
   X,
   Upload,
   Sparkles,
@@ -42,8 +48,19 @@ export const SceneInitModal: React.FC<SceneInitModalProps> = ({
   const initialName = pendingScene.name || prettifyAssetName(pendingScene.id);
   const initialSlug = normalizeAssetSlug(pendingScene.id || initialName) || `scene_${Date.now()}`;
 
+  const initialInferred = inferPhysicalLocationAndVariant(initialName, initialSlug);
   const [name, setName] = useState(initialName);
   const [slug, setSlug] = useState(initialSlug);
+  const [category, setCategory] = useState(() =>
+    inferSceneCategory({
+      name: initialName,
+      id: initialSlug,
+      physicalLocation: initialInferred.physicalLocation,
+      description: pendingScene.description,
+    })
+  );
+  const [physicalLocation, setPhysicalLocation] = useState(initialInferred.physicalLocation);
+  const [visualVariant, setVisualVariant] = useState(initialInferred.visualVariant || '');
   const [aliasesInput, setAliasesInput] = useState(() =>
     buildDefaultAliases(initialName, initialSlug).join(', ')
   );
@@ -55,8 +72,8 @@ export const SceneInitModal: React.FC<SceneInitModalProps> = ({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
   // Library picker state
-  const [libraryThumbs, setLibraryThumbs] = useState<Record<string, string>>({});
   const [selectedLibraryBgId, setSelectedLibraryBgId] = useState<string | null>(null);
+  const availableCategories = getAvailableSceneCategories(allLibraryBackgrounds);
 
   // AI generation state
   const [genPrompt, setGenPrompt] = useState(() =>
@@ -69,25 +86,7 @@ export const SceneInitModal: React.FC<SceneInitModalProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Load library thumbnails when library tab selected
-  useEffect(() => {
-    if (sourceTab !== 'library') return;
-    let mounted = true;
-    const load = async () => {
-      const urls: Record<string, string> = {};
-      for (const bg of allLibraryBackgrounds) {
-        if (bg.blobId) {
-          const url = await assetRepository.getBlobUrl(bg.blobId);
-          if (url) urls[bg.id] = url;
-        }
-      }
-      if (mounted) setLibraryThumbs(urls);
-    };
-    load();
-    return () => {
-      mounted = false;
-    };
-  }, [sourceTab, allLibraryBackgrounds]);
+  // Library thumbnails are managed directly inside CategorizedBackgroundSelector.
 
   // Clean up object URLs created via URL.createObjectURL
   useEffect(() => {
@@ -207,6 +206,9 @@ export const SceneInitModal: React.FC<SceneInitModalProps> = ({
       const newBg: BackgroundAsset = {
         id: resolvedId,
         name: name.trim(),
+        ...(category.trim() ? { category: category.trim() } : {}),
+        ...(physicalLocation.trim() ? { physicalLocation: physicalLocation.trim() } : {}),
+        ...(visualVariant.trim() ? { visualVariant: visualVariant.trim() } : {}),
         blobId,
         mimeType: selectedBlob.type || 'image/png',
         fileSize: selectedBlob.size || 0,
@@ -292,6 +294,50 @@ export const SceneInitModal: React.FC<SceneInitModalProps> = ({
                   onChange={(e) => setSlug(normalizeAssetSlug(e.target.value))}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-amber-300 focus:outline-none focus:border-amber-400"
                   placeholder="kings_cross_station"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-300 block mb-1">
+                    Scene Category
+                  </label>
+                  <select
+                    value={category}
+                    onChange={(e) => setCategory(e.target.value)}
+                    className="w-full px-2.5 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                  >
+                    {availableCategories.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-300 block mb-1">
+                    Visual Variant (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={visualVariant}
+                    onChange={(e) => setVisualVariant(e.target.value)}
+                    className="w-full px-2.5 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-amber-400"
+                    placeholder="e.g., Day, Midnight, Rain"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-semibold text-slate-300 block mb-1">
+                  Physical Location (Groups variants)
+                </label>
+                <input
+                  type="text"
+                  value={physicalLocation}
+                  onChange={(e) => setPhysicalLocation(e.target.value)}
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-amber-400"
+                  placeholder="e.g., Dormitory Bedroom"
                 />
               </div>
 
@@ -433,38 +479,18 @@ export const SceneInitModal: React.FC<SceneInitModalProps> = ({
               )}
 
               {sourceTab === 'library' && (
-                <div className="max-h-48 overflow-y-auto grid grid-cols-2 gap-2 p-2 bg-slate-950 rounded-xl border border-slate-800">
-                  {allLibraryBackgrounds.length === 0 ? (
-                    <p className="col-span-2 text-xs text-slate-500 text-center py-6">
-                      No background assets in library yet.
-                    </p>
-                  ) : (
-                    allLibraryBackgrounds.map((bg) => (
-                      <button
-                        key={bg.id}
-                        type="button"
-                        onClick={() => handleSelectLibraryBg(bg)}
-                        className={`text-left rounded-lg overflow-hidden border transition-all cursor-pointer ${
-                          selectedLibraryBgId === bg.id
-                            ? 'border-amber-400 ring-1 ring-amber-400'
-                            : 'border-slate-800 hover:border-slate-600'
-                        }`}
-                      >
-                        <div className="aspect-[16/9] bg-slate-900">
-                          {libraryThumbs[bg.id] && (
-                            <img
-                              src={libraryThumbs[bg.id]}
-                              alt={bg.name}
-                              className="w-full h-full object-cover"
-                            />
-                          )}
-                        </div>
-                        <p className="p-1.5 text-[10px] text-slate-200 truncate font-medium">
-                          {bg.name}
-                        </p>
-                      </button>
-                    ))
-                  )}
+                <div className="p-2.5 bg-slate-950 rounded-xl border border-slate-800">
+                  <CategorizedBackgroundSelector
+                    backgrounds={allLibraryBackgrounds}
+                    activeBook={activeBook}
+                    selectedBackgroundId={selectedLibraryBgId || undefined}
+                    onSelect={handleSelectLibraryBg}
+                    showScopeFilter={true}
+                    showThumbnails={true}
+                    maxHeightClass="max-h-56"
+                    emptyMessage="No background assets in library yet."
+                    testIdPrefix="scene-init-library-bg"
+                  />
                 </div>
               )}
 

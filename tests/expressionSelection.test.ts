@@ -26,7 +26,10 @@ import {
   executeStoryProgression,
   restoreTurnStateFromStory,
 } from '../src/services/storyProgressionController';
-import { saveCharacterAgeAppearance } from '../src/services/characterAgeService';
+import {
+  resolveCharacterSpriteForStage,
+  saveCharacterAgeAppearance,
+} from '../src/services/characterAgeService';
 import { IAssetRepository } from '../src/services/storage/assetRepository';
 
 function makeChar(
@@ -930,7 +933,627 @@ async function runTests() {
     console.log('✓ Test 10 passed: Save & refresh persistence preserves corrected expression and diagnostics');
   }
 
-  console.log('\n✅ ALL 10 EXPRESSION SELECTION TESTS PASSED!');
+  // =========================================================================
+  // TEST 11: Draco Grinning Subtly (Must NEVER map to raised_eyebrow or laughing)
+  // =========================================================================
+  {
+    const dracoFull = makeChar(
+      'draco_full',
+      'Draco Malfoy',
+      ['neutral', 'grinning', 'smiling', 'smirk', 'laughing', 'raised_eyebrow', 'angry'],
+      { aliases: ['Draco', 'Malfoy'] }
+    );
+    const bgClassroom: BackgroundAsset = {
+      id: 'classroom',
+      name: 'Classroom',
+      blobId: 'bg_cls',
+      tags: [],
+      scaleMode: 'cover',
+      focalPoint: { x: 50, y: 50 },
+      zoom: 1,
+      mimeType: 'image/png',
+      fileSize: 100,
+      updatedAt: 1000,
+    };
+
+    // 11A: DeepSeek payload erroneously requests 'raised_eyebrow' while prose says Draco grins subtly
+    const dsGrinRaw = DeepSeekParser.sanitizeLiveResponse(
+      {
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                backgroundId: 'classroom',
+                protagonistExpression: 'neutral',
+                characters: [
+                  { characterId: 'draco_full', characterName: 'Draco Malfoy', expression: 'raised_eyebrow', position: 'right', isSpeaking: true },
+                ],
+                narrative: 'Draco leans against the stone pillar, grinning subtly at the corner of his mouth.',
+                dialogue: [
+                  {
+                    speaker: 'Draco Malfoy',
+                    expression: 'raised_eyebrow',
+                    emotion: 'amused',
+                    text: 'You really thought nobody noticed your little shortcut?',
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      },
+      [fionaProtagonist, dracoFull],
+      'Fiona Lorenz'
+    );
+    const dsGrinTurn = AiOrchestrator.resolveAndSanitizeTurn(
+      dsGrinRaw,
+      [bgClassroom],
+      [fionaProtagonist, dracoFull],
+      undefined,
+      playerProfile
+    );
+    const dsGrinStage = directStoryPlayStage({
+      turn: dsGrinTurn,
+      authoritativeScene: null,
+      allCharacters: [fionaProtagonist, dracoFull],
+      playerCharacterProfile: playerProfile,
+      isConversationStage: true,
+      hasSpokenDialogue: true,
+      effectiveSpeaker: dsGrinTurn.speaker,
+      effectiveDialogue: dsGrinTurn.dialogue,
+      effectiveNarration: dsGrinTurn.narration || '',
+    });
+    const dracoGrinRendered = dsGrinStage.renderedCharacters.find((c) => c.characterId === 'draco_full');
+    assert.strictEqual(
+      dracoGrinRendered?.expression,
+      'grinning',
+      `Grinning prose must select 'grinning' instead of erroneous 'raised_eyebrow' (got "${dracoGrinRendered?.expression}")`
+    );
+    const dracoGrinSprite = resolveCharacterSpriteForStage(dracoFull, dracoGrinRendered?.expression);
+    assert.strictEqual(dracoGrinSprite.imageBlobId, 'blob_draco_full_grinning');
+    const dracoGrinDiag = dsGrinStage.diagnostics.expressionDiagnostics.find((d) => d.characterId === 'draco_full');
+    assert.strictEqual(dracoGrinDiag?.resolvedAssetId, 'blob_draco_full_grinning');
+
+    // 11B: Gemini-style structured payload when character has 'smile' (not 'grinning') + 'raised_eyebrow' + 'laughing'
+    const dracoSmileOnly = makeChar(
+      'draco_smile',
+      'Draco Malfoy',
+      ['neutral', 'smile', 'raised_eyebrow', 'laughing'],
+      { aliases: ['Draco', 'Malfoy'] }
+    );
+    const geminiGrinTurn = AiOrchestrator.resolveAndSanitizeTurn(
+      {
+        backgroundId: 'classroom',
+        protagonistExpression: 'neutral',
+        characters: [
+          { characterId: 'draco_smile', expression: 'laughing', position: 'right', isSpeaking: true },
+        ],
+        narrative: 'Draco gives a faint, quiet grin.',
+        dialogue: [
+          {
+            speaker: 'Draco Malfoy',
+            expression: 'raised_eyebrow',
+            text: 'Not bad at all.',
+          },
+        ],
+      },
+      [bgClassroom],
+      [fionaProtagonist, dracoSmileOnly],
+      undefined,
+      playerProfile
+    );
+    const geminiGrinStage = directStoryPlayStage({
+      turn: geminiGrinTurn,
+      authoritativeScene: null,
+      allCharacters: [fionaProtagonist, dracoSmileOnly],
+      playerCharacterProfile: playerProfile,
+      isConversationStage: true,
+      hasSpokenDialogue: true,
+      effectiveSpeaker: geminiGrinTurn.speaker,
+      effectiveDialogue: geminiGrinTurn.dialogue,
+      effectiveNarration: geminiGrinTurn.narration || '',
+    });
+    assert.strictEqual(
+      geminiGrinStage.renderedCharacters.find((c) => c.characterId === 'draco_smile')?.expression,
+      'smile',
+      'Grin without grinning slug maps to smile/smiling, NEVER raised_eyebrow or laughing'
+    );
+
+    // 11C: When neither grinning nor smiling nor happy exists, falls back strictly to neutral (NEVER raised_eyebrow or laughing)
+    const dracoNoSmile = makeChar(
+      'draco_limited',
+      'Draco Malfoy',
+      ['neutral', 'raised_eyebrow', 'laughing'],
+      { aliases: ['Draco'] }
+    );
+    const limitedGrinRes = selectCharacterExpressionForBeat({
+      character: dracoNoSmile,
+      isProtagonist: false,
+      isSpeaking: true,
+      requestedExpression: 'raised_eyebrow',
+      dialogueText: 'You actually managed it.',
+      narrationText: 'Draco grins subtly.',
+      allCharacters: [fionaProtagonist, dracoNoSmile],
+    });
+    assert.strictEqual(
+      limitedGrinRes.selectedExpression,
+      'neutral',
+      `Grinning without compatible smile sprite must fall back strictly to neutral (got "${limitedGrinRes.selectedExpression}")`
+    );
+    assert.strictEqual(limitedGrinRes.diagnostic.resolvedAssetId, 'blob_draco_limited_neutral');
+    console.log('✓ Test 11 passed: Draco grinning subtly never maps to raised_eyebrow or laughing');
+  }
+
+  // =========================================================================
+  // TEST 12: Draco Raising an Eyebrow
+  // =========================================================================
+  {
+    const dracoBrow = makeChar(
+      'draco_brow',
+      'Draco Malfoy',
+      ['neutral', 'grinning', 'raised_eyebrow', 'curious', 'laughing'],
+      { aliases: ['Draco', 'Malfoy'] }
+    );
+    const browRes = selectCharacterExpressionForBeat({
+      character: dracoBrow,
+      isProtagonist: false,
+      isSpeaking: true,
+      requestedExpression: 'grinning',
+      dialogueText: 'And you expect me to believe that happened by accident?',
+      narrationText: 'Draco raises an eyebrow skeptically, looking down at your notes.',
+      allCharacters: [fionaProtagonist, dracoBrow],
+    });
+    assert.strictEqual(browRes.selectedExpression, 'raised_eyebrow');
+    assert.strictEqual(browRes.diagnostic.resolvedAssetId, 'blob_draco_brow_raised_eyebrow');
+
+    // Without 'raised_eyebrow', falls back to 'curious' or 'neutral', NEVER 'grinning' or 'laughing'
+    const dracoCuriousOnly = makeChar(
+      'draco_curious',
+      'Draco Malfoy',
+      ['neutral', 'grinning', 'curious', 'laughing'],
+      { aliases: ['Draco'] }
+    );
+    const browFallback = selectCharacterExpressionForBeat({
+      character: dracoCuriousOnly,
+      isProtagonist: false,
+      isSpeaking: true,
+      requestedExpression: 'raised_eyebrow',
+      dialogueText: 'Really?',
+      narrationText: 'Draco arches one pale eyebrow.',
+      allCharacters: [fionaProtagonist, dracoCuriousOnly],
+    });
+    assert.strictEqual(browFallback.selectedExpression, 'curious');
+    console.log('✓ Test 12 passed: Draco raised_eyebrow resolves accurately and never maps to grinning/laughing');
+  }
+
+  // =========================================================================
+  // TEST 13: Draco Laughing
+  // =========================================================================
+  {
+    const dracoLaugh = makeChar(
+      'draco_laugh',
+      'Draco Malfoy',
+      ['neutral', 'grinning', 'raised_eyebrow', 'laughing'],
+      { aliases: ['Draco', 'Malfoy'] }
+    );
+    const laughTurn = AiOrchestrator.resolveAndSanitizeTurn(
+      {
+        backgroundId: 'courtyard',
+        protagonistExpression: 'neutral',
+        characters: [
+          { characterId: 'draco_laugh', expression: 'raised_eyebrow', position: 'right', isSpeaking: true },
+        ],
+        narrative: 'Draco bursts out laughing at the absurdity of it.',
+        dialogue: [
+          {
+            speaker: 'Draco Malfoy',
+            expression: 'raised_eyebrow',
+            text: 'Did you actually see his face when the cauldron tipped?',
+          },
+        ],
+      },
+      [],
+      [fionaProtagonist, dracoLaugh],
+      undefined,
+      playerProfile
+    );
+    const laughStage = directStoryPlayStage({
+      turn: laughTurn,
+      authoritativeScene: null,
+      allCharacters: [fionaProtagonist, dracoLaugh],
+      playerCharacterProfile: playerProfile,
+      isConversationStage: true,
+      hasSpokenDialogue: true,
+      effectiveSpeaker: laughTurn.speaker,
+      effectiveDialogue: laughTurn.dialogue,
+      effectiveNarration: laughTurn.narration || '',
+    });
+    const renderedDraco = laughStage.renderedCharacters.find((c) => c.characterId === 'draco_laugh');
+    assert.strictEqual(renderedDraco?.expression, 'laughing');
+    assert.strictEqual(
+      resolveCharacterSpriteForStage(dracoLaugh, renderedDraco?.expression).imageBlobId,
+      'blob_draco_laugh_laughing'
+    );
+    console.log('✓ Test 13 passed: Draco laughing resolves to laughing sprite asset');
+  }
+
+  // =========================================================================
+  // TEST 14: Player Neutral When NPC Laughs (Gemini & DeepSeek)
+  // =========================================================================
+  {
+    const fionaLaughCapable = makeChar(
+      'fiona',
+      'Fiona Lorenz',
+      ['neutral', 'laughing', 'happy', 'smiling', 'angry'],
+      { role: 'protagonist', aliases: ['Fiona'] }
+    );
+    const dracoNpc = makeChar(
+      'draco',
+      'Draco Malfoy',
+      ['neutral', 'laughing', 'smirk', 'raised_eyebrow'],
+      { aliases: ['Draco', 'Malfoy'] }
+    );
+
+    // 14A: DeepSeek raw payload erroneously marks protagonistExpression: 'laughing' while only Draco laughs
+    const dsRaw = DeepSeekParser.sanitizeLiveResponse(
+      {
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                backgroundId: 'corridor',
+                protagonistExpression: 'laughing',
+                characters: [
+                  { characterId: 'fiona', expression: 'laughing', position: 'left', isSpeaking: false },
+                  { characterId: 'draco', expression: 'laughing', position: 'right', isSpeaking: true },
+                ],
+                narrative: 'As you step into the corridor, Draco bursts out laughing at you.',
+                dialogue: [
+                  {
+                    speaker: 'Draco Malfoy',
+                    expression: 'laughing',
+                    text: 'You really walked right into that, didn’t you?',
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      },
+      [fionaLaughCapable, dracoNpc],
+      'Fiona Lorenz'
+    );
+    const dsSanitized = AiOrchestrator.resolveAndSanitizeTurn(
+      dsRaw,
+      [],
+      [fionaLaughCapable, dracoNpc],
+      undefined,
+      playerProfile,
+      undefined,
+      { playerAction: 'Watch Draco silently from the doorway' }
+    );
+    assert.strictEqual(
+      dsSanitized.protagonistExpression,
+      'neutral',
+      `DeepSeek sanitized turn must keep protagonist neutral when only Draco laughs (got "${dsSanitized.protagonistExpression}")`
+    );
+    const dsStage = directStoryPlayStage({
+      turn: dsSanitized,
+      authoritativeScene: null,
+      allCharacters: [fionaLaughCapable, dracoNpc],
+      playerCharacterProfile: playerProfile,
+      lastPlayerAction: 'Watch Draco silently from the doorway',
+      isConversationStage: true,
+      hasSpokenDialogue: true,
+      effectiveSpeaker: dsSanitized.speaker,
+      effectiveDialogue: dsSanitized.dialogue,
+      effectiveNarration: dsSanitized.narration || '',
+    });
+    assert.strictEqual(dsStage.protagonistResolvedExpression, 'neutral');
+    assert.strictEqual(dsStage.renderedCharacters.find((c) => c.characterId === 'fiona')?.expression, 'neutral');
+    assert.strictEqual(dsStage.renderedCharacters.find((c) => c.characterId === 'draco')?.expression, 'laughing');
+    assert.strictEqual(
+      resolveCharacterSpriteForStage(
+        fionaLaughCapable,
+        dsStage.renderedCharacters.find((c) => c.characterId === 'fiona')?.expression
+      ).imageBlobId,
+      'blob_fiona_neutral'
+    );
+
+    // 14B: Gemini-style payload where player action is "Watch Draco laugh" and NPC speaks humorously
+    const geminiSanitized = AiOrchestrator.resolveAndSanitizeTurn(
+      {
+        backgroundId: 'corridor',
+        protagonistExpression: 'happy',
+        characters: [
+          { characterId: 'fiona', expression: 'laughing', position: 'left', isSpeaking: false },
+          { characterId: 'draco', expression: 'laughing', position: 'right', isSpeaking: true },
+        ],
+        narrative: 'You watch Draco laugh loudly while holding onto the banister.',
+        dialogue: [
+          {
+            speaker: 'Draco Malfoy',
+            expression: 'laughing',
+            text: "Oh, that was priceless! You're hilarious when you're startled!",
+          },
+        ],
+      },
+      [],
+      [fionaLaughCapable, dracoNpc],
+      undefined,
+      playerProfile,
+      undefined,
+      { playerAction: 'Watch Draco laugh' }
+    );
+    const geminiStage = directStoryPlayStage({
+      turn: geminiSanitized,
+      authoritativeScene: null,
+      allCharacters: [fionaLaughCapable, dracoNpc],
+      playerCharacterProfile: playerProfile,
+      lastPlayerAction: 'Watch Draco laugh',
+      isConversationStage: true,
+      hasSpokenDialogue: true,
+      effectiveSpeaker: geminiSanitized.speaker,
+      effectiveDialogue: geminiSanitized.dialogue,
+      effectiveNarration: geminiSanitized.narration || '',
+    });
+    assert.strictEqual(
+      geminiStage.protagonistResolvedExpression,
+      'neutral',
+      'Observing another character laugh ("Watch Draco laugh") must NOT make the protagonist laugh'
+    );
+    assert.strictEqual(geminiStage.renderedCharacters.find((c) => c.characterId === 'draco')?.expression, 'laughing');
+    console.log('✓ Test 14 passed: Protagonist remains neutral when only NPC laughs across Gemini and DeepSeek');
+  }
+
+  // =========================================================================
+  // TEST 15: Player Explicitly Laughing (Using Protagonist's Own Assets Only)
+  // =========================================================================
+  {
+    const fionaWithLaugh = makeChar(
+      'fiona',
+      'Fiona Lorenz',
+      ['neutral', 'laughing', 'happy', 'angry'],
+      { role: 'protagonist', aliases: ['Fiona'] }
+    );
+    const dracoGlare = makeChar(
+      'draco',
+      'Draco Malfoy',
+      ['neutral', 'angry', 'laughing'],
+      { aliases: ['Draco'] }
+    );
+
+    const playerLaughTurn = AiOrchestrator.resolveAndSanitizeTurn(
+      {
+        backgroundId: 'courtyard',
+        protagonistExpression: 'laughing',
+        characters: [
+          { characterId: 'fiona', expression: 'laughing', position: 'left', isSpeaking: true },
+          { characterId: 'draco', expression: 'angry', position: 'right', isSpeaking: false },
+        ],
+        narrative: 'You burst out laughing while Draco glares back in irritation.',
+        dialogue: [
+          {
+            speaker: 'Fiona Lorenz',
+            expression: 'laughing',
+            text: 'I cannot help it—your cloak is covered in frogspawn!',
+          },
+        ],
+      },
+      [],
+      [fionaWithLaugh, dracoGlare],
+      undefined,
+      playerProfile,
+      undefined,
+      { playerAction: 'Laugh out loud at Draco' }
+    );
+    const playerLaughStage = directStoryPlayStage({
+      turn: playerLaughTurn,
+      authoritativeScene: null,
+      allCharacters: [fionaWithLaugh, dracoGlare],
+      playerCharacterProfile: playerProfile,
+      lastPlayerAction: 'Laugh out loud at Draco',
+      isConversationStage: true,
+      hasSpokenDialogue: true,
+      effectiveSpeaker: playerLaughTurn.speaker,
+      effectiveDialogue: playerLaughTurn.dialogue,
+      effectiveNarration: playerLaughTurn.narration || '',
+    });
+    assert.strictEqual(playerLaughStage.protagonistResolvedExpression, 'laughing');
+    const fionaSlot = playerLaughStage.renderedCharacters.find((c) => c.characterId === 'fiona');
+    const dracoSlot = playerLaughStage.renderedCharacters.find((c) => c.characterId === 'draco');
+    assert.strictEqual(fionaSlot?.expression, 'laughing');
+    assert.strictEqual(dracoSlot, undefined, 'Non-speaking Draco is not displayed while Fiona speaks');
+    const dracoBeatChar = playerLaughTurn.beatSceneState?.presentCharacters.find((c) => c.characterId === 'draco');
+    assert.strictEqual(dracoBeatChar?.expression, 'angry');
+    const dracoReplyStage = directStoryPlayStage({
+      turn: playerLaughTurn,
+      authoritativeScene: null,
+      allCharacters: [fionaWithLaugh, dracoGlare],
+      playerCharacterProfile: playerProfile,
+      lastPlayerAction: 'Laugh out loud at Draco',
+      isConversationStage: true,
+      hasSpokenDialogue: true,
+      effectiveSpeaker: 'Draco Malfoy',
+      effectiveDialogue: 'Wipe that grin off your face.',
+      effectiveNarration: playerLaughTurn.narration || '',
+    });
+    assert.strictEqual(
+      dracoReplyStage.renderedCharacters.find((c) => c.characterId === 'draco')?.expression,
+      'angry'
+    );
+    const fionaSprite = resolveCharacterSpriteForStage(fionaWithLaugh, fionaSlot?.expression);
+    assert.strictEqual(fionaSprite.imageBlobId, 'blob_fiona_laughing');
+    console.log('✓ Test 15 passed: Explicit player laughter selects protagonist laughing asset without affecting NPC');
+  }
+
+  // =========================================================================
+  // TEST 16: Missing Expression Asset & Cross-Character Isolation
+  // =========================================================================
+  {
+    const dracoWithoutEmbarrassed = makeChar(
+      'draco_min',
+      'Draco Malfoy',
+      ['neutral', 'raised_eyebrow', 'angry'],
+      { aliases: ['Draco'] }
+    );
+    const hermioneWithEmbarrassed = makeChar(
+      'hermione_emb',
+      'Hermione Granger',
+      ['neutral', 'embarrassed'],
+      { aliases: ['Hermione'] }
+    );
+
+    // Even when Hermione HAS 'embarrassed' and Draco previously had 'raised_eyebrow',
+    // Draco requesting 'embarrassed' must fall back strictly to Draco's own 'neutral'
+    const missingAssetRes = selectCharacterExpressionForBeat({
+      character: dracoWithoutEmbarrassed,
+      isProtagonist: false,
+      isSpeaking: true,
+      requestedExpression: 'embarrassed',
+      dialogueText: 'Quiet. Nobody saw that.',
+      narrationText: 'Draco looks away, his ears turning red in embarrassment.',
+      previousExpression: 'raised_eyebrow',
+      preferPersistenceOnNeutralBeat: false,
+      allCharacters: [dracoWithoutEmbarrassed, hermioneWithEmbarrassed],
+    });
+    assert.strictEqual(
+      missingAssetRes.selectedExpression,
+      'neutral',
+      `Missing 'embarrassed' on Draco must fall back strictly to Draco's neutral (got "${missingAssetRes.selectedExpression}")`
+    );
+    assert.strictEqual(missingAssetRes.diagnostic.resolvedAssetId, 'blob_draco_min_neutral');
+    assert.ok(
+      !missingAssetRes.diagnostic.resolvedAssetId?.includes('hermione'),
+      'Must never borrow another character asset'
+    );
+    console.log('✓ Test 16 passed: Missing expression falls back strictly to own neutral/default with zero cross-character leak');
+  }
+
+  // =========================================================================
+  // TEST 17: Stale Previous-Turn Expression Clearing vs Intra-Turn Persistence
+  // =========================================================================
+  {
+    const fionaFull = makeChar(
+      'fiona',
+      'Fiona Lorenz',
+      ['neutral', 'laughing', 'happy'],
+      { role: 'protagonist', aliases: ['Fiona'] }
+    );
+    const dracoFull = makeChar(
+      'draco',
+      'Draco Malfoy',
+      ['neutral', 'laughing', 'grinning', 'raised_eyebrow'],
+      { aliases: ['Draco', 'Malfoy'] }
+    );
+
+    // Stale authoritative scene & prior turn expressions left both Fiona and Draco on 'laughing'
+    const staleAuthoritativeScene: SceneConfig = {
+      id: 'scene_courtyard_laugh',
+      name: 'Courtyard',
+      backgroundId: 'courtyard',
+      characters: [
+        { characterId: 'fiona', expression: 'laughing', position: 'left', x: 22, y: 61, scale: 1 },
+        { characterId: 'draco', expression: 'laughing', position: 'right', x: 78, y: 61, scale: 1 },
+      ],
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    // New Turn (seg_0) has calm/neutral prose -> stale previousCharacterExpressions & previousProtagonistExpression MUST NOT carry over!
+    const calmTurn2: StoryTurn = {
+      backgroundId: 'courtyard',
+      protagonistExpression: 'neutral',
+      characters: [
+        { characterId: 'fiona', expression: 'neutral', position: 'left', isSpeaking: false },
+        { characterId: 'draco', expression: 'neutral', position: 'right', isSpeaking: true },
+      ],
+      segments: [
+        {
+          id: 'seg_0',
+          speaker: 'Draco Malfoy',
+          characterId: 'draco',
+          text: 'The bell rings in ten minutes. Gather your parchment.',
+        },
+        {
+          id: 'seg_1',
+          speaker: 'Draco Malfoy',
+          characterId: 'draco',
+          expression: 'grinning',
+          text: 'Unless you want Filch catching us out here again.',
+        },
+      ],
+      speaker: 'Draco Malfoy',
+      dialogue: 'The bell rings in ten minutes. Gather your parchment.',
+      narration: 'Draco straightens his cuffs and glances toward the clock tower.',
+      choices: [],
+    };
+
+    const newTurnSeg0 = directStoryPlayStage({
+      turn: calmTurn2,
+      activeSegment: calmTurn2.segments![0],
+      authoritativeScene: staleAuthoritativeScene,
+      allCharacters: [fionaFull, dracoFull],
+      playerCharacterProfile: playerProfile,
+      previousCharacterExpressions: { fiona: 'laughing', draco: 'laughing' },
+      previousProtagonistExpression: 'laughing',
+      isConversationStage: true,
+      hasSpokenDialogue: true,
+      effectiveSpeaker: 'Draco Malfoy',
+      effectiveDialogue: calmTurn2.segments![0].text,
+      effectiveNarration: calmTurn2.narration || '',
+      explicitSceneMatch: true,
+    });
+    assert.strictEqual(
+      newTurnSeg0.protagonistResolvedExpression,
+      'neutral',
+      `New turn seg_0 must clear stale previous-turn protagonist 'laughing' (got "${newTurnSeg0.protagonistResolvedExpression}")`
+    );
+    assert.strictEqual(
+      newTurnSeg0.renderedCharacters.find((c) => c.characterId === 'fiona')?.expression,
+      'neutral'
+    );
+    assert.strictEqual(
+      newTurnSeg0.renderedCharacters.find((c) => c.characterId === 'draco')?.expression,
+      'neutral',
+      `New turn seg_0 must clear stale previous-turn Draco 'laughing' (got "${newTurnSeg0.renderedCharacters.find((c) => c.characterId === 'draco')?.expression}")`
+    );
+
+    // Within Turn 2, moving to seg_1 updates Draco to grinning cleanly
+    const newTurnSeg1 = directStoryPlayStage({
+      turn: calmTurn2,
+      activeSegment: calmTurn2.segments![1],
+      authoritativeScene: staleAuthoritativeScene,
+      allCharacters: [fionaFull, dracoFull],
+      playerCharacterProfile: playerProfile,
+      previousCharacterExpressions: newTurnSeg0.resolvedCharacterExpressions,
+      previousProtagonistExpression: newTurnSeg0.protagonistResolvedExpression,
+      isConversationStage: true,
+      hasSpokenDialogue: true,
+      effectiveSpeaker: 'Draco Malfoy',
+      effectiveDialogue: calmTurn2.segments![1].text,
+      effectiveNarration: '',
+      explicitSceneMatch: true,
+    });
+    assert.strictEqual(
+      newTurnSeg1.renderedCharacters.find((c) => c.characterId === 'draco')?.expression,
+      'grinning'
+    );
+
+    // Verify StoryEngine resets lastExprTurnKeyRef / lastProtagonistExprRef / lastCharacterExprsRef on turn changes
+    const engineSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/StoryEngine/StoryEngine.tsx'),
+      'utf-8'
+    );
+    assert.ok(
+      engineSrc.includes('lastExprTurnKeyRef') &&
+        engineSrc.includes('isSameTurnForExprRef'),
+      'StoryEngine scopes ref-based expression persistence strictly to the active turn key'
+    );
+    console.log('✓ Test 17 passed: Stale previous-turn expressions clear on turn boundary while intra-turn beats update cleanly');
+  }
+
+  console.log('\n✅ ALL 17 EXPRESSION SELECTION TESTS PASSED!');
 }
 
 runTests().catch((err) => {

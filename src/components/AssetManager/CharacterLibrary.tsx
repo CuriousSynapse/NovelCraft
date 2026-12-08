@@ -8,6 +8,7 @@ import {
   SceneConfig,
   ImportedStoryRecord,
   AgeProgressionPolicy,
+  OutfitCategory,
 } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
 import { resolveCharacterAsset, normalizeAssetSlug } from '../../services/assetMatcher';
@@ -16,7 +17,9 @@ import {
   applyBookCharacterAgePolicyDecision,
   applyCharacterAgePolicyDecision,
   createAgeAppearanceVariant,
+  DEFAULT_OUTFIT_SENTINEL,
   deleteCharacterAgeExpression,
+  deleteCharacterOutfit,
   formatAgeAppearanceNotification,
   getAgeAppearanceEntries,
   getAppearanceVariantsForAge,
@@ -32,8 +35,17 @@ import {
   setBookCharacterAge,
   setCharacterDefaultExpression,
   setDefaultAppearanceForAge,
+  setDefaultOutfitForCharacterAppearance,
   updateBookCharacterAgePolicy,
+  updateCharacterOutfitMetadata,
 } from '../../services/characterAgeService';
+import {
+  getCharacterOutfitCatalog,
+  inferOutfitCategoryAndTags,
+  OUTFIT_CATEGORIES,
+  OUTFIT_CATEGORY_LABELS,
+  shouldIgnoreLegacyStaleOutfit,
+} from '../../services/characterOutfitService';
 import {
   auditCharacterAssetReferences,
   CHARACTER_CATEGORY_OPTIONS,
@@ -55,6 +67,11 @@ import {
   getPositionPresetX,
 } from '../../services/stagePositioning';
 import {
+  isCharacterAssetPlayer,
+  isPlayerSpriteVisibleForBook,
+  setPlayerSpriteVisibilityForBook,
+} from '../../services/playerCharacterProfileService';
+import {
   User,
   Plus,
   Upload,
@@ -65,6 +82,7 @@ import {
   Layers,
   Sparkles,
   Eye,
+  EyeOff,
   AlertCircle,
   AlertTriangle,
   Edit3,
@@ -205,6 +223,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
     DEFAULT_CHARACTER_POSITION
   );
   const [newCharScale, setNewCharScale] = useState(DEFAULT_CHARACTER_SCALE);
+  const [editDisplayPlayerSprite, setEditDisplayPlayerSprite] = useState<boolean>(true);
 
   // Age-based appearance tabs, multiple variants per age, & modal state
   const [selectedViewAge, setSelectedViewAge] = useState<number | 'base'>('base');
@@ -215,6 +234,20 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
     targetAge?: number;
     variantId?: string;
     outfitMode?: boolean;
+    outfitId?: string;
+    outfitName?: string;
+    outfitCategory?: OutfitCategory;
+    outfitContextTags?: string[];
+  } | null>(null);
+  const [previewOutfitId, setPreviewOutfitId] = useState<string>('');
+  const [editingOutfit, setEditingOutfit] = useState<{
+    age: number;
+    variantId?: string;
+    outfitId: string;
+    name: string;
+    category: OutfitCategory;
+    contextTagsText: string;
+    description: string;
   } | null>(null);
   const [quickAgeInput, setQuickAgeInput] = useState<string>('');
   const [showAppearanceHistory, setShowAppearanceHistory] = useState(false);
@@ -260,6 +293,62 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
   const activeCharBookState = activeChar
     ? getBookCharacterAgeState(activeBook, activeChar, books)
     : null;
+
+  const activeStoryForBook = useMemo(
+    () =>
+      activeBook
+        ? stories.find(
+            (s) =>
+              s.id === activeBook.activeStoryId ||
+              (activeBook.storyId && s.id === activeBook.storyId)
+          ) || null
+        : null,
+    [activeBook, stories]
+  );
+
+  const isSelectedCharPlayer = useMemo(
+    () =>
+      isCharacterAssetPlayer({
+        character: activeChar,
+        characters,
+        activeBook,
+        activeStory: activeStoryForBook,
+      }),
+    [activeChar, characters, activeBook, activeStoryForBook]
+  );
+
+  const displayPlayerSprite = isPlayerSpriteVisibleForBook(activeBook);
+
+  const isModalCharPlayer = useMemo(() => {
+    if (charModalMode !== 'edit' || !newCharId) return false;
+    const modalChar = characters.find((c) => c.id === newCharId);
+    return isCharacterAssetPlayer({
+      character: modalChar,
+      characters,
+      activeBook,
+      activeStory: activeStoryForBook,
+    });
+  }, [charModalMode, newCharId, characters, activeBook, activeStoryForBook]);
+
+  const handleToggleDisplayPlayerSprite = async (nextVisible: boolean) => {
+    if (!activeBook) return;
+    try {
+      const updatedBook = setPlayerSpriteVisibilityForBook(activeBook, nextVisible);
+      if (onBookUpdated) {
+        await onBookUpdated(updatedBook);
+      } else {
+        await assetRepository.saveBook(updatedBook);
+      }
+      setEditDisplayPlayerSprite(nextVisible);
+      setStatusMessage(
+        nextVisible
+          ? `Player sprite visibility enabled for "${activeBook.title}".`
+          : `Player sprite hidden on stage for "${activeBook.title}". Identity, dialogue, voice, Story Memory, and interactions remain active.`
+      );
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to update player sprite visibility setting.');
+    }
+  };
 
   // Build roster summaries and category counts without mutating stored data
   const rosterSummaries = useMemo(() => {
@@ -346,6 +435,8 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
     }
 
     setQuickAgeInput(activeNumAge !== undefined ? String(activeNumAge) : '');
+    setPreviewOutfitId('');
+    setEditingOutfit(null);
 
     const spriteInfo = resolveCharacterSpriteForStage(activeChar, previewExpression, undefined, {
       book: activeBook,
@@ -496,6 +587,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
     setNewCharTags((char.tags || []).join(', '));
     setNewCharDefaultPos(char.defaultPosition || DEFAULT_CHARACTER_POSITION);
     setNewCharScale(char.defaultScale || DEFAULT_CHARACTER_SCALE);
+    setEditDisplayPlayerSprite(isPlayerSpriteVisibleForBook(activeBook));
     setIsCharModalOpen(true);
   };
 
@@ -605,6 +697,21 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
       }
 
       await assetRepository.saveCharacter(baseChar);
+
+      if (
+        charModalMode === 'edit' &&
+        activeBook &&
+        isModalCharPlayer &&
+        editDisplayPlayerSprite !== isPlayerSpriteVisibleForBook(activeBook)
+      ) {
+        const updatedBook = setPlayerSpriteVisibilityForBook(activeBook, editDisplayPlayerSprite);
+        if (onBookUpdated) {
+          await onBookUpdated(updatedBook);
+        } else {
+          await assetRepository.saveBook(updatedBook);
+        }
+      }
+
       await onRefresh();
       setSelectedCharId(cleanId);
       setIsCharModalOpen(false);
@@ -1035,8 +1142,70 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
     await onBookUpdated?.(varRes.book);
     await onRefresh();
     setStatusMessage(
-      `Activated Age ${age} appearance "${variantId}" for ${activeChar.name} in "${activeBook.title}".`
+      outfitId === ''
+        ? `Returned ${activeChar.name} to their default outfit in "${activeBook.title}".`
+        : outfitId
+        ? `Temporarily equipped outfit "${outfitId}" for ${activeChar.name} in "${activeBook.title}".`
+        : `Activated Age ${age} appearance "${variantId}" for ${activeChar.name} in "${activeBook.title}".`
     );
+  };
+
+  const handleSetDefaultOutfit = async (
+    age: number,
+    variantId: string | undefined,
+    outfitId: string | null
+  ) => {
+    if (!activeChar) return;
+    await setDefaultOutfitForCharacterAppearance(activeChar.id, {
+      age,
+      variantId,
+      outfitId,
+    });
+    await onRefresh();
+    setStatusMessage(
+      outfitId
+        ? `Set "${outfitId}" as the default outfit for ${activeChar.name} (Age ${age}).`
+        : `Restored base appearance as the default outfit for ${activeChar.name} (Age ${age}).`
+    );
+  };
+
+  const handleSaveOutfitMetadata = async () => {
+    if (!activeChar || !editingOutfit) return;
+    const parsedTags = editingOutfit.contextTagsText
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    await updateCharacterOutfitMetadata(activeChar.id, {
+      age: editingOutfit.age,
+      variantId: editingOutfit.variantId,
+      outfitId: editingOutfit.outfitId,
+      name: editingOutfit.name,
+      description: editingOutfit.description,
+      category: editingOutfit.category,
+      contextTags: parsedTags,
+    });
+    setEditingOutfit(null);
+    await onRefresh();
+    setStatusMessage(`Updated outfit "${editingOutfit.name}".`);
+  };
+
+  const handleDeleteOutfit = async (
+    age: number,
+    variantId: string | undefined,
+    outfitId: string,
+    outfitName: string
+  ) => {
+    if (!activeChar) return;
+    await deleteCharacterOutfit(activeChar.id, { age, variantId, outfitId });
+    if (activeBook) {
+      const state = getBookCharacterAgeState(activeBook, activeChar, books);
+      if (state.activeOutfitId === outfitId) {
+        const res = await selectBookCharacterAppearance(activeBook, activeChar, { outfitId: '' });
+        await onBookUpdated?.(res.book);
+      }
+    }
+    await onRefresh();
+    setStatusMessage(`Removed outfit "${outfitName}" from Age ${age}.`);
   };
 
   const handleSetDefaultVariant = async (age: number, variantId: string) => {
@@ -1429,10 +1598,13 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
               const displayedOutfits =
                 activeVariant?.outfits || activeAgeEntry?.outfits || undefined;
 
+              const overviewOutfitReq = shouldIgnoreLegacyStaleOutfit(activeChar, activeBook, undefined, books)
+                ? DEFAULT_OUTFIT_SENTINEL
+                : bookState.activeOutfitId;
               const overviewResolution = resolveCharacterSpriteForStage(
                 activeChar,
                 undefined,
-                bookState.activeOutfitId,
+                overviewOutfitReq,
                 { book: activeBook, allBooks: books }
               );
               const overviewPortraitUrl = overviewResolution.imageBlobId
@@ -1643,6 +1815,75 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {/* Player-only Visibility Section (purely visual per-book setting) */}
+                  {isSelectedCharPlayer && (
+                    <div
+                      data-testid="player-visibility-section"
+                      className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                        <div>
+                          <h4 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                            {displayPlayerSprite ? (
+                              <Eye className="w-4 h-4 text-amber-400" />
+                            ) : (
+                              <EyeOff className="w-4 h-4 text-slate-400" />
+                            )}
+                            Visibility
+                            {activeBook && (
+                              <span className="text-xs font-normal text-amber-300">
+                                · {activeBook.title}
+                              </span>
+                            )}
+                          </h4>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            Controls whether the player character sprite is rendered on stage in Normal Play and Focus Mode for this book.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-4 p-3 rounded-lg bg-slate-950/70 border border-slate-800/90">
+                        <div className="min-w-0 space-y-0.5">
+                          <label
+                            htmlFor="display-player-sprite-toggle"
+                            className="block text-xs font-medium text-slate-100 cursor-pointer"
+                          >
+                            Display player sprite
+                          </label>
+                          <p className="text-[11px] text-slate-400 leading-relaxed">
+                            {activeBook
+                              ? displayPlayerSprite
+                                ? 'The player sprite is visible on stage during story play.'
+                                : 'The player sprite is hidden in Normal Play and Focus Mode with no empty slot. Protagonist identity, dialogue, speaker attribution, voice, Story Memory, and interactions remain active.'
+                              : 'Select an active book to configure per-book player sprite visibility.'}
+                          </p>
+                        </div>
+
+                        <button
+                          id="display-player-sprite-toggle"
+                          data-testid="toggle-display-player-sprite"
+                          type="button"
+                          role="switch"
+                          aria-checked={displayPlayerSprite}
+                          aria-label="Display player sprite"
+                          disabled={!activeBook}
+                          onClick={() => void handleToggleDisplayPlayerSprite(!displayPlayerSprite)}
+                          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-amber-400/60 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                            displayPlayerSprite
+                              ? 'bg-amber-500 border-amber-400'
+                              : 'bg-slate-800 border-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                              displayPlayerSprite ? 'translate-x-5' : 'translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* SECTION B: Age-Specific Appearances */}
                   <div className="p-5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-4">
@@ -2415,73 +2656,282 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                     )}
 
                     {/* Age- & Appearance-Specific Outfits */}
-                    {typeof selectedViewAge === 'number' && activeAgeEntry && (
-                      <div className="pt-4 border-t border-slate-800 space-y-2.5">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5 tabular-nums">
-                            <Shirt className="w-3.5 h-3.5" />
-                            Age {activeAgeEntry.age} Outfits (
-                            {displayedOutfits ? Object.keys(displayedOutfits).length : 0})
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setAppearanceModalState({
-                                char: activeChar,
-                                targetAge: activeAgeEntry.age,
-                                variantId: activeVariant?.id,
-                                outfitMode: true,
-                              })
-                            }
-                            className="text-xs text-indigo-300 hover:text-indigo-200 flex items-center gap-1 cursor-pointer"
-                          >
-                            <Plus className="w-3 h-3" />
-                            Add Outfit
-                          </button>
-                        </div>
-                        {displayedOutfits && Object.keys(displayedOutfits).length > 0 && (
-                          <div className="flex flex-wrap gap-2">
-                            {(Object.values(displayedOutfits) as AgeOutfitAsset[]).map((outfit) => {
-                              const isOutfitActive =
-                                bookState.activeOutfitId === outfit.id &&
-                                bookState.currentAppearanceAge === activeAgeEntry.age;
-                              return (
-                                <div
-                                  key={outfit.id}
-                                  className={`px-3 py-1.5 rounded-lg border text-xs flex items-center gap-2.5 ${
-                                    isOutfitActive
-                                      ? 'bg-indigo-950/60 border-indigo-500 text-indigo-200'
-                                      : 'bg-slate-950 border-slate-800 text-slate-300'
-                                  }`}
+                    {typeof selectedViewAge === 'number' && activeAgeEntry && (() => {
+                      const outfitCatalog = getCharacterOutfitCatalog(activeChar, activeBook, books);
+                      const viewDefaultOutfitId =
+                        activeVariant?.defaultOutfitId || activeAgeEntry.defaultOutfitId;
+                      const ignoreLegacyStale = shouldIgnoreLegacyStaleOutfit(
+                        activeChar,
+                        activeBook,
+                        undefined,
+                        books
+                      );
+                      return (
+                        <div className="pt-4 border-t border-slate-800 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-semibold text-indigo-300 flex items-center gap-1.5 tabular-nums">
+                                <Shirt className="w-3.5 h-3.5" />
+                                Age {activeAgeEntry.age} Outfits (
+                                {displayedOutfits ? Object.keys(displayedOutfits).length : 0})
+                              </span>
+                              <span className="text-[11px] text-slate-400">
+                                Default: <strong className="text-slate-200">{viewDefaultOutfitId ? (displayedOutfits?.[viewDefaultOutfitId]?.name || viewDefaultOutfitId) : 'Base Appearance'}</strong>
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-3">
+                              {viewDefaultOutfitId && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSetDefaultOutfit(
+                                      activeAgeEntry.age,
+                                      activeVariant?.id,
+                                      null
+                                    )
+                                  }
+                                  className="text-[11px] text-slate-300 hover:text-amber-300 underline cursor-pointer"
                                 >
-                                  <span className="font-medium text-indigo-200">
-                                    {outfit.name}
-                                  </span>
-                                  <span className="text-slate-400 font-mono text-[11px] tabular-nums">
-                                    ({Object.keys(outfit.expressions).length} expr)
-                                  </span>
-                                  {activeBook && activeVariant && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        handleSelectAppearanceForActiveBook(
-                                          activeAgeEntry.age,
-                                          activeVariant.id,
-                                          isOutfitActive ? '' : outfit.id
-                                        )
-                                      }
-                                      className="text-[11px] underline text-amber-300 cursor-pointer"
-                                    >
-                                      {isOutfitActive ? 'Reset Default Outfit' : 'Equip in Book'}
-                                    </button>
-                                  )}
-                                </div>
-                              );
-                            })}
+                                  Use Base Appearance as Default
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setAppearanceModalState({
+                                    char: activeChar,
+                                    targetAge: activeAgeEntry.age,
+                                    variantId: activeVariant?.id,
+                                    outfitMode: true,
+                                  })
+                                }
+                                className="text-xs text-indigo-300 hover:text-indigo-200 flex items-center gap-1 cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                                Add Outfit
+                              </button>
+                            </div>
                           </div>
-                        )}
-                      </div>
-                    )}
+
+                          {displayedOutfits && Object.keys(displayedOutfits).length > 0 ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                              {(Object.values(displayedOutfits) as AgeOutfitAsset[]).map((outfit) => {
+                                const inferred = inferOutfitCategoryAndTags(outfit);
+                                const isOutfitDefault =
+                                  viewDefaultOutfitId === outfit.id ||
+                                  (!viewDefaultOutfitId && Boolean(outfit.isDefault));
+                                const isOutfitWornInBook =
+                                  !ignoreLegacyStale &&
+                                  bookState.activeOutfitId === outfit.id &&
+                                  bookState.currentAppearanceAge === activeAgeEntry.age;
+                                const isEditingThis =
+                                  editingOutfit?.outfitId === outfit.id &&
+                                  editingOutfit?.age === activeAgeEntry.age;
+
+                                return (
+                                  <div
+                                    key={outfit.id}
+                                    className={`p-3 rounded-lg border text-xs space-y-2 ${
+                                      isOutfitWornInBook
+                                        ? 'bg-indigo-950/50 border-indigo-500/80 text-indigo-100'
+                                        : isOutfitDefault
+                                        ? 'bg-amber-950/20 border-amber-500/50 text-slate-200'
+                                        : 'bg-slate-950 border-slate-800 text-slate-300'
+                                    }`}
+                                  >
+                                    {isEditingThis && editingOutfit ? (
+                                      <div className="space-y-2">
+                                        <input
+                                          type="text"
+                                          value={editingOutfit.name}
+                                          onChange={(e) =>
+                                            setEditingOutfit({ ...editingOutfit, name: e.target.value })
+                                          }
+                                          className="w-full px-2 py-1 bg-slate-900 border border-slate-700 rounded text-xs text-slate-100"
+                                          placeholder="Outfit name"
+                                        />
+                                        <div className="grid grid-cols-2 gap-1.5">
+                                          <select
+                                            value={editingOutfit.category}
+                                            onChange={(e) =>
+                                              setEditingOutfit({
+                                                ...editingOutfit,
+                                                category: e.target.value as OutfitCategory,
+                                              })
+                                            }
+                                            className="px-2 py-1 bg-slate-900 border border-slate-700 rounded text-[11px] text-slate-100"
+                                          >
+                                            {OUTFIT_CATEGORIES.map((cat) => (
+                                              <option key={cat} value={cat}>
+                                                {OUTFIT_CATEGORY_LABELS[cat]}
+                                              </option>
+                                            ))}
+                                          </select>
+                                          <input
+                                            type="text"
+                                            value={editingOutfit.contextTagsText}
+                                            onChange={(e) =>
+                                              setEditingOutfit({
+                                                ...editingOutfit,
+                                                contextTagsText: e.target.value,
+                                              })
+                                            }
+                                            placeholder="Tags (comma-separated)"
+                                            className="px-2 py-1 bg-slate-900 border border-slate-700 rounded text-[11px] text-slate-100"
+                                          />
+                                        </div>
+                                        <div className="flex items-center justify-end gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() => setEditingOutfit(null)}
+                                            className="px-2 py-1 text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                                          >
+                                            Cancel
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={handleSaveOutfitMetadata}
+                                            className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-[11px] font-medium cursor-pointer"
+                                          >
+                                            Save
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <>
+                                        <div className="flex items-start justify-between gap-2">
+                                          <div className="min-w-0">
+                                            <div className="flex items-center gap-2 flex-wrap">
+                                              <span className="font-semibold text-indigo-200 truncate">
+                                                {outfit.name}
+                                              </span>
+                                              {isOutfitDefault && (
+                                                <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                                                  · Default
+                                                </span>
+                                              )}
+                                              {isOutfitWornInBook && (
+                                                <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                                                  · Wearing in Book
+                                                </span>
+                                              )}
+                                            </div>
+                                            <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                                              {OUTFIT_CATEGORY_LABELS[inferred.category]} ·{' '}
+                                              {Object.keys(outfit.expressions || {}).length} expr
+                                              {inferred.contextTags.length > 0
+                                                ? ` · ${inferred.contextTags.join(', ')}`
+                                                : ''}
+                                            </p>
+                                          </div>
+                                          <div className="flex items-center gap-1 shrink-0">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setEditingOutfit({
+                                                  age: activeAgeEntry.age,
+                                                  variantId: activeVariant?.id,
+                                                  outfitId: outfit.id,
+                                                  name: outfit.name,
+                                                  category: outfit.category || inferred.category,
+                                                  contextTagsText: (
+                                                    outfit.contextTags || inferred.contextTags
+                                                  ).join(', '),
+                                                  description: outfit.description || '',
+                                                })
+                                              }
+                                              className="p-1 text-slate-400 hover:text-indigo-300 rounded hover:bg-slate-800 cursor-pointer"
+                                              title="Edit outfit category & context tags"
+                                              aria-label={`Edit ${outfit.name}`}
+                                            >
+                                              <Edit3 className="w-3 h-3" />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleDeleteOutfit(
+                                                  activeAgeEntry.age,
+                                                  activeVariant?.id,
+                                                  outfit.id,
+                                                  outfit.name
+                                                )
+                                              }
+                                              className="p-1 text-slate-400 hover:text-red-400 rounded hover:bg-red-950/30 cursor-pointer"
+                                              title="Delete outfit"
+                                              aria-label={`Delete ${outfit.name}`}
+                                            >
+                                              <Trash2 className="w-3 h-3" />
+                                            </button>
+                                          </div>
+                                        </div>
+
+                                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px]">
+                                          {!isOutfitDefault && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleSetDefaultOutfit(
+                                                  activeAgeEntry.age,
+                                                  activeVariant?.id,
+                                                  outfit.id
+                                                )
+                                              }
+                                              className="text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                                            >
+                                              Set Default
+                                            </button>
+                                          )}
+                                          {activeBook && activeVariant && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleSelectAppearanceForActiveBook(
+                                                  activeAgeEntry.age,
+                                                  activeVariant.id,
+                                                  isOutfitWornInBook ? '' : outfit.id
+                                                )
+                                              }
+                                              className="text-emerald-300 hover:text-emerald-200 underline cursor-pointer"
+                                            >
+                                              {isOutfitWornInBook
+                                                ? 'Return to Default'
+                                                : 'Wear in Book'}
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setAppearanceModalState({
+                                                char: activeChar,
+                                                targetAge: activeAgeEntry.age,
+                                                variantId: activeVariant?.id,
+                                                outfitMode: true,
+                                                outfitId: outfit.id,
+                                                outfitName: outfit.name,
+                                                outfitCategory: outfit.category || inferred.category,
+                                                outfitContextTags:
+                                                  outfit.contextTags || inferred.contextTags,
+                                              })
+                                            }
+                                            className="text-indigo-300 hover:text-indigo-200 underline cursor-pointer"
+                                          >
+                                            + Expr
+                                          </button>
+                                        </div>
+                                      </>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-slate-500">
+                              No extra contextual outfits added for Age {activeAgeEntry.age} yet. Base expressions serve as the default appearance.
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Archived Appearance History */}
                     {(activeChar.appearanceHistory?.length || 0) > 0 && (
@@ -2568,26 +3018,32 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                     </div>
 
                     {(() => {
+                      const effectivePreviewOutfitReq =
+                        previewOutfitId ||
+                        (shouldIgnoreLegacyStaleOutfit(activeChar, activeBook, undefined, books)
+                          ? DEFAULT_OUTFIT_SENTINEL
+                          : bookState.activeOutfitId);
                       const resolvedPreview = resolveCharacterSpriteForStage(
                         activeChar,
                         previewExpression,
-                        bookState.activeOutfitId,
+                        effectivePreviewOutfitReq,
                         { book: activeBook, allBooks: books }
                       );
+                      const resolvedPreviewOutfitId = resolvedPreview.outfitUsed;
                       const previewUrl =
                         resolvedPreview.status === 'resolved' && resolvedPreview.expressionUsed
                           ? (resolvedPreview.imageBlobId &&
                               blobUrlsById[resolvedPreview.imageBlobId]) ||
                             (resolvedPreview.displayAppearanceAge !== null &&
                               resolvedPreview.displayAppearanceVariantId &&
-                              bookState.activeOutfitId &&
+                              resolvedPreviewOutfitId &&
                               spriteUrls[
-                                `${activeChar?.id}_age_${resolvedPreview.displayAppearanceAge}_var_${resolvedPreview.displayAppearanceVariantId}_outfit_${bookState.activeOutfitId}_${resolvedPreview.expressionUsed}`
+                                `${activeChar?.id}_age_${resolvedPreview.displayAppearanceAge}_var_${resolvedPreview.displayAppearanceVariantId}_outfit_${resolvedPreviewOutfitId}_${resolvedPreview.expressionUsed}`
                               ]) ||
                             (resolvedPreview.displayAppearanceAge !== null &&
-                              bookState.activeOutfitId &&
+                              resolvedPreviewOutfitId &&
                               spriteUrls[
-                                `${activeChar?.id}_age_${resolvedPreview.displayAppearanceAge}_outfit_${bookState.activeOutfitId}_${resolvedPreview.expressionUsed}`
+                                `${activeChar?.id}_age_${resolvedPreview.displayAppearanceAge}_outfit_${resolvedPreviewOutfitId}_${resolvedPreview.expressionUsed}`
                               ]) ||
                             (resolvedPreview.displayAppearanceAge !== null &&
                               resolvedPreview.displayAppearanceVariantId &&
@@ -2683,32 +3139,59 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                             </div>
                           </div>
 
-                          <div className="md:col-span-4 space-y-2">
-                            <span className="block text-xs font-medium text-slate-300">
-                              Test Active Age Expressions
-                            </span>
-                            {quickExprList.length > 0 ? (
-                              <div className="flex flex-wrap gap-1.5">
-                                {quickExprList.map((slug) => (
-                                  <button
-                                    key={slug}
-                                    type="button"
-                                    onClick={() => setPreviewExpression(slug)}
-                                    className={`px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer border ${
-                                      previewExpression === slug
-                                        ? 'bg-amber-500 text-slate-950 border-amber-400 font-semibold'
-                                        : 'bg-slate-950 hover:bg-slate-800 text-slate-300 border-slate-800'
-                                    }`}
-                                  >
-                                    {slug}
-                                  </button>
-                                ))}
+                          <div className="md:col-span-4 space-y-3">
+                            {resolvedPreview.availableOutfitsForActiveAge.length > 0 && (
+                              <div className="space-y-1">
+                                <label className="block text-xs font-medium text-slate-300">
+                                  Preview Outfit
+                                </label>
+                                <select
+                                  value={previewOutfitId}
+                                  onChange={(e) => setPreviewOutfitId(e.target.value)}
+                                  aria-label="Preview Outfit"
+                                  className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-200"
+                                >
+                                  <option value="">
+                                    Auto ({activeBook ? 'Book State / Default' : 'Default'})
+                                  </option>
+                                  <option value={DEFAULT_OUTFIT_SENTINEL}>
+                                    Designated Default Outfit
+                                  </option>
+                                  {resolvedPreview.availableOutfitsForActiveAge.map((o) => (
+                                    <option key={o.id} value={o.id}>
+                                      {o.name}
+                                    </option>
+                                  ))}
+                                </select>
                               </div>
-                            ) : (
-                              <p className="text-[11px] text-slate-500">
-                                No resolved expressions for the active book&apos;s age yet.
-                              </p>
                             )}
+                            <div className="space-y-2">
+                              <span className="block text-xs font-medium text-slate-300">
+                                Test Active Age Expressions
+                              </span>
+                              {quickExprList.length > 0 ? (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {quickExprList.map((slug) => (
+                                    <button
+                                      key={slug}
+                                      type="button"
+                                      onClick={() => setPreviewExpression(slug)}
+                                      className={`px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer border ${
+                                        previewExpression === slug
+                                          ? 'bg-amber-500 text-slate-950 border-amber-400 font-semibold'
+                                          : 'bg-slate-950 hover:bg-slate-800 text-slate-300 border-slate-800'
+                                      }`}
+                                    >
+                                      {slug}
+                                    </button>
+                                  ))}
+                                </div>
+                              ) : (
+                                <p className="text-[11px] text-slate-500">
+                                  No resolved expressions for the active book&apos;s age yet.
+                                </p>
+                              )}
+                            </div>
                           </div>
                         </div>
                       );
@@ -2976,6 +3459,62 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                   />
                 </div>
               </div>
+
+              {isModalCharPlayer && (
+                <div
+                  data-testid="modal-player-visibility-section"
+                  className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                      {editDisplayPlayerSprite ? (
+                        <Eye className="w-3.5 h-3.5 text-amber-400" />
+                      ) : (
+                        <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                      )}
+                      Visibility
+                    </span>
+                    {activeBook && (
+                      <span className="text-[10px] text-slate-400 truncate max-w-[180px]">
+                        {activeBook.title}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <label
+                        htmlFor="modal-display-player-sprite-toggle"
+                        className="block text-xs font-medium text-slate-300 cursor-pointer"
+                      >
+                        Display player sprite
+                      </label>
+                      <p className="text-[10px] text-slate-400">
+                        Purely visual — hides the player sprite in Normal Play &amp; Focus Mode while keeping identity, voice, memory, and interactions intact.
+                      </p>
+                    </div>
+                    <button
+                      id="modal-display-player-sprite-toggle"
+                      type="button"
+                      role="switch"
+                      aria-checked={editDisplayPlayerSprite}
+                      aria-label="Display player sprite"
+                      disabled={!activeBook}
+                      onClick={() => setEditDisplayPlayerSprite((prev) => !prev)}
+                      className={`relative inline-flex h-5 w-10 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        editDisplayPlayerSprite
+                          ? 'bg-amber-500 border-amber-400'
+                          : 'bg-slate-800 border-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                          editDisplayPlayerSprite ? 'translate-x-5' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="pt-3 border-t border-slate-800 flex items-center justify-end gap-2">
                 <button
@@ -3367,6 +3906,10 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
           initialTargetAge={appearanceModalState.targetAge}
           initialVariantId={appearanceModalState.variantId}
           initialOutfitMode={appearanceModalState.outfitMode}
+          initialOutfitId={appearanceModalState.outfitId}
+          initialOutfitName={appearanceModalState.outfitName}
+          initialOutfitCategory={appearanceModalState.outfitCategory}
+          initialOutfitContextTags={appearanceModalState.outfitContextTags}
           onBookUpdated={onBookUpdated}
           onSaved={async (updatedChar, updatedBook) => {
             if (updatedBook) {

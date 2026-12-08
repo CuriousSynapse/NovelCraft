@@ -696,9 +696,11 @@ async function runTests() {
   );
 
   assert(
-    missingDestTurn.backgroundId === 'astronomy_tower' &&
-      missingDestTurn.locationName === 'Astronomy Tower',
-    'Test 7 keeps destination astronomy_tower instead of falling back to Hogwarts Library or Corridor'
+    missingDestTurn.backgroundId === 'hogwarts_library' &&
+      missingDestTurn.locationDecision?.detectionStatus === 'unmatched_destination' &&
+      missingDestTurn.authoritativeLocation?.unmatchedDestination?.locationId === 'astronomy_tower' &&
+      missingDestTurn.authoritativeLocation?.unmatchedDestination?.locationName === 'Astronomy Tower',
+    'Test 7 preserves current background safely and marks Astronomy Tower as unmatched_destination instead of selecting an unrelated image'
   );
   const missingDetection = detectMissingAssetsForTurn(
     missingDestTurn,

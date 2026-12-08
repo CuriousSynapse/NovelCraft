@@ -8,15 +8,27 @@ export type CharacterPosition = 'left' | 'center' | 'right' | 'custom';
 
 export type LightingMood = 'day' | 'night' | 'sunset' | 'dim' | 'dungeon';
 
+export type SceneEnvironmentType = 'indoor' | 'outdoor' | 'unknown';
+
 export type AssetInitializationStatus = 'initialized' | 'pending' | 'placeholder';
+
+export interface StoryPlayVisualSettings {
+  showInGameClock: boolean;
+  dynamicOutdoorLightingEnabled: boolean;
+  outdoorLightingIntensity: number; // 0.5 to 1.5 multiplier (default 1.0)
+}
 
 export interface BackgroundAsset {
   id: string; // Unique slug identifier e.g. "bedroom_night"
   name: string; // Human-readable name e.g. "Slytherin Dorms - Midnight"
   aliases?: string[]; // Alternative names matched cleanly e.g. ["King's Cross", "Platform 9 3/4"]
+  category?: string; // Organizational category e.g. "Hogwarts – Dormitories" or user-defined
+  physicalLocation?: string; // Canonical physical place shared across visual variants e.g. "Dormitory Bedroom"
+  visualVariant?: string; // Time of day, lighting, or visual variant e.g. "Day", "Midnight", "Morning"
   blobId: string; // IndexedDB blob reference
   description?: string;
   tags: string[]; // e.g. ["interior", "night", "hogwarts"]
+  environment?: SceneEnvironmentType; // Explicit indoor/outdoor metadata (unknown/undefined -> no outdoor tint)
   scaleMode: ScaleMode;
   focalPoint: { x: number; y: number }; // 0 to 100 percentage
   zoom: number; // 0.5 to 2.0
@@ -48,12 +60,25 @@ export type AgePendingResolutionStatus =
   | 'keep_previous'
   | 'decide_later';
 
+export type OutfitCategory =
+  | 'school_uniform'
+  | 'quidditch_uniform'
+  | 'casual'
+  | 'formal'
+  | 'sleepwear'
+  | 'sports_training'
+  | 'custom';
+
 export interface AgeOutfitAsset {
   id: string;
   name: string;
   description?: string;
+  category?: OutfitCategory;
+  contextTags?: string[];
+  isDefault?: boolean;
   expressions: Record<string, CharacterExpression>;
   defaultExpression: string;
+  createdAt?: number;
   updatedAt: number;
 }
 
@@ -64,6 +89,7 @@ export interface AgeAppearanceVariant {
   expressions: Record<string, CharacterExpression>;
   defaultExpression: string;
   outfits?: Record<string, AgeOutfitAsset>;
+  defaultOutfitId?: string;
   activeOutfitId?: string;
   createdAt: number;
   updatedAt: number;
@@ -76,6 +102,7 @@ export interface AgeAppearanceEntry {
   expressions: Record<string, CharacterExpression>;
   defaultExpression: string;
   outfits?: Record<string, AgeOutfitAsset>;
+  defaultOutfitId?: string;
   activeOutfitId?: string;
   defaultVariantId?: string; // Which appearance variant is default for this age
   variants?: Record<string, AgeAppearanceVariant>; // Support multiple appearances per age
@@ -92,12 +119,30 @@ export interface BookDetectedAgeSuggestion {
   detectedAt: number;
 }
 
+export type BookOutfitSelectionSource =
+  | 'default'
+  | 'contextual'
+  | 'ai_validated'
+  | 'manual_override';
+
+export interface BookCharacterOutfitState {
+  activeOutfitId?: string; // undefined => default base appearance
+  category?: OutfitCategory;
+  contextReason?: string;
+  activityKey?: string;
+  location?: string;
+  source: BookOutfitSelectionSource;
+  sourceTurnId?: string;
+  updatedAt: number;
+}
+
 export interface BookCharacterAgeState {
   characterId: string;
   currentAge?: number;
   ageStatus?: BookCharacterAgeStatus;
   activeAppearanceId?: string; // Variant ID within currentAge's AgeAppearanceEntry
   activeOutfitId?: string; // Book-specific outfit selection for active age appearance
+  outfitState?: BookCharacterOutfitState; // Structured contextual outfit provenance per book
   currentAppearanceAge?: number; // Age represented by displayed sprite in this book
   pendingAppearanceAge?: number;
   pendingAppearanceStatus?: AgePendingResolutionStatus;
@@ -133,7 +178,196 @@ export interface StoryTimelineConfig {
   currentYearLabel?: string; // e.g. "Year 2"
   currentStoryYear?: number;
   currentStoryDate?: string; // Optional YYYY-MM-DD or readable date for birthday checks
+  currentTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
   appliedEvents: StoryTimelineEvent[];
+}
+
+export type BookWeekday =
+  | 'Monday'
+  | 'Tuesday'
+  | 'Wednesday'
+  | 'Thursday'
+  | 'Friday'
+  | 'Saturday'
+  | 'Sunday';
+
+export type TimeEngineStatus = 'confirmed' | 'inferred' | 'uncertain';
+
+export type TimelineTransitionSource =
+  | 'application'
+  | 'user'
+  | 'migration'
+  | 'ai_proposal_validated';
+
+export type TimelineTransitionDecision = 'accepted' | 'rejected' | 'uncertain' | 'no_op';
+
+export interface TimelineTransitionRecord {
+  id: string;
+  timestamp: number;
+  previousDate?: string;
+  previousTime?: string;
+  previousTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  newDate?: string;
+  newTime?: string;
+  newTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  reason: string;
+  source: TimelineTransitionSource;
+  status: TimelineTransitionDecision;
+  sourceTurnId?: string;
+  note?: string;
+}
+
+export interface BookTimeEngineState {
+  bookId: string;
+  currentDate?: string; // Canonical ISO YYYY-MM-DD (e.g. "1995-09-02")
+  currentTime?: string; // 24-hour HH:mm (e.g. "09:15")
+  timeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  currentWeekday?: BookWeekday; // Deterministically derived from currentDate
+  currentLocation?: string;
+  timelineStatus: TimeEngineStatus;
+  lastConfirmedUpdate?: {
+    currentDate?: string;
+    currentTime?: string;
+    timeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+    timestamp: number;
+    sourceTurnId?: string;
+  };
+  lastUpdatedBy: TimelineTransitionSource;
+  sourceTurnId?: string;
+  timelineHistory: TimelineTransitionRecord[];
+  migrationVersion?: number;
+  preMigrationTimelineBackup?: {
+    capturedAt: number;
+    storyTimeline?: StoryTimelineConfig;
+  };
+}
+
+export type TimetableRecurrence = 'weekly' | 'biweekly' | 'one_off';
+
+export interface WeeklyTimetableEntry {
+  id: string;
+  subject: string;
+  weekday: BookWeekday;
+  startTime: string; // HH:mm 24-hour
+  endTime: string; // HH:mm 24-hour
+  classroom?: string;
+  buildingOrLocation?: string;
+  teacher?: string;
+  houses: string[]; // e.g. ["Slytherin"] or ["Slytherin", "Gryffindor"] or ["All"]
+  yearGroups: number[]; // e.g. [1], [2], [1, 2]
+  recurrence: TimetableRecurrence;
+  specificDate?: string; // Canonical YYYY-MM-DD for one_off classes/events
+  description?: string;
+  isActive: boolean;
+  needsConfirmation?: boolean;
+  source?: 'manual' | 'imported' | 'migrated';
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export type ScheduleExceptionType = 'cancelled' | 'rescheduled' | 'special_event';
+
+export interface ScheduleExceptionRecord {
+  id: string;
+  lessonId?: string;
+  subject?: string;
+  date: string; // Canonical YYYY-MM-DD
+  type: ScheduleExceptionType;
+  newStartTime?: string;
+  newEndTime?: string;
+  newClassroom?: string;
+  newTeacher?: string;
+  newLocation?: string;
+  reason?: string;
+  affectedHouses?: string[];
+  affectedYears?: number[];
+  createdAt: number;
+}
+
+export interface BookScheduleConfig {
+  protagonistHouse?: string;
+  protagonistYear?: number;
+  includeSunday?: boolean;
+  lessons: WeeklyTimetableEntry[];
+  exceptions: ScheduleExceptionRecord[];
+  needsConfirmation?: boolean;
+  updatedAt: number;
+}
+
+export type EventLedgerStatus =
+  | 'scheduled'
+  | 'upcoming'
+  | 'in_progress'
+  | 'attended'
+  | 'missed'
+  | 'cancelled'
+  | 'rescheduled'
+  | 'unknown';
+
+export interface EventLedgerEntry {
+  id: string;
+  bookId: string;
+  eventType:
+    | 'class_attendance'
+    | 'milestone'
+    | 'schedule_exception'
+    | 'encounter'
+    | 'special_event'
+    | 'event';
+  subjectOrActivity: string;
+  activityKey?: string;
+  occurrenceDate?: string; // Canonical YYYY-MM-DD or readable date
+  startTime?: string; // HH:mm
+  endTime?: string; // HH:mm
+  timeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  location?: string;
+  participants: string[];
+  witnesses: string[];
+  sourceTurnIds: string[];
+  temporalConfidence: TemporalConfidence;
+  status: EventLedgerStatus;
+  timetableLessonId?: string;
+  occurrenceNumber?: number;
+  notes?: string;
+  needsReview?: boolean;
+  manualOverride?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TurnTimeProposal {
+  action?:
+    | 'none'
+    | 'advance_minutes'
+    | 'advance_hours'
+    | 'advance_days'
+    | 'set_time_of_day'
+    | 'set_time'
+    | 'set_period'
+    | 'explicit_date'
+    | 'ambiguous'
+    | 'uncertain';
+  minutesDelta?: number;
+  hoursDelta?: number;
+  daysDelta?: number;
+  targetTime?: string;
+  targetTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  targetDate?: string;
+  narrativeCue?: string;
+  confidence?: 'confirmed' | 'explicit' | 'inferred' | 'uncertain' | 'vague';
+}
+
+export interface TurnScheduleProposal {
+  type: 'attended' | 'missed' | 'cancelled' | 'rescheduled' | 'special_event';
+  subject: string;
+  date?: string;
+  startTime?: string;
+  endTime?: string;
+  newStartTime?: string;
+  newEndTime?: string;
+  location?: string;
+  participants?: string[];
+  reason?: string;
 }
 
 export interface CharacterStagingConfig {
@@ -238,6 +472,7 @@ export interface SceneConfig {
   // Only explicitly overridden properties are stored here; all others inherit from global default.
   characterOverrides?: Record<string, Partial<CharacterStagingConfig>>;
   lighting?: LightingMood;
+  environment?: SceneEnvironmentType; // Optional scene-level indoor/outdoor override
   dialogue?: {
     speaker: string;
     text: string;
@@ -282,8 +517,18 @@ export type SceneTransitionReason =
   | 'within_same_location'
   | 'dialogue_mention'
   | 'memory_recall'
+  | 'in_transit'
+  | 'uncertain'
+  | 'unmatched_destination'
+  | 'variant_change'
   | 'manual_override'
   | 'scene_continuity';
+
+export type LocationDetectionStatus =
+  | 'no_change'
+  | 'transition_detected'
+  | 'uncertain'
+  | 'unmatched_destination';
 
 export interface SceneTransitionUpdate {
   transition: boolean;
@@ -293,6 +538,171 @@ export interface SceneTransitionUpdate {
   sceneDescription?: string;
   reason?: SceneTransitionReason;
   arrivalSegmentIndex?: number;
+}
+
+export interface ExplicitLocationTransitionTarget {
+  destinationName: string;
+  destinationId?: string;
+  backgroundId?: string;
+  sceneId?: string;
+  description?: string;
+  isInitialized: boolean;
+  source: 'scene' | 'background' | 'recent' | 'custom';
+}
+
+export type BeatCharacterPresenceSource =
+  | 'ai_beat'
+  | 'dialogue_speaker'
+  | 'narrative_action'
+  | 'carried_same_location'
+  | 'accompanying_traveler';
+
+export interface BeatSceneCharacterState extends SceneCharacterPlacement {
+  emotion?: string;
+  presenceSource: BeatCharacterPresenceSource;
+  actionCue?: string;
+}
+
+export interface BeatSceneState {
+  beatId: string;
+  segmentIndex: number;
+  locationId: string;
+  locationName?: string;
+  locationDescription?: string;
+  sceneId?: string;
+  didTransition: boolean;
+  transitionReason?: SceneTransitionReason;
+  previousLocationId?: string;
+  previousLocationName?: string;
+  presentCharacters: BeatSceneCharacterState[];
+  enteringCharacterIds: string[];
+  leavingCharacterIds: string[];
+  mentionedOnlyCharacterIds: string[];
+  activeInteractionId: string | null;
+}
+
+export type AuthoritativeLocationSource =
+  | 'initialization'
+  | 'automatic_transition'
+  | 'manual_override';
+
+export interface LocationTransitionDecisionRecord {
+  timestamp: number;
+  aiProposedLocationId?: string;
+  aiProposedLocationName?: string;
+  aiProposedTransition: boolean;
+  aiProposedReason?: string;
+  acceptedLocationId: string;
+  acceptedLocationName: string;
+  accepted: boolean;
+  didTransition: boolean;
+  journeyPending?: boolean;
+  pendingDestinationName?: string;
+  detectionStatus?: LocationDetectionStatus;
+  detectedDestinationId?: string;
+  detectedDestinationName?: string;
+  detectedDestinationDescription?: string;
+  physicalLocationName?: string;
+  physicalLocationKey?: string;
+  selectedBackgroundId?: string;
+  selectedVisualVariant?: string;
+  backgroundMatched?: boolean;
+  unmatchedDestination?: boolean;
+  blockedByManualOverride?: boolean;
+  locationSource: AuthoritativeLocationSource;
+  overrideActive: boolean;
+  decisionReason: string;
+}
+
+export interface BookAuthoritativeLocationState {
+  locationId: string;
+  locationName: string;
+  physicalLocationName?: string;
+  physicalLocationKey?: string;
+  backgroundId?: string;
+  visualVariant?: string;
+  category?: string;
+  locationDescription?: string;
+  sceneId?: string;
+  source: AuthoritativeLocationSource;
+  overrideActive: boolean;
+  version: number;
+  updatedAt: number;
+  lastConfirmedTransition?: {
+    fromLocationId?: string;
+    fromLocationName?: string;
+    toLocationId: string;
+    toLocationName: string;
+    backgroundId?: string;
+    visualVariant?: string;
+    source: AuthoritativeLocationSource;
+    reason: string;
+    timestamp: number;
+    turnId?: string;
+  };
+  pendingJourney?: {
+    destinationId?: string;
+    destinationName: string;
+    startedAt: number;
+  } | null;
+  unmatchedDestination?: {
+    locationId: string;
+    locationName: string;
+    locationDescription?: string;
+    detectedAt: number;
+    reason?: string;
+  } | null;
+  lastDecision?: LocationTransitionDecisionRecord;
+}
+
+export interface SceneSyncDiagnostics {
+  beatId: string;
+  segmentIndex: number;
+  totalSegments: number;
+  locationId: string;
+  locationName: string;
+  authoritativeLocationId?: string;
+  authoritativeLocationName?: string;
+  locationSource?: AuthoritativeLocationSource;
+  overrideActive?: boolean;
+  lastConfirmedTransition?: BookAuthoritativeLocationState['lastConfirmedTransition'];
+  aiProposedLocationId?: string;
+  aiProposedLocationName?: string;
+  acceptedLocationId?: string;
+  acceptedLocationName?: string;
+  transitionDecisionReason?: string;
+  journeyPending?: boolean;
+  pendingDestinationName?: string;
+  expectedBackgroundId: string;
+  expectedBackgroundName: string;
+  expectedBackgroundResolved: boolean;
+  renderedBackgroundId: string | null;
+  renderedBackgroundStatus: 'image' | 'full_scene_interaction' | 'fallback_placeholder' | 'loading';
+  backgroundMatch: boolean;
+  expectedCharacters: Array<{
+    characterId: string;
+    characterName: string;
+    expression: string;
+    position: CharacterPosition;
+    x?: number;
+    isSpeaking: boolean;
+  }>;
+  renderedCharacters: Array<{
+    characterId: string;
+    characterName: string;
+    expression: string;
+    x: number;
+    y: number;
+    isSpeaking: boolean;
+    spriteStatus: 'resolved' | 'silhouette' | 'interaction_replaced';
+  }>;
+  charactersMatch: boolean;
+  enteringCharacterIds: string[];
+  leavingCharacterIds: string[];
+  mentionedOnlyCharacterIds: string[];
+  activeInteractionId: string | null;
+  activeInteractionType: InteractionAssetType | null;
+  skippedOrFailedUpdates: string[];
 }
 
 export interface StoryBeatSegment {
@@ -310,6 +720,20 @@ export interface StoryBeatSegment {
   locationName?: string;
   locationDescription?: string;
   sceneUpdate?: SceneTransitionUpdate;
+  locationDecision?: LocationTransitionDecisionRecord;
+  characters?: Array<
+    SceneCharacterPlacement & {
+      emotion?: string;
+      presenceSource?: BeatCharacterPresenceSource;
+      actionCue?: string;
+    }
+  >;
+  enteringCharacterIds?: string[];
+  leavingCharacterIds?: string[];
+  beatSceneState?: BeatSceneState;
+  interactionUpdate?: TurnInteractionProposal;
+  activeInteraction?: ActiveInteractionState | null;
+  interactionDecision?: TurnInteractionDecisionRecord;
 }
 
 export interface StoryTurn {
@@ -320,6 +744,10 @@ export interface StoryTurn {
   locationDescription?: string;
   sceneUpdate?: SceneTransitionUpdate;
   manualLocationOverride?: boolean;
+  locationSource?: AuthoritativeLocationSource;
+  locationVersion?: number;
+  locationDecision?: LocationTransitionDecisionRecord;
+  authoritativeLocation?: BookAuthoritativeLocationState;
   characters: {
     characterId: string;
     characterName?: string;
@@ -355,6 +783,189 @@ export interface StoryTurn {
   providerResponseId?: string;
   // Structured continuity updates extracted from this beat
   memoryUpdates?: TurnMemoryUpdatePayload;
+  // Optional AI-proposed time/schedule transitions (validated & committed by app only)
+  timeProposal?: TurnTimeProposal;
+  scheduleProposals?: TurnScheduleProposal[];
+  // Optional AI-proposed outfit updates and application-validated outfit decisions
+  outfitUpdates?: TurnOutfitProposal[];
+  outfitDecisions?: TurnOutfitDecisionRecord[];
+  // Optional AI-proposed interaction update and validated active interaction lifecycle state
+  interactionUpdate?: TurnInteractionProposal;
+  activeInteraction?: ActiveInteractionState | null;
+  interactionDecision?: TurnInteractionDecisionRecord;
+  beatSceneState?: BeatSceneState;
+}
+
+export type InteractionAssetType = 'character_sprite' | 'full_scene';
+
+export type InteractionLifecycleAction = 'start' | 'continue' | 'end' | 'none';
+
+export interface InteractionPositioning {
+  x?: number; // Canvas horizontal percentage (0..100, default 50)
+  y?: number; // Canvas vertical percentage (0..100, default 56)
+  scale?: number; // Uniform scale multiplier (0.4..1.8, default 1.0)
+  flipped?: boolean;
+  scaleMode?: ScaleMode; // Optional for Type B full_scene ('cover' | 'contain' | 'fill')
+}
+
+export interface InteractionAsset {
+  id: string;
+  name: string;
+  type: InteractionAssetType;
+  blobId: string;
+  description: string;
+  location?: string; // Optional setting / location metadata (e.g. "Common Room", "Great Hall")
+  participantIds: string[]; // 2+ stable character IDs (supports canonical 'protagonist' or CharacterAsset.id)
+  triggerTags: string[]; // Optional keywords / contextual conditions
+  positioning?: InteractionPositioning;
+  enabled: boolean;
+  mimeType?: string;
+  fileSize?: number;
+  width?: number;
+  height?: number;
+  bookId?: string;
+  isShared?: boolean;
+  environment?: SceneEnvironmentType;
+  receiveEnvironmentalLighting?: boolean; // Only applies outdoor time-of-day lighting if true AND environment === 'outdoor'
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SerializedInteractionAssetExport extends Omit<InteractionAsset, 'blobId'> {
+  base64Data: string;
+}
+
+export interface InteractionPreviousSceneSnapshot {
+  sceneId?: string;
+  backgroundId: string;
+  locationName?: string;
+  locationDescription?: string;
+  lighting?: LightingMood;
+  characters: SceneCharacterPlacement[];
+}
+
+export interface ActiveInteractionState {
+  interactionId: string;
+  interactionName: string;
+  interactionType: InteractionAssetType;
+  participantIds: string[];
+  lifecycleState: 'active';
+  startedAtTurnId?: string;
+  startedAt?: number;
+  lastContinuedTurnId?: string;
+  reason?: string;
+  source?: 'automatic' | 'ai_redetect' | 'manual_override';
+  previousSceneState?: InteractionPreviousSceneSnapshot;
+}
+
+export interface ManualInteractionOverrideState {
+  bookId: string;
+  storyId?: string;
+  mode: 'asset' | 'none';
+  interactionId?: string;
+  interactionName?: string;
+  interactionType?: InteractionAssetType;
+  participantIds?: string[];
+  sceneKey: string;
+  sceneId?: string;
+  backgroundId?: string;
+  locationName?: string;
+  previousSceneState?: InteractionPreviousSceneSnapshot;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+}
+
+export interface TurnInteractionProposal {
+  action: InteractionLifecycleAction;
+  interactionId?: string;
+  participantIds?: string[];
+  activeParticipantIds?: string[];
+  mentionedOnlyCharacterIds?: string[];
+  observerCharacterIds?: string[];
+  sceneInterpretation?: string;
+  locationAssessment?: string;
+  confidence?: 'high' | 'medium' | 'low';
+  startSegmentIndex?: number;
+  endSegmentIndex?: number;
+  reason?: string;
+}
+
+export interface InteractionCandidateDiagnostic {
+  interactionId: string;
+  interactionName: string;
+  interactionType: InteractionAssetType;
+  description: string;
+  location?: string;
+  assetParticipantIds: string[];
+  score: number;
+  accepted: boolean;
+  rejectionReason?: string;
+  evidence: string[];
+  participantMatchOk: boolean;
+  timingMatchOk: boolean;
+  locationMatchOk?: boolean;
+}
+
+export interface TurnInteractionDecisionRecord {
+  action: InteractionLifecycleAction;
+  interactionId?: string;
+  interactionName?: string;
+  interactionType?: InteractionAssetType;
+  participantIds?: string[];
+  source:
+    | 'ai_validated'
+    | 'ai_redetect'
+    | 'manual_override'
+    | 'manual_suppressed'
+    | 'contextual'
+    | 'lifecycle_continue'
+    | 'lifecycle_end'
+    | 'none';
+  reason: string;
+  aiProposedAction?: string;
+  aiProposedInteractionId?: string;
+  aiProposalAccepted?: boolean;
+  aiProposalRejectionReason?: string;
+  aiSceneInterpretation?: string;
+  aiConfidence?: 'high' | 'medium' | 'low';
+  aiDirectionConsidered?: string;
+  currentSceneLocation?: string;
+  currentBeatText?: string;
+  detectedAction?: string;
+  detectedParticipantIds?: string[];
+  passiveParticipantIds?: string[];
+  mentionedCharacterIds?: string[];
+  matchedAssetDescription?: string;
+  matchScore?: number;
+  matchingEvidence?: string[];
+  candidateEvaluations?: InteractionCandidateDiagnostic[];
+  activationSucceeded?: boolean;
+  overrideActive?: boolean;
+  overrideMode?: 'asset' | 'none';
+  overrideReleaseCondition?: string;
+}
+
+export interface TurnOutfitProposal {
+  characterId: string;
+  characterName?: string;
+  outfitId: string; // 'default' | '__default_base__' | named outfit id
+  reason?: string;
+}
+
+export interface TurnOutfitDecisionRecord {
+  characterId: string;
+  characterName?: string;
+  previousOutfitId?: string;
+  resolvedOutfitId?: string; // undefined => base default appearance
+  resolvedOutfitName: string;
+  category?: OutfitCategory;
+  source: BookOutfitSelectionSource;
+  reason: string;
+  activityKey?: string;
+  aiProposedOutfitId?: string;
+  aiProposalAccepted?: boolean;
+  aiProposalRejectionReason?: string;
 }
 
 export type MemoryConfidenceStatus = 'confirmed' | 'inferred' | 'needs_review';
@@ -387,6 +998,11 @@ export interface StoryAgreementMemory {
   chronologicalOrder?: number;
   sourceTurnIndex?: number;
   extractedFromLegacy?: boolean;
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  occurredAt?: MemoryTemporalRecord;
+  recordedAt?: number;
+  temporalConfidence?: TemporalConfidence;
   needsReview?: boolean;
   manualOverride?: boolean;
   createdAt: number;
@@ -416,23 +1032,78 @@ export interface StoryFactMemory {
   chronologicalOrder?: number;
   sourceTurnIndex?: number;
   extractedFromLegacy?: boolean;
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  occurredAt?: MemoryTemporalRecord;
+  recordedAt?: number;
+  temporalConfidence?: TemporalConfidence;
   needsReview?: boolean;
   manualOverride?: boolean;
   createdAt: number;
   updatedAt: number;
 }
 
-export type StoryEventCategory = 'event' | 'consequence' | 'conflict' | 'unresolved_task';
+export type StoryEventCategory =
+  | 'event'
+  | 'consequence'
+  | 'conflict'
+  | 'unresolved_task'
+  | 'class_attendance'
+  | 'milestone';
+
+export type ChronologicalEventSubType =
+  | 'first_day'
+  | 'class_attendance'
+  | 'milestone'
+  | 'encounter'
+  | 'location_transition'
+  | 'task'
+  | 'event';
+
+export type TemporalConfidence = 'confirmed' | 'inferred' | 'unknown';
+export type EventTemporalStatus = 'historical' | 'ongoing' | 'recurring' | 'current';
+
+export interface MemoryTemporalRecord {
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  schoolDayLabel?: string;
+  temporalConfidence: TemporalConfidence;
+  note?: string;
+}
+
+export interface MemoryRecallRecord {
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  turnId?: string;
+  recalledBy?: string;
+  recordedAt: number;
+  note?: string;
+}
 
 export interface StoryEventMemory {
   id: string;
+  occurrenceId?: string;
   category: StoryEventCategory;
+  chronologicalEventType?: ChronologicalEventSubType;
   summary: string;
   consequences?: string[];
   participants: string[];
   witnessedBy: string[];
   resolved: boolean;
   resolutionNote?: string;
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  schoolDayLabel?: string;
+  location?: string;
+  chapterLabel?: string;
+  activityKey?: string;
+  subjectName?: string;
+  occurrenceNumber?: number;
+  occurredAt?: MemoryTemporalRecord;
+  recordedAt?: number;
+  recalledAt?: MemoryRecallRecord[];
+  temporalConfidence?: TemporalConfidence;
+  temporalStatus?: EventTemporalStatus;
   sourceTurnIds: string[];
   sourceMessageIds: string[];
   confidence?: MemoryConfidenceStatus;
@@ -456,6 +1127,13 @@ export interface CharacterKnowledgeItem {
   sourceCharacter?: string;
   turnId?: string;
   sourceMessageIds?: string[];
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  occurredAt?: MemoryTemporalRecord;
+  recordedAt?: number;
+  recalledAt?: MemoryRecallRecord[];
+  temporalConfidence?: TemporalConfidence;
+  temporalStatus?: EventTemporalStatus;
   confidence?: MemoryConfidenceStatus;
   evidenceQuote?: string;
   chronologicalOrder?: number;
@@ -491,6 +1169,11 @@ export interface RelationshipDevelopmentMemory {
   type: RelationshipDevelopmentType;
   summary: string;
   impact?: string;
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  occurredAt?: MemoryTemporalRecord;
+  recordedAt?: number;
+  temporalConfidence?: TemporalConfidence;
   sourceTurnIds: string[];
   sourceMessageIds: string[];
   confidence?: MemoryConfidenceStatus;
@@ -514,6 +1197,9 @@ export interface TurnMemoryAgreementUpdateInput {
   consequences?: string;
   status: MemoryAgreementStatus;
   reason?: string;
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  temporalConfidence?: TemporalConfidence;
   confidence?: MemoryConfidenceStatus;
   evidenceQuote?: string;
 }
@@ -526,18 +1212,34 @@ export interface TurnMemoryFactUpdateInput {
   knownBy?: string[];
   unawareCharacters?: string[];
   doNotRequestion?: boolean;
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  temporalConfidence?: TemporalConfidence;
   confidence?: MemoryConfidenceStatus;
   evidenceQuote?: string;
 }
 
 export interface TurnMemoryEventUpdateInput {
   category?: StoryEventCategory;
+  chronologicalEventType?: ChronologicalEventSubType;
   summary: string;
   consequences?: string[];
   participants?: string[];
   witnessedBy?: string[];
   resolved?: boolean;
   resolutionNote?: string;
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  schoolDayLabel?: string;
+  location?: string;
+  chapterLabel?: string;
+  activityKey?: string;
+  subjectName?: string;
+  occurrenceNumber?: number;
+  temporalConfidence?: TemporalConfidence;
+  temporalStatus?: EventTemporalStatus;
+  isRecallOnly?: boolean;
+  recalledBy?: string;
   confidence?: MemoryConfidenceStatus;
   evidenceQuote?: string;
 }
@@ -574,7 +1276,15 @@ export interface TurnMemoryUpdatePayload {
 export interface StoryLocationTransitionEntry {
   location: string;
   locationId?: string;
+  physicalLocation?: string;
+  backgroundId?: string;
+  visualVariant?: string;
   previousLocation?: string;
+  source?: 'automatic' | 'manual' | 'initialization';
+  cause?: string;
+  inBookDate?: string;
+  inBookTime?: string;
+  timeOfDay?: string;
   turnId: string;
   timestamp: number;
 }
@@ -595,13 +1305,60 @@ export interface HistoricalMemoryBackfillState {
   lastError?: string;
 }
 
+export interface StoryTimelineSnapshot {
+  currentYearLabel?: string;
+  currentStoryYear?: number;
+  currentStoryDate?: string;
+  currentTime?: string;
+  weekday?: string;
+  currentTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  timelineStatus?: TimeEngineStatus;
+  schoolDayNumber?: number;
+  schoolDayLabel?: string;
+  chapterLabel?: string;
+  firstDayCompleted?: boolean;
+  source?: string;
+  sourceTurnId?: string;
+  updatedAt: number;
+}
+
+export interface CompletedActivityOccurrenceRecord {
+  occurrenceId: string;
+  occurrenceNumber: number;
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  temporalConfidence: TemporalConfidence;
+  location?: string;
+  participants?: string[];
+  sourceTurnIds: string[];
+  summary?: string;
+}
+
+export interface CompletedStoryActivityRecord {
+  activityKey: string;
+  displayName: string;
+  category: 'class' | 'milestone' | 'event';
+  occurrenceCount: number;
+  firstTurnId?: string;
+  lastTurnId?: string;
+  firstDate?: string;
+  lastDate?: string;
+  participants: string[];
+  occurrences?: CompletedActivityOccurrenceRecord[];
+}
+
 export interface StoryMemoryState {
   version: number;
+  chronologyVersion?: number;
+  temporalVersion?: number;
   lastProcessedMessageId?: string;
   lastProcessedTurnId?: string;
   updatedAt: number;
   currentLocation?: string;
   currentLocationId?: string;
+  timelineSnapshot?: StoryTimelineSnapshot;
+  completedActivities?: Record<string, CompletedStoryActivityRecord>;
+  eventLedger?: EventLedgerEntry[];
   locationHistory?: StoryLocationTransitionEntry[];
   agreements: StoryAgreementMemory[];
   facts: StoryFactMemory[];
@@ -668,6 +1425,8 @@ export interface CanonEntityEntry {
   sourceReferences: CanonSourceReference[];
   verificationStatus: CanonVerificationStatus;
   isCustomOrEdited?: boolean;
+  importBatchId?: string;
+  importSourceLabel?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -682,6 +1441,55 @@ export interface CanonCollection {
   isBuiltInSeed?: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface CanonImportValidationResult {
+  ok: boolean;
+  format?: 'json' | 'line_notes';
+  batchId?: string;
+  sourceLabel: string;
+  entries: CanonEntityEntry[];
+  errors: string[];
+  error?: string;
+  requiresConfirmation: boolean;
+  totalLinesChecked: number;
+}
+
+export interface CanonImportBatchSummary {
+  batchKey: string;
+  collectionId: string;
+  collectionName: string;
+  createdAt: number;
+  sourceLabel: string;
+  entryCount: number;
+  preExistingCount: number;
+  plainTextPlaceholderCount: number;
+  looksLikePlainTextMisparse: boolean;
+  entryIds: string[];
+  sampleEntries: Array<{
+    id: string;
+    canonicalName: string;
+    category: CanonEntityCategory;
+    description: string;
+    hasAttributes: boolean;
+  }>;
+  allEntriesPreview: Array<{
+    id: string;
+    canonicalName: string;
+    category: CanonEntityCategory;
+    description: string;
+  }>;
+}
+
+export interface CanonImportRollbackBackup {
+  backupId: string;
+  createdAt: number;
+  collectionId: string;
+  collectionName: string;
+  batchKey: string;
+  sourceLabel: string;
+  deletedCount: number;
+  deletedEntries: CanonEntityEntry[];
 }
 
 export type CanonAdherenceMode = 'strict_canon' | 'flexible_canon' | 'disabled';
@@ -753,8 +1561,12 @@ export interface SerializedAgeOutfitAsset {
   id: string;
   name: string;
   description?: string;
+  category?: OutfitCategory;
+  contextTags?: string[];
+  isDefault?: boolean;
   expressions: Record<string, SerializedCharacterExpression>;
   defaultExpression: string;
+  createdAt?: number;
   updatedAt: number;
 }
 
@@ -765,6 +1577,7 @@ export interface SerializedAgeAppearanceVariant {
   expressions: Record<string, SerializedCharacterExpression>;
   defaultExpression: string;
   outfits?: Record<string, SerializedAgeOutfitAsset>;
+  defaultOutfitId?: string;
   activeOutfitId?: string;
   createdAt: number;
   updatedAt: number;
@@ -777,6 +1590,7 @@ export interface SerializedAgeAppearanceEntry {
   expressions: Record<string, SerializedCharacterExpression>;
   defaultExpression: string;
   outfits?: Record<string, SerializedAgeOutfitAsset>;
+  defaultOutfitId?: string;
   activeOutfitId?: string;
   defaultVariantId?: string;
   variants?: Record<string, SerializedAgeAppearanceVariant>;
@@ -892,6 +1706,10 @@ export interface StoryContinuationPoint {
   locationDescription?: string;
   sceneUpdate?: SceneTransitionUpdate;
   manualLocationOverride?: boolean;
+  locationSource?: AuthoritativeLocationSource;
+  locationVersion?: number;
+  locationDecision?: LocationTransitionDecisionRecord;
+  authoritativeLocation?: BookAuthoritativeLocationState;
   characters: {
     characterId: string;
     characterName?: string;
@@ -906,6 +1724,9 @@ export interface StoryContinuationPoint {
     isSpeaking?: boolean;
   }[];
   choices?: StoryChoice[];
+  activeInteraction?: ActiveInteractionState | null;
+  interactionDecision?: TurnInteractionDecisionRecord;
+  beatSceneState?: BeatSceneState;
   turnId?: string;
   lastRequestId?: string;
   lastPlayerActionId?: string;
@@ -948,6 +1769,8 @@ export interface PromptSizeBreakdown {
   aiDirectionChars?: number;
   storyMemoryChars?: number;
   canonKnowledgeChars?: number;
+  continuityContextChars?: number;
+  interactionAssetsChars?: number;
   totalPromptChars: number;
 }
 
@@ -1002,6 +1825,53 @@ export interface LiveGenerationTelemetry {
   timeToFirstChunkMs?: number;
   chunkTimings?: ChunkTimingMetrics;
   statusNote?: string;
+}
+
+export interface RetrievedMemoryDiagnosticItem {
+  id: string;
+  kind: 'agreement' | 'fact' | 'event' | 'relationship';
+  summary: string;
+  confidence: MemoryConfidenceStatus;
+  sourceTurnIds: string[];
+  inBookDate?: string;
+  inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
+  location?: string;
+  occurredAtLabel?: string;
+  recordedAt?: number;
+  recalledAtLabels?: string[];
+  temporalConfidence?: TemporalConfidence;
+  temporalStatus?: EventTemporalStatus;
+  retrievalScope?: 'historical' | 'current' | 'ongoing' | 'recurring';
+  occurrenceDates?: Array<{
+    occurrenceId: string;
+    occurrenceNumber: number;
+    dateLabel: string;
+    timeOfDay?: string;
+    temporalConfidence: TemporalConfidence;
+    sourceTurnIds: string[];
+    location?: string;
+  }>;
+}
+
+export interface OmittedMemoryDiagnosticItem {
+  id: string;
+  kind: 'agreement' | 'fact' | 'event' | 'relationship';
+  summary: string;
+  reason: string;
+  sourceTurnIds: string[];
+}
+
+export interface DialogueSuggestionContextDiagnostic {
+  protagonistName?: string;
+  house?: string;
+  bloodStatus?: string;
+  yearLabel?: string;
+  personalitySummary?: string;
+  location?: string;
+  participants?: string[];
+  knownRelationshipsCount?: number;
+  settledFactsCount?: number;
+  activeAgreementsCount?: number;
 }
 
 export interface AiRequestDiagnostics {
@@ -1063,15 +1933,81 @@ export interface AiRequestDiagnostics {
   memorySectionChars?: number;
   memorySummaryPreview?: string;
   memoryUpdatesAppliedCount?: number;
+  retrievedMemoryItems?: RetrievedMemoryDiagnosticItem[];
+  omittedMemories?: OmittedMemoryDiagnosticItem[];
+  omittedMemoriesCount?: number;
+  continuityTimelineSnapshot?: StoryTimelineSnapshot;
+  dialogueSuggestionContext?: DialogueSuggestionContextDiagnostic;
+  continuityValidation?: {
+    passed: boolean;
+    issues: string[];
+    regenerated: boolean;
+  };
+  repetitionGuard?: {
+    detected: boolean;
+    regenerated: boolean;
+    attempts: number;
+    initialSimilarityScore: number;
+    resolvedSimilarityScore: number;
+    blocked?: boolean;
+    reason?: string;
+  };
+  canonicalPlayerActionKind?: 'choice' | 'continue_scene' | 'manual_input' | 'location_transition';
+  timeAndScheduleDiagnostics?: TimeAndScheduleDiagnostics;
+  continuityContextChars?: number;
   retrievedCanonCount?: number;
   canonEntitiesRetrieved?: string[];
   canonSectionChars?: number;
   canonContradictionsDetected?: number;
   canonAutoCorrectedCount?: number;
   canonAuOverridesAppliedCount?: number;
+  activeInteractionId?: string;
+  interactionDecision?: TurnInteractionDecisionRecord;
   failureCategory?: AiFailureCategory;
   failureState?: AiFailureState;
   errorDetails?: string; // Safe, key-redacted error explanation
+}
+
+export interface TimeAndScheduleDiagnostics {
+  authoritativeClock: {
+    currentDate?: string;
+    displayDate?: string;
+    currentWeekday?: string;
+    currentTime?: string;
+    timeOfDay?: string;
+    currentLocation?: string;
+    timelineStatus: TimeEngineStatus;
+    lastUpdatedBy?: string;
+    sourceTurnId?: string;
+  };
+  scheduleSummary: {
+    protagonistHouse?: string;
+    protagonistYear?: number;
+    currentLessonLabel?: string;
+    nextLessonTodayLabel?: string;
+    nextChronologicalLessonLabel?: string;
+    minutesUntilNextLesson?: number;
+    todaysRemainingCount: number;
+    tomorrowsCount: number;
+    otherCharacterScheduleNotice?: string;
+  };
+  eventLedgerSummary: {
+    totalEntries: number;
+    attendedCount: number;
+    missedCount: number;
+    cancelledCount: number;
+    recentEntries: Array<{
+      id: string;
+      subjectOrActivity: string;
+      status: EventLedgerStatus;
+      occurrenceDate?: string;
+      startTime?: string;
+      temporalConfidence: TemporalConfidence;
+      sourceTurnIds: string[];
+    }>;
+  };
+  aiRequestTemporalContext: string;
+  timelineChanges: TimelineTransitionRecord[];
 }
 
 export interface GenerationFailureInfo {
@@ -1088,6 +2024,8 @@ export interface GenerationFailureInfo {
 export interface PendingAssetsRegistry {
   scenes: PendingSceneAsset[];
   characters: PendingCharacterAsset[];
+  dismissedSceneIds?: string[];
+  dismissedCharacterIds?: string[];
 }
 
 export interface ImportedStoryRecord {
@@ -1176,6 +2114,7 @@ export type BookInitializationState =
 
 export interface PlayerCharacterProfile {
   name: string;
+  characterId?: string;
   creationMethod?: 'random' | 'manual' | 'text_file';
   attributes: Record<string, string>;
   rawProfileText?: string;
@@ -1231,11 +2170,27 @@ export interface AiDirectionPreset {
   instruction: string;
 }
 
-export interface AiDirectionConfig {
-  scope: AiDirectionScope;
+export interface TemporaryAiDirectionState {
   selectedPresetIds: string[];
   customInstruction: string;
   updatedAt?: number;
+}
+
+export interface PersistentAiDirectionState {
+  enabled: boolean;
+  selectedPresetIds: string[];
+  customInstruction: string;
+  updatedAt?: number;
+}
+
+export interface AiDirectionConfig {
+  persistent: PersistentAiDirectionState;
+  temporary: TemporaryAiDirectionState;
+  updatedAt?: number;
+  // Optional legacy flat fields kept solely for non-destructive backward-compatible migration
+  scope?: AiDirectionScope;
+  selectedPresetIds?: string[];
+  customInstruction?: string;
 }
 
 export interface BookRecord {
@@ -1265,6 +2220,7 @@ export interface BookRecord {
   characterIds: string[];
   backgroundIds?: string[];
   sceneIds?: string[];
+  interactionIds?: string[];
   lastEditedSceneId?: string;
 
   // Global per-character staging defaults stored per book (used in all scenes without overrides)
@@ -1287,17 +2243,68 @@ export interface BookRecord {
   // Independent AI & narrative configuration
   aiConfiguration?: AiProviderConfig;
   narrativeSettings?: NarrativeSettings;
-  // Persistent per-book AI Direction preference (ONLY saved when scope === 'until_disabled')
+  // Persistent per-book AI Direction preference ('Until disabled' mode only; temporary instructions are never stored here)
   aiDirection?: AiDirectionConfig;
 
   // Optional Story Timeline configuration for age-based character progression
   storyTimeline?: StoryTimelineConfig;
+
+  // Authoritative Time Engine clock & Schedule Engine weekly timetable (per book)
+  timeEngine?: BookTimeEngineState;
+  scheduleConfig?: BookScheduleConfig;
 
   // Book-specific character age & appearance resolution states (strictly isolated per book)
   characterAgeStates?: Record<string, BookCharacterAgeState>;
 
   // Book-specific canon knowledge enforcement & AU override settings
   canonSettings?: BookCanonConfig;
+
+  // Book-specific Personal Diary font & page settings
+  diarySettings?: BookDiarySettings;
+
+  // Persistent book-scoped authoritative physical location & override state
+  authoritativeLocation?: BookAuthoritativeLocationState;
+
+  // Book-scoped purely visual preference: whether to display the player (protagonist) sprite on stage (defaults to true)
+  displayPlayerSprite?: boolean;
+}
+
+export type CustomFontFormat = 'ttf' | 'otf' | 'woff2';
+
+export interface CustomFontAsset {
+  id: string;
+  familyName: string; // CSS FontFace family identifier
+  displayName: string; // Human-readable font name
+  fileName: string;
+  format: CustomFontFormat;
+  mimeType: string;
+  blobId: string; // Persistent IndexedDB blob ID
+  sha256: string; // Content hash for deduplication
+  sizeBytes: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SerializedCustomFontExport extends Omit<CustomFontAsset, 'blobId'> {
+  base64Data: string;
+}
+
+export interface BookDiarySettings {
+  selectedFontId?: string | null;
+  fontSizePx?: number;
+  lineHeight?: number;
+  backgroundBlobId?: string | null;
+  backgroundMimeType?: string;
+}
+
+export interface DiaryEntry {
+  id: string;
+  bookId: string;
+  title?: string;
+  content: string;
+  inBookDateTime?: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface BookExportPackage {
@@ -1309,6 +2316,10 @@ export interface BookExportPackage {
   scenes?: SceneConfig[];
   backgrounds?: (Omit<BackgroundAsset, 'blobId'> & { base64Data: string })[];
   characters?: SerializedCharacterExport[];
+  interactions?: SerializedInteractionAssetExport[];
+  diaryEntries?: DiaryEntry[];
+  customFonts?: SerializedCustomFontExport[];
+  diaryBackgroundBase64?: string;
 }
 
 export interface WorkspaceBackupCounts {
@@ -1318,9 +2329,12 @@ export interface WorkspaceBackupCounts {
   backgrounds: number;
   characters: number;
   scenes: number;
+  interactions?: number;
   blobs: number;
   settingsKeys: number;
   localStorageKeys: number;
+  diaryEntries?: number;
+  customFonts?: number;
 }
 
 export interface EncryptedWorkspaceCredentials {
@@ -1413,9 +2427,12 @@ export interface WorkspaceRestoreCategoryCounts {
   backgrounds: number;
   characters: number;
   scenes: number;
+  interactions?: number;
   blobs: number;
   settingsKeys: number;
   localStorageKeys: number;
+  diaryEntries?: number;
+  customFonts?: number;
 }
 
 export interface WorkspaceRestoreResult {

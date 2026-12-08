@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   BackgroundAsset,
   CharacterAsset,
+  InteractionAsset,
   SceneConfig,
   AiProviderConfig,
   ImportedStoryRecord,
@@ -17,12 +18,18 @@ import { BookLibrary } from './components/Library/BookLibrary';
 import { ManageSourcesModal } from './components/Library/ManageSourcesModal';
 import { AiSettingsModal } from './components/Settings/AiSettingsModal';
 import { StoryImportModal } from './components/StoryImport/StoryImportModal';
+import { PersonalDiaryView } from './components/Diary/PersonalDiaryView';
+import { TimelineScheduleWorkspace } from './components/Timeline/TimelineScheduleWorkspace';
 import { RefreshCw, AlertCircle, X } from 'lucide-react';
 import { ImportedSourceRecord } from './types/vn';
 import {
   filterBackgroundsForBook,
   filterCharactersForBook,
 } from './services/assetMatcher';
+import {
+  filterInteractionsForBook,
+  listAllInteractionAssets,
+} from './services/interactionAssetService';
 import { filterScenesForBook } from './services/scenePersistenceService';
 import {
   getCharacterGlobalDefaultStaging,
@@ -30,18 +37,23 @@ import {
   stagingConfigToPlacement,
 } from './services/characterStagingService';
 import { SourceManagerService } from './services/sourceManager';
+import { restoreAllCustomFonts } from './services/customFontService';
 import {
   exitFullscreenSafe,
   getActiveFullscreenElement,
   requestFullscreenSafe,
   resolveFocusShortcutAction,
 } from './services/focusModeUtils';
+import { ensureBookTimeEngineInitialized } from './services/timeEngineService';
+import { ensureBookScheduleInitialized } from './services/scheduleEngineService';
+import { ensureStoryMemoryInitialized } from './services/storyMemoryService';
 
 export default function App() {
   // Navigation: My Library is the default starting screen
-  const [activeView, setActiveView] = useState<'books' | 'play' | 'editor' | 'assets'>('books');
+  const [activeView, setActiveView] = useState<'books' | 'play' | 'editor' | 'assets' | 'diary' | 'timeline'>('books');
   const [backgrounds, setBackgrounds] = useState<BackgroundAsset[]>([]);
   const [characters, setCharacters] = useState<CharacterAsset[]>([]);
+  const [interactions, setInteractions] = useState<InteractionAsset[]>([]);
   const [savedScenes, setSavedScenes] = useState<SceneConfig[]>([]);
   const [currentSceneForPlay, setCurrentSceneForPlay] = useState<SceneConfig | null>(null);
   const [playSceneTrigger, setPlaySceneTrigger] = useState<number>(0);
@@ -164,6 +176,7 @@ export default function App() {
       const [
         bgs,
         chars,
+        allInteractions,
         scenes,
         aiSettings,
         estimate,
@@ -174,6 +187,7 @@ export default function App() {
       ] = await Promise.all([
         assetRepository.getBackgrounds(),
         assetRepository.getCharacters(),
+        listAllInteractionAssets(assetRepository),
         assetRepository.getScenes(),
         assetRepository.getAiSettings(),
         assetRepository.getStorageEstimate(),
@@ -185,6 +199,7 @@ export default function App() {
 
       setBackgrounds(bgs);
       setCharacters(chars);
+      setInteractions(allInteractions);
       setSavedScenes(scenes);
       setImportedStories(stories);
       setBooks(allBooks);
@@ -240,16 +255,45 @@ export default function App() {
       }
 
       const recovered = await SourceManagerService.recoverLinkedStoryBible(resolvedBook, resolvedStory);
-      const finalBook = recovered.book || resolvedBook;
-      const finalStory = recovered.story || resolvedStory;
+      let finalBook = recovered.book || resolvedBook;
+      let finalStory = recovered.story || resolvedStory;
+      let migratedBookChanged = Boolean(recovered.recovered);
+      let migratedStoryChanged = Boolean(recovered.recovered);
+
+      if (finalBook) {
+        const timeRes = ensureBookTimeEngineInitialized({ book: finalBook, story: finalStory });
+        const schedRes = ensureBookScheduleInitialized({ book: timeRes.book, story: finalStory });
+        if (timeRes.changed || schedRes.changed) {
+          finalBook = schedRes.book;
+          migratedBookChanged = true;
+          await assetRepository.saveBook(finalBook);
+        }
+      }
+
+      if (finalStory && finalBook) {
+        const memRes = ensureStoryMemoryInitialized(
+          finalStory,
+          {
+            characters: chars,
+            characterProfiles: finalStory.extractedCharacterProfiles,
+            detectedCharacters: finalStory.detectedCharacters,
+          },
+          finalBook
+        );
+        if (memRes.wasInitialized && memRes.story) {
+          finalStory = memRes.story;
+          migratedStoryChanged = true;
+          await assetRepository.saveImportedStory(finalStory);
+        }
+      }
 
       setActiveBook(finalBook);
       setActiveStory(finalStory);
-      if (finalBook && recovered.recovered) {
-        setBooks((prev) => prev.map((b) => (b.id === finalBook.id ? finalBook : b)));
+      if (finalBook && migratedBookChanged) {
+        setBooks((prev) => prev.map((b) => (b.id === finalBook!.id ? finalBook! : b)));
       }
-      if (finalStory && recovered.recovered) {
-        setImportedStories((prev) => prev.map((s) => (s.id === finalStory.id ? finalStory : s)));
+      if (finalStory && migratedStoryChanged) {
+        setImportedStories((prev) => prev.map((s) => (s.id === finalStory!.id ? finalStory! : s)));
       }
     } catch (err) {
       console.error('Failed to load data from IndexedDB:', err);
@@ -272,6 +316,9 @@ export default function App() {
 
         // 4. Safe idempotent migration for legacy character staging -> global defaults & sparse scene overrides
         await migrateLegacyStagingData();
+
+        // 5. Restore persisted user-uploaded diary fonts into document.fonts
+        await restoreAllCustomFonts(assetRepository);
 
         if (isMounted) {
           await reloadData();
@@ -321,8 +368,27 @@ export default function App() {
 
       // 3b. Recover any unlinked Story Bible stored in story text or imported_sources
       const recovered = await SourceManagerService.recoverLinkedStoryBible(targetBook, linkedStory);
-      const effectiveBook = recovered.book || targetBook;
-      const effectiveStory = recovered.story || linkedStory;
+      let effectiveBook = recovered.book || targetBook;
+      let effectiveStory = recovered.story || linkedStory;
+
+      // 3c. Idempotent non-destructive Time & Schedule & Event Ledger upgrade for selected book
+      const timeInit = ensureBookTimeEngineInitialized({ book: effectiveBook, story: effectiveStory });
+      const schedInit = ensureBookScheduleInitialized({ book: timeInit.book, story: effectiveStory });
+      effectiveBook = schedInit.book;
+
+      const memInit = ensureStoryMemoryInitialized(
+        effectiveStory,
+        {
+          characters,
+          characterProfiles: effectiveStory.extractedCharacterProfiles,
+          detectedCharacters: effectiveStory.detectedCharacters,
+        },
+        effectiveBook
+      );
+      if (memInit.wasInitialized && memInit.story) {
+        effectiveStory = memInit.story;
+        await assetRepository.saveImportedStory(effectiveStory);
+      }
 
       // 4. Update active references in storage and state
       await assetRepository.setActiveBookId(effectiveBook.id);
@@ -571,10 +637,12 @@ export default function App() {
     });
     await assetRepository.saveImportedStory(updated);
 
-    // Update active book timestamp safely using latest activeBook reference
+    // Update active book timestamp safely using latest persisted BookRecord reference
     if (activeBook && activeBook.activeStoryId === updated.id) {
+      const latestBook = (await assetRepository.getBook(activeBook.id)) || activeBook;
       const updatedBook: BookRecord = {
-        ...activeBook,
+        ...latestBook,
+        ...(updated.pendingAssets ? { pendingAssets: updated.pendingAssets } : {}),
         hasStoryBible: updated.hasStoryBible,
         ...(updated.storyBiblePolicy ? { storyBiblePolicy: updated.storyBiblePolicy } : {}),
         lastPlayedAt: Date.now(),
@@ -665,6 +733,11 @@ export default function App() {
     [savedScenes, activeBook]
   );
 
+  const bookScopedInteractions = React.useMemo(
+    () => filterInteractionsForBook(interactions, activeBook),
+    [interactions, activeBook]
+  );
+
   if (!isInitialized) {
     return (
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center text-slate-300 space-y-4">
@@ -743,6 +816,7 @@ export default function App() {
             characters={bookScopedCharacters}
             allLibraryBackgrounds={backgrounds}
             allLibraryCharacters={characters}
+            interactions={bookScopedInteractions}
             savedScenes={bookScopedScenes}
             initialScene={currentSceneForPlay}
             playSceneTrigger={playSceneTrigger}
@@ -763,9 +837,11 @@ export default function App() {
               setSceneForEditor(scene);
               setActiveView('editor');
             }}
+            onOpenDiary={() => setActiveView('diary')}
             isFocusMode={isFocusMode}
             onToggleFocusMode={toggleFocusMode}
             onExitFocusMode={exitFocusMode}
+            hasExternalModalOpen={isStoryImportOpen || isAiSettingsOpen || isManageSourcesOpen}
           />
         )}
 
@@ -792,6 +868,7 @@ export default function App() {
           <AssetManager
             backgrounds={backgrounds}
             characters={characters}
+            interactions={interactions}
             books={books}
             activeBook={activeBook}
             scenes={savedScenes}
@@ -799,6 +876,31 @@ export default function App() {
             onRefresh={reloadData}
             onBookUpdated={handleUpdateActiveBook}
             onSelectForScene={handleSelectBackgroundForScene}
+          />
+        )}
+
+        {/* Personal Diary */}
+        {activeView === 'diary' && (
+          <PersonalDiaryView
+            activeBook={activeBook}
+            activeStory={activeStory}
+            onBookUpdated={(updatedBook) => {
+              setActiveBook(updatedBook);
+              setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+            }}
+            onNavigateToBooks={() => setActiveView('books')}
+            onNavigateToPlay={() => setActiveView('play')}
+          />
+        )}
+
+        {/* Timeline & Schedule Engine */}
+        {activeView === 'timeline' && (
+          <TimelineScheduleWorkspace
+            activeBook={activeBook}
+            activeStory={activeStory}
+            onUpdateBook={handleUpdateActiveBook}
+            onNavigateToBooks={() => setActiveView('books')}
+            onNavigateToPlay={() => setActiveView('play')}
           />
         )}
       </main>

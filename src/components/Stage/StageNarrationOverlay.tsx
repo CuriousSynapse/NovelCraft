@@ -14,6 +14,7 @@ export interface StageNarrationOverlayProps {
   onNarrativeWheel?: (e: React.WheelEvent<HTMLDivElement>) => void;
   canScroll?: boolean;
   isAtBottom?: boolean;
+  audioControls?: React.ReactNode;
   testId?: string;
 }
 
@@ -41,6 +42,7 @@ export const StageNarrationOverlay: React.FC<StageNarrationOverlayProps> = ({
   onNarrativeWheel,
   canScroll = false,
   isAtBottom = true,
+  audioControls,
   testId = 'narrative-stage-overlay',
 }) => {
   return (
@@ -105,8 +107,14 @@ export const StageNarrationOverlay: React.FC<StageNarrationOverlayProps> = ({
           )}
         </div>
 
+        {audioControls && (
+          <div className="relative z-10 shrink-0 pt-2 flex items-center justify-center">
+            {audioControls}
+          </div>
+        )}
+
         {/* Quiet unboxed typographic cue */}
-        <div className="relative z-10 shrink-0 pt-2.5 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-[11px] text-slate-200/85 [text-shadow:0_1px_8px_rgba(2,6,23,0.95)]">
+        <div className="relative z-10 shrink-0 pt-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-[11px] text-slate-200/85 [text-shadow:0_1px_8px_rgba(2,6,23,0.95)]">
           {beatLabel && (
             <>
               <span className="font-medium text-slate-200/90 tabular-nums">{beatLabel}</span>

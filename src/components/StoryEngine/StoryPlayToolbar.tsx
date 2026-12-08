@@ -2,15 +2,23 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AiProviderConfig,
   BackgroundAsset,
+  BookAuthoritativeLocationState,
   BookCanonConfig,
   BookRecord,
   CanonCollection,
   ImportedStoryRecord,
   NarrativeMode,
+  StoryPlayVisualSettings,
   StoryTurn,
 } from '../../types/vn';
 import { prettifyAssetName } from '../../services/assetMatcher';
 import { isGenericLocationPlaceholder } from '../../services/sceneTransitionService';
+import { AutoPlaybackStatus } from '../../services/autoStoryPlaybackService';
+import {
+  blurAudioControlElement,
+  handleAudioControlMouseDown,
+  preventSpacebarAudioActivation,
+} from '../../services/storyPresentationState';
 import {
   Activity,
   AlertTriangle,
@@ -20,6 +28,8 @@ import {
   Calendar,
   Check,
   ChevronDown,
+  Clock,
+  Feather,
   FolderArchive,
   History,
   Layers,
@@ -27,9 +37,12 @@ import {
   MapPin,
   Maximize2,
   Pencil,
+  Play,
   ScrollText,
   Sliders,
   Sparkles,
+  Square,
+  Sun,
   Upload,
   User,
   Wrench,
@@ -50,6 +63,7 @@ export interface StoryPlayToolbarProps {
   currentBackground?: BackgroundAsset | null;
   effectiveBackgroundId: string;
   currentTurn: StoryTurn;
+  authoritativeLocation?: BookAuthoritativeLocationState | null;
   onOpenLocationModal: () => void;
   hasUsableBible: boolean;
   onOpenStoryBible: () => void;
@@ -71,12 +85,19 @@ export interface StoryPlayToolbarProps {
   onEditActiveScene: () => void;
   onOpenManageSources?: () => void;
   onOpenStoryImport: () => void;
+  onOpenDiary?: () => void;
   isContextInspectorOpen: boolean;
   onToggleContextInspector: () => void;
   isBacklogOpen: boolean;
   onToggleBacklog: () => void;
   historyCount: number;
   onSimulatePreset: (preset: string) => void;
+  visualSettings?: StoryPlayVisualSettings;
+  onUpdateVisualSettings?: (updates: Partial<StoryPlayVisualSettings>) => void;
+  isAutoPlaying?: boolean;
+  autoPlaybackStatus?: AutoPlaybackStatus;
+  onStartAutoPlay?: () => void;
+  onStopAutoPlay?: () => void;
 }
 
 const NARRATIVE_MODE_LABELS: Record<NarrativeMode, string> = {
@@ -100,6 +121,7 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
   currentBackground,
   effectiveBackgroundId,
   currentTurn,
+  authoritativeLocation,
   onOpenLocationModal,
   hasUsableBible,
   onOpenStoryBible,
@@ -117,12 +139,19 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
   onEditActiveScene,
   onOpenManageSources,
   onOpenStoryImport,
+  onOpenDiary,
   isContextInspectorOpen,
   onToggleContextInspector,
   isBacklogOpen,
   onToggleBacklog,
   historyCount,
   onSimulatePreset,
+  visualSettings,
+  onUpdateVisualSettings,
+  isAutoPlaying = false,
+  autoPlaybackStatus,
+  onStartAutoPlay,
+  onStopAutoPlay,
 }) => {
   const [isToolsOpen, setIsToolsOpen] = useState(false);
   const toolsContainerRef = useRef<HTMLDivElement>(null);
@@ -157,6 +186,7 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
     activeBook?.title || activeStory?.title || 'Unified Storyline';
 
   const resolvedLocationLabel =
+    authoritativeLocation?.physicalLocationName ||
     effectiveLocationName ||
     currentBackground?.name ||
     (effectiveBackgroundId && !isGenericLocationPlaceholder(effectiveBackgroundId)
@@ -167,6 +197,16 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
     !currentBackground &&
     Boolean(effectiveBackgroundId) &&
     !isGenericLocationPlaceholder(effectiveBackgroundId);
+
+  const isManualLocationOverride = Boolean(
+    authoritativeLocation?.overrideActive ?? currentTurn.manualLocationOverride
+  );
+  const unmatchedDest = authoritativeLocation?.unmatchedDestination || null;
+  const isUncertainOrInTransit = Boolean(
+    !unmatchedDest &&
+      (authoritativeLocation?.pendingJourney ||
+        authoritativeLocation?.lastDecision?.detectionStatus === 'uncertain')
+  );
 
   const providerLabel =
     aiConfig.provider === 'deepseek' ? 'DeepSeek API' : 'Gemini 4 Hydrogen';
@@ -291,7 +331,7 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
           </div>
         </div>
 
-        {/* Right Header Actions: Pending Assets Alert (when active) + Focus Mode */}
+        {/* Right Header Actions: Pending Assets Alert, Automatic Story Playback & Focus Mode */}
         <div className="flex items-center gap-2 shrink-0">
           {pendingCounts.total > 0 && (
             <button
@@ -307,6 +347,48 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
               <span className="tabular-nums sm:hidden">{pendingCounts.total}</span>
             </button>
           )}
+
+          {isAutoPlaying && onStopAutoPlay ? (
+            <button
+              type="button"
+              data-testid="toolbar-auto-playback-stop-btn"
+              data-audio-control="true"
+              onMouseDown={handleAudioControlMouseDown}
+              onKeyDown={preventSpacebarAudioActivation}
+              onKeyUp={preventSpacebarAudioActivation}
+              onClick={(e) => {
+                blurAudioControlElement(e.currentTarget);
+                onStopAutoPlay();
+              }}
+              title="Stop automatic story playback immediately"
+              aria-label="Stop automatic story playback"
+              className="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white border border-rose-400/70 text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+            >
+              <Square className="w-3 h-3 fill-current shrink-0" />
+              <span>Stop</span>
+            </button>
+          ) : onStartAutoPlay ? (
+            <button
+              type="button"
+              data-testid="toolbar-auto-playback-start-btn"
+              data-audio-control="true"
+              onMouseDown={handleAudioControlMouseDown}
+              onKeyDown={preventSpacebarAudioActivation}
+              onKeyUp={preventSpacebarAudioActivation}
+              onClick={(e) => {
+                blurAudioControlElement(e.currentTarget);
+                onStartAutoPlay();
+              }}
+              title="Continuously read narration and NPC dialogue aloud, pausing automatically for your turns"
+              aria-label="Play Story Automatically"
+              data-auto-status={autoPlaybackStatus || 'stopped'}
+              className="h-8 px-3 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-500/40 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+            >
+              <Play className="w-3.5 h-3.5 fill-current text-emerald-400 shrink-0" />
+              <span className="hidden sm:inline">Play Story Automatically</span>
+              <span className="sm:hidden">Auto Play</span>
+            </button>
+          ) : null}
 
           {onToggleFocusMode && (
             <button
@@ -380,23 +462,50 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
           <button
             type="button"
             onClick={onOpenLocationModal}
-            className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 min-w-0 max-w-[200px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 ${
-              isMissingLocationBackground
+            className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 min-w-0 max-w-[260px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 ${
+              unmatchedDest
+                ? 'bg-orange-500/15 hover:bg-orange-500/25 text-orange-200 border border-orange-500/40'
+                : isMissingLocationBackground
                 ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200'
-                : currentTurn.manualLocationOverride
-                ? 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200'
+                : isManualLocationOverride
+                ? 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/35'
                 : 'bg-slate-800/60 hover:bg-slate-800 text-slate-200'
             }`}
-            title={`Current location: ${resolvedLocationLabel} — Click to switch scene or correct location`}
+            title={
+              unmatchedDest
+                ? `Location: ${resolvedLocationLabel} · Detected "${unmatchedDest.locationName}" has no registered background — Click to assign or update`
+                : isUncertainOrInTransit && authoritativeLocation?.pendingJourney
+                ? `Location: ${resolvedLocationLabel} · In transit toward ${authoritativeLocation.pendingJourney.destinationName} — Click to inspect`
+                : isManualLocationOverride
+                ? `Authoritative location: ${resolvedLocationLabel} (Manual override — persists until a validated physical transition) — Click to inspect or change`
+                : `Authoritative location: ${resolvedLocationLabel} — Click to inspect detection status, switch variants, or change location`
+            }
           >
             <MapPin
               className={`w-3.5 h-3.5 shrink-0 ${
-                currentTurn.manualLocationOverride && !isMissingLocationBackground
+                unmatchedDest
+                  ? 'text-orange-400'
+                  : isManualLocationOverride && !isMissingLocationBackground
                   ? 'text-cyan-400'
                   : 'text-amber-400'
               }`}
             />
             <span className="truncate">{resolvedLocationLabel}</span>
+            {unmatchedDest && (
+              <span className="px-1 py-0.5 rounded bg-orange-500/25 text-orange-200 text-[10px] font-semibold shrink-0">
+                Unmatched
+              </span>
+            )}
+            {!unmatchedDest && isUncertainOrInTransit && (
+              <span className="px-1 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[10px] font-semibold shrink-0">
+                In Transit
+              </span>
+            )}
+            {!unmatchedDest && !isUncertainOrInTransit && isManualLocationOverride && (
+              <span className="px-1 py-0.5 rounded bg-cyan-500/25 text-cyan-200 text-[10px] font-semibold shrink-0">
+                Manual
+              </span>
+            )}
           </button>
         </div>
 
@@ -613,6 +722,24 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
                     Book Management
                   </p>
 
+                  {onOpenDiary && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setIsToolsOpen(false);
+                        onOpenDiary();
+                      }}
+                      className="w-full h-8 px-2.5 rounded-lg text-xs text-slate-200 hover:bg-slate-800 flex items-center justify-between transition-colors cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Feather className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Personal Diary</span>
+                      </span>
+                      <span className="text-[11px] text-slate-500">Private</span>
+                    </button>
+                  )}
+
                   {onOpenManageSources && (
                     <button
                       type="button"
@@ -716,6 +843,74 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
                     </div>
                   )}
                 </div>
+
+                {/* Category 3b: Display and Atmosphere */}
+                {visualSettings && onUpdateVisualSettings && (
+                  <div className="p-2.5 space-y-2">
+                    <p className="px-2 py-0.5 text-[11px] font-semibold text-slate-400">
+                      Display &amp; Atmosphere
+                    </p>
+
+                    <label className="px-2.5 py-1 flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer hover:bg-slate-800/60 rounded-lg">
+                      <span className="flex items-center gap-2">
+                        <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>In-Game Clock</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={visualSettings.showInGameClock}
+                        onChange={(e) =>
+                          onUpdateVisualSettings({ showInGameClock: e.target.checked })
+                        }
+                        aria-label="Toggle In-Game Clock"
+                        className="rounded border-slate-700 bg-slate-950 text-amber-500 focus:ring-amber-500 cursor-pointer"
+                      />
+                    </label>
+
+                    <label className="px-2.5 py-1 flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer hover:bg-slate-800/60 rounded-lg">
+                      <span className="flex items-center gap-2">
+                        <Sun className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        <span>Dynamic Outdoor Lighting</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={visualSettings.dynamicOutdoorLightingEnabled}
+                        onChange={(e) =>
+                          onUpdateVisualSettings({
+                            dynamicOutdoorLightingEnabled: e.target.checked,
+                          })
+                        }
+                        aria-label="Toggle Dynamic Outdoor Lighting"
+                        className="rounded border-slate-700 bg-slate-950 text-amber-500 focus:ring-amber-500 cursor-pointer"
+                      />
+                    </label>
+
+                    {visualSettings.dynamicOutdoorLightingEnabled && (
+                      <div className="px-2.5 py-1 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-400">
+                          <span>Lighting Intensity</span>
+                          <span className="font-mono tabular-nums text-amber-300">
+                            {Math.round((visualSettings.outdoorLightingIntensity ?? 1.0) * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={1.5}
+                          step={0.1}
+                          value={visualSettings.outdoorLightingIntensity ?? 1.0}
+                          onChange={(e) =>
+                            onUpdateVisualSettings({
+                              outdoorLightingIntensity: parseFloat(e.target.value),
+                            })
+                          }
+                          aria-label="Outdoor Lighting Intensity"
+                          className="w-full accent-amber-500 cursor-pointer"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Category 4: Development and Diagnostics */}
                 <div className="p-2.5 space-y-1.5">

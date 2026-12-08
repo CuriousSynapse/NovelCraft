@@ -9,6 +9,7 @@ import {
   GameBibleConfig,
 } from '../types/vn';
 import { DeepSeekParser } from './deepseekParser';
+import { isNonSpriteSpeaker } from './assetMatcher';
 
 export interface ParseTranscriptResult {
   messages: ImportedMessage[];
@@ -322,7 +323,8 @@ export class StoryImporterService {
         speaker !== 'Player' &&
         speaker !== 'Narrator' &&
         speaker !== 'Unspecified' &&
-        speaker !== 'Assistant'
+        speaker !== 'Assistant' &&
+        !isNonSpriteSpeaker(speaker)
       ) {
         registerName(speaker);
       }

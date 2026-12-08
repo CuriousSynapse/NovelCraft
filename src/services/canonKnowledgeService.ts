@@ -7,6 +7,9 @@ import {
   CanonCollection,
   CanonEntityCategory,
   CanonEntityEntry,
+  CanonImportBatchSummary,
+  CanonImportRollbackBackup,
+  CanonImportValidationResult,
   ImportedStoryRecord,
   SceneConfig,
   StoryMemoryState,
@@ -14,6 +17,18 @@ import {
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
 
 export const CANON_COLLECTIONS_SETTING_KEY = 'canon_knowledge_collections_v1';
+export const CANON_IMPORT_ROLLBACK_BACKUP_KEY = 'canon_import_rollback_backup_v1';
+export const LARGE_CANON_IMPORT_CONFIRMATION_THRESHOLD = 10;
+
+const VALID_CANON_CATEGORIES: ReadonlySet<CanonEntityCategory> = new Set([
+  'character',
+  'house',
+  'family',
+  'location',
+  'object_spell',
+  'historical_event',
+  'timeline',
+]);
 
 const HP_UNIVERSE_DETECTOR =
   /\b(harry potter|hogwarts|wizarding world|gryffindor|slytherin|ravenclaw|hufflepuff|hermione granger|draco malfoy|luna lovegood|albus dumbledore|severus snape|blaise zabini|diagon alley|hogsmeade)\b/i;
@@ -150,54 +165,186 @@ export function deleteCanonEntryFromCollection(
   };
 }
 
+export interface CanonImportValidationOptions {
+  fileName?: string;
+  mimeType?: string;
+  sourceLabel?: string;
+  largeImportThreshold?: number;
+}
+
+const ALLOWED_CANON_IMPORT_EXTENSIONS = new Set(['.json', '.txt', '.notes']);
+
+function getFileExtension(fileName?: string): string {
+  const clean = (fileName || '').trim().toLowerCase();
+  const dotIdx = clean.lastIndexOf('.');
+  return dotIdx >= 0 ? clean.slice(dotIdx) : '';
+}
+
+function hasBinaryControlBytes(text: string): boolean {
+  if (!text) return false;
+  if (text.includes('\u0000')) return true;
+  let weird = 0;
+  const sample = text.slice(0, 2000);
+  for (let i = 0; i < sample.length; i++) {
+    const code = sample.charCodeAt(i);
+    if ((code < 32 && code !== 9 && code !== 10 && code !== 13) || code === 65533) {
+      weird++;
+    }
+  }
+  return weird > Math.max(4, sample.length * 0.05);
+}
+
 /**
- * Imports entries from either JSON (array of entries or { entries: [...] }) or plain-text reference notes
- * ("Name | Category | key: value; key2: value2 | Description").
+ * Validates file extension, content structure, and every record atomically BEFORE creating any entries.
+ * Never falls back from broken JSON to line parsing, and rejects unformatted prose files.
  */
-export function importCanonEntriesFromText(
+export function validateAndParseCanonImport(
   collection: CanonCollection,
   rawText: string,
-  sourceLabel: string = 'User Imported Reference'
-): { updatedCollection: CanonCollection; importedCount: number } {
+  options: CanonImportValidationOptions = {}
+): CanonImportValidationResult {
+  const sourceLabel = (options.sourceLabel || 'User Imported Reference').trim() || 'User Imported Reference';
+  const threshold = options.largeImportThreshold ?? LARGE_CANON_IMPORT_CONFIRMATION_THRESHOLD;
   const trimmed = (rawText || '').trim();
+
+  if (options.fileName) {
+    const ext = getFileExtension(options.fileName);
+    if (!ext || !ALLOWED_CANON_IMPORT_EXTENSIONS.has(ext)) {
+      const msg = `Unsupported file "${options.fileName}". Only structured .json or formatted .txt/.notes ("Name | category | attr: value | Description") files are accepted.`;
+      return {
+        ok: false,
+        sourceLabel,
+        entries: [],
+        errors: [msg],
+        error: msg,
+        requiresConfirmation: false,
+        totalLinesChecked: 0,
+      };
+    }
+  }
+
   if (!trimmed) {
-    return { updatedCollection: collection, importedCount: 0 };
+    const msg = 'Import content is empty. Provide valid JSON or formatted "Name | category | attr: value | Description" lines.';
+    return {
+      ok: false,
+      sourceLabel,
+      entries: [],
+      errors: [msg],
+      error: msg,
+      requiresConfirmation: false,
+      totalLinesChecked: 0,
+    };
+  }
+
+  if (hasBinaryControlBytes(rawText)) {
+    const msg = 'Import content appears to be binary or corrupted data rather than UTF-8 text or JSON.';
+    return {
+      ok: false,
+      sourceLabel,
+      entries: [],
+      errors: [msg],
+      error: msg,
+      requiresConfirmation: false,
+      totalLinesChecked: 0,
+    };
   }
 
   const now = Date.now();
-  const imported: CanonEntityEntry[] = [];
+  const batchId = `batch_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const ext = getFileExtension(options.fileName);
+  const looksLikeJson = ext === '.json' || trimmed.startsWith('{') || trimmed.startsWith('[');
 
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+  if (looksLikeJson) {
+    let parsed: any;
     try {
-      const parsed = JSON.parse(trimmed);
-      const arr = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.entries)
-        ? parsed.entries
-        : [];
-      for (const item of arr) {
-        if (!item?.canonicalName && !item?.name) continue;
-        const name = String(item.canonicalName || item.name).trim();
-        const cat: CanonEntityCategory = (
-          ['character', 'house', 'family', 'location', 'object_spell', 'historical_event', 'timeline'].includes(
-            item.category
-          )
-            ? item.category
-            : 'character'
-        ) as CanonEntityCategory;
-        imported.push({
-          id:
-            item.id ||
-            `${collection.universeSlug}_${cat}_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${imported.length}`,
-          universeId: collection.id,
-          category: cat,
-          canonicalName: name,
-          aliases: Array.isArray(item.aliases) ? item.aliases.map(String) : [],
-          attributes:
-            item.attributes && typeof item.attributes === 'object' ? item.attributes : {},
-          description: String(item.description || '').trim(),
-          keyTraits: Array.isArray(item.keyTraits) ? item.keyTraits.map(String) : undefined,
-          sourceReferences: Array.isArray(item.sourceReferences) && item.sourceReferences.length > 0
+      parsed = JSON.parse(trimmed);
+    } catch (jsonErr: any) {
+      const msg = `Invalid JSON format (${jsonErr?.message || 'syntax error'}). No records were created.`;
+      return {
+        ok: false,
+        format: 'json',
+        sourceLabel,
+        entries: [],
+        errors: [msg],
+        error: msg,
+        requiresConfirmation: false,
+        totalLinesChecked: trimmed.split(/\r?\n/).length,
+      };
+    }
+
+    const arr = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.entries)
+      ? parsed.entries
+      : null;
+
+    if (!arr || arr.length === 0) {
+      const msg =
+        'JSON must be a non-empty array of canon entries or an object with a non-empty "entries" array. No records were created.';
+      return {
+        ok: false,
+        format: 'json',
+        sourceLabel,
+        entries: [],
+        errors: [msg],
+        error: msg,
+        requiresConfirmation: false,
+        totalLinesChecked: 1,
+      };
+    }
+
+    const errors: string[] = [];
+    const entries: CanonEntityEntry[] = [];
+
+    arr.forEach((item: any, idx: number) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        errors.push(`Item #${idx + 1}: Expected a JSON object.`);
+        return;
+      }
+      const name = String(item.canonicalName || item.name || '').trim();
+      if (!name) {
+        errors.push(`Item #${idx + 1}: Missing required "canonicalName" or "name".`);
+        return;
+      }
+      if (name.length > 160) {
+        errors.push(`Item #${idx + 1}: Name exceeds 160 characters.`);
+        return;
+      }
+      const rawCat = item.category !== undefined ? String(item.category).trim().toLowerCase() : 'character';
+      if (!VALID_CANON_CATEGORIES.has(rawCat as CanonEntityCategory)) {
+        errors.push(
+          `Item #${idx + 1} ("${name}"): Invalid category "${rawCat}". Valid categories: ${Array.from(VALID_CANON_CATEGORIES).join(', ')}.`
+        );
+        return;
+      }
+      if (
+        item.attributes !== undefined &&
+        (typeof item.attributes !== 'object' || item.attributes === null || Array.isArray(item.attributes))
+      ) {
+        errors.push(`Item #${idx + 1} ("${name}"): "attributes" must be a key/value object.`);
+        return;
+      }
+
+      const cat = rawCat as CanonEntityCategory;
+      entries.push({
+        id:
+          typeof item.id === 'string' && item.id.trim()
+            ? item.id.trim()
+            : `${collection.universeSlug}_${cat}_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${now.toString(36)}_${entries.length}`,
+        universeId: collection.id,
+        category: cat,
+        canonicalName: name,
+        aliases: Array.isArray(item.aliases) ? item.aliases.map(String) : [],
+        attributes:
+          item.attributes && typeof item.attributes === 'object'
+            ? Object.fromEntries(
+                Object.entries(item.attributes).map(([k, v]) => [String(k), String(v ?? '')])
+              )
+            : {},
+        description: String(item.description || '').trim(),
+        keyTraits: Array.isArray(item.keyTraits) ? item.keyTraits.map(String) : undefined,
+        sourceReferences:
+          Array.isArray(item.sourceReferences) && item.sourceReferences.length > 0
             ? item.sourceReferences
             : [
                 {
@@ -207,75 +354,504 @@ export function importCanonEntriesFromText(
                   retrievedAt: now,
                 },
               ],
-          verificationStatus: 'user_custom',
-          isCustomOrEdited: true,
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
-    } catch {
-      // Fallback to line parser below
-    }
-  }
-
-  if (imported.length === 0) {
-    const lines = trimmed
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith('#'));
-    for (const line of lines) {
-      const parts = line.split('|').map((p) => p.trim());
-      const name = parts[0];
-      if (!name) continue;
-      const rawCat = (parts[1] || 'character').toLowerCase();
-      const cat: CanonEntityCategory = (
-        ['character', 'house', 'family', 'location', 'object_spell', 'historical_event', 'timeline'].includes(
-          rawCat
-        )
-          ? rawCat
-          : 'character'
-      ) as CanonEntityCategory;
-      const attributes: Record<string, string> = {};
-      if (parts[2]) {
-        for (const kv of parts[2].split(';')) {
-          const [k, ...vParts] = kv.split(':');
-          if (k && vParts.length > 0) {
-            attributes[k.trim()] = vParts.join(':').trim();
-          }
-        }
-      }
-      const description = parts[3] || parts[2] || `Imported canon note for ${name}.`;
-      imported.push({
-        id: `${collection.universeSlug}_${cat}_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${now.toString(36)}_${imported.length}`,
-        universeId: collection.id,
-        category: cat,
-        canonicalName: name,
-        aliases: [],
-        attributes,
-        description,
-        sourceReferences: [
-          {
-            title: sourceLabel,
-            sourceType: 'user_imported',
-            reliability: 'authoritative',
-            retrievedAt: now,
-          },
-        ],
         verificationStatus: 'user_custom',
         isCustomOrEdited: true,
+        importBatchId: batchId,
+        importSourceLabel: sourceLabel,
         createdAt: now,
         updatedAt: now,
+      });
+    });
+
+    if (errors.length > 0) {
+      const capped = errors.slice(0, 10);
+      if (errors.length > 10) {
+        capped.push(`...and ${errors.length - 10} additional validation error(s).`);
+      }
+      return {
+        ok: false,
+        format: 'json',
+        sourceLabel,
+        entries: [],
+        errors: capped,
+        error: `JSON validation failed (${errors.length} error${errors.length === 1 ? '' : 's'}). No records were created. First error: ${errors[0]}`,
+        requiresConfirmation: false,
+        totalLinesChecked: arr.length,
+      };
+    }
+
+    return {
+      ok: true,
+      format: 'json',
+      batchId,
+      sourceLabel,
+      entries,
+      errors: [],
+      requiresConfirmation: entries.length >= threshold,
+      totalLinesChecked: arr.length,
+    };
+  }
+
+  // Strict line-based notes parser: every non-comment line MUST use `Name | category | attr: value | Description`
+  const rawLines = trimmed.split(/\r?\n/);
+  const errors: string[] = [];
+  const entries: CanonEntityEntry[] = [];
+  let nonEmptyLines = 0;
+
+  rawLines.forEach((rawLine, lineIdx) => {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) return;
+    nonEmptyLines++;
+    const lineNum = lineIdx + 1;
+
+    if (!line.includes('|')) {
+      errors.push(
+        `Line ${lineNum}: Missing "|" delimiter. Expected "Name | category | attr: value | Description".`
+      );
+      return;
+    }
+
+    const parts = line.split('|').map((p) => p.trim());
+    const name = parts[0];
+    if (!name) {
+      errors.push(`Line ${lineNum}: Missing entry Name before first "|".`);
+      return;
+    }
+    if (name.length > 140) {
+      errors.push(`Line ${lineNum}: Name "${name.slice(0, 40)}..." exceeds 140 characters.`);
+      return;
+    }
+
+    const rawCat = (parts[1] || '').toLowerCase();
+    if (!rawCat || !VALID_CANON_CATEGORIES.has(rawCat as CanonEntityCategory)) {
+      errors.push(
+        `Line ${lineNum} ("${name}"): Invalid or missing category "${parts[1] || ''}". Must be one of: ${Array.from(VALID_CANON_CATEGORIES).join(', ')}.`
+      );
+      return;
+    }
+    const cat = rawCat as CanonEntityCategory;
+
+    const attributes: Record<string, string> = {};
+    if (parts[2] && parts[2] !== '-' && parts[2].toLowerCase() !== 'none') {
+      const segments = parts[2].split(';').map((s) => s.trim()).filter(Boolean);
+      for (const kv of segments) {
+        const colonIdx = kv.indexOf(':');
+        if (colonIdx <= 0 || colonIdx === kv.length - 1) {
+          errors.push(
+            `Line ${lineNum} ("${name}"): Malformed attribute "${kv}". Use "key: value" (or leave column blank).`
+          );
+          return;
+        }
+        const k = kv.slice(0, colonIdx).trim();
+        const v = kv.slice(colonIdx + 1).trim();
+        if (!k || !v) {
+          errors.push(`Line ${lineNum} ("${name}"): Empty attribute key or value in "${kv}".`);
+          return;
+        }
+        attributes[k] = v;
+      }
+    }
+
+    const description = (parts[3] || '').trim();
+    if (!description && Object.keys(attributes).length === 0) {
+      errors.push(
+        `Line ${lineNum} ("${name}"): Provide attributes (column 3) and/or a factual description (column 4).`
+      );
+      return;
+    }
+
+    entries.push({
+      id: `${collection.universeSlug}_${cat}_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${now.toString(36)}_${entries.length}`,
+      universeId: collection.id,
+      category: cat,
+      canonicalName: name,
+      aliases: [],
+      attributes,
+      description: description || `Canon reference for ${name}.`,
+      sourceReferences: [
+        {
+          title: sourceLabel,
+          sourceType: 'user_imported',
+          reliability: 'authoritative',
+          retrievedAt: now,
+        },
+      ],
+      verificationStatus: 'user_custom',
+      isCustomOrEdited: true,
+      importBatchId: batchId,
+      importSourceLabel: sourceLabel,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  if (nonEmptyLines === 0) {
+    const msg = 'No non-empty entries found to import.';
+    return {
+      ok: false,
+      format: 'line_notes',
+      sourceLabel,
+      entries: [],
+      errors: [msg],
+      error: msg,
+      requiresConfirmation: false,
+      totalLinesChecked: rawLines.length,
+    };
+  }
+
+  if (errors.length > 0) {
+    const capped = errors.slice(0, 10);
+    if (errors.length > 10) {
+      capped.push(`...and ${errors.length - 10} additional invalid line(s).`);
+    }
+    return {
+      ok: false,
+      format: 'line_notes',
+      sourceLabel,
+      entries: [],
+      errors: capped,
+      error: `Import rejected (${errors.length} of ${nonEmptyLines} lines failed format validation). Expected JSON or "Name | category | attr: value | Description". No records were created.`,
+      requiresConfirmation: false,
+      totalLinesChecked: nonEmptyLines,
+    };
+  }
+
+  return {
+    ok: true,
+    format: 'line_notes',
+    batchId,
+    sourceLabel,
+    entries,
+    errors: [],
+    requiresConfirmation: entries.length >= threshold,
+    totalLinesChecked: nonEmptyLines,
+  };
+}
+
+export function applyValidatedCanonImportEntries(
+  collection: CanonCollection,
+  entries: CanonEntityEntry[]
+): CanonCollection {
+  let nextCol = collection;
+  for (const item of entries) {
+    nextCol = upsertCanonEntryInCollection(nextCol, item);
+  }
+  return nextCol;
+}
+
+/**
+ * Atomically validates and imports entries from JSON or strictly formatted pipe-delimited notes.
+ * If any line/item is invalid, returns importedCount: 0 and leaves `collection` untouched.
+ */
+export function importCanonEntriesFromText(
+  collection: CanonCollection,
+  rawText: string,
+  sourceLabel: string = 'User Imported Reference',
+  options: Omit<CanonImportValidationOptions, 'sourceLabel'> = {}
+): {
+  updatedCollection: CanonCollection;
+  importedCount: number;
+  batchId?: string;
+  error?: string;
+  errors?: string[];
+} {
+  const validation = validateAndParseCanonImport(collection, rawText, {
+    ...options,
+    sourceLabel,
+  });
+  if (!validation.ok) {
+    return {
+      updatedCollection: collection,
+      importedCount: 0,
+      error: validation.error,
+      errors: validation.errors,
+    };
+  }
+
+  const updatedCollection = applyValidatedCanonImportEntries(collection, validation.entries);
+  return {
+    updatedCollection,
+    importedCount: validation.entries.length,
+    batchId: validation.batchId,
+    errors: [],
+  };
+}
+
+function extractLegacyImportTokenFromId(id: string): string | null {
+  const match = (id || '').match(/_([0-9a-z]{6,10})_\d+$/i);
+  if (!match) return null;
+  const ts = parseInt(match[1], 36);
+  // Plausible epoch milliseconds between year 2020 and 2100
+  if (!Number.isFinite(ts) || ts < 1_577_836_800_000 || ts > 4_102_444_800_000) {
+    return null;
+  }
+  return match[1];
+}
+
+function isPlainTextMisparseEntry(entry: CanonEntityEntry): boolean {
+  const desc = (entry.description || '').trim();
+  const hasPlaceholderDesc = desc.startsWith('Imported canon note for ');
+  const noAttrs = !entry.attributes || Object.keys(entry.attributes).length === 0;
+  const wordCount = (entry.canonicalName || '').trim().split(/\s+/).filter(Boolean).length;
+  const hasProsePunctuation = /[,.;:!?—–"“”]/.test(entry.canonicalName || '');
+  return (hasPlaceholderDesc && noAttrs) || (noAttrs && wordCount >= 6 && hasProsePunctuation);
+}
+
+/**
+ * Forensically inspects all canon collections to locate multi-entry import batches
+ * without mutating any data or touching pre-existing verified/manual records.
+ */
+export function detectCanonImportBatches(
+  collections: CanonCollection[]
+): CanonImportBatchSummary[] {
+  const summaries: CanonImportBatchSummary[] = [];
+
+  for (const col of collections || []) {
+    const groups = new Map<
+      string,
+      {
+        createdAt: number;
+        sourceLabel: string;
+        entries: CanonEntityEntry[];
+      }
+    >();
+
+    for (const entry of col.entries || []) {
+      const hasUserImportedRef = (entry.sourceReferences || []).some(
+        (r) => r.sourceType === 'user_imported'
+      );
+      if (entry.verificationStatus === 'verified_canon' && !entry.importBatchId && !hasUserImportedRef) {
+        continue;
+      }
+      if (entry.verificationStatus === 'external_cached' && !entry.importBatchId) {
+        continue;
+      }
+
+      const idToken = extractLegacyImportTokenFromId(entry.id);
+      let groupKey: string | null = null;
+      if (entry.importBatchId) {
+        groupKey = `${col.id}::batch::${entry.importBatchId}`;
+      } else if (idToken && (hasUserImportedRef || entry.verificationStatus === 'user_custom')) {
+        groupKey = `${col.id}::idtoken::${idToken}`;
+      } else if (hasUserImportedRef && entry.verificationStatus === 'user_custom' && entry.createdAt) {
+        groupKey = `${col.id}::ts::${entry.createdAt}`;
+      }
+
+      if (!groupKey) continue;
+
+      const label =
+        entry.importSourceLabel ||
+        entry.sourceReferences?.find((r) => r.sourceType === 'user_imported')?.title ||
+        'User Imported Reference';
+
+      const existing = groups.get(groupKey);
+      if (existing) {
+        existing.entries.push(entry);
+        if (entry.createdAt && entry.createdAt < existing.createdAt) {
+          existing.createdAt = entry.createdAt;
+        }
+      } else {
+        groups.set(groupKey, {
+          createdAt: entry.createdAt || entry.updatedAt || Date.now(),
+          sourceLabel: label,
+          entries: [entry],
+        });
+      }
+    }
+
+    for (const [batchKey, group] of groups.entries()) {
+      const isExplicitBatch = batchKey.includes('::batch::');
+      const isLegacyIndexedBatch = batchKey.includes('::idtoken::');
+      // Single manually-added custom entries do not carry _idx suffixes and have count === 1;
+      // require >= 2 entries (or explicit importBatchId / >=2 indexed items) to distinguish from manual entries.
+      if (group.entries.length < 2 && !isExplicitBatch) {
+        continue;
+      }
+      if (!isExplicitBatch && !isLegacyIndexedBatch && group.entries.length < 2) {
+        continue;
+      }
+
+      const plainTextPlaceholderCount = group.entries.filter(isPlainTextMisparseEntry).length;
+      const looksLikePlainTextMisparse =
+        plainTextPlaceholderCount >= 3 ||
+        (group.entries.length >= 10 && plainTextPlaceholderCount / group.entries.length >= 0.35);
+
+      const entryIds = group.entries.map((e) => e.id);
+      const previewHead = group.entries.slice(0, 12);
+      const previewTail =
+        group.entries.length > 15 ? group.entries.slice(-4) : [];
+      const combinedSample = [...previewHead, ...previewTail];
+
+      summaries.push({
+        batchKey,
+        collectionId: col.id,
+        collectionName: col.name,
+        createdAt: group.createdAt,
+        sourceLabel: group.sourceLabel,
+        entryCount: group.entries.length,
+        preExistingCount: Math.max(0, col.entries.length - group.entries.length),
+        plainTextPlaceholderCount,
+        looksLikePlainTextMisparse,
+        entryIds,
+        sampleEntries: combinedSample.map((e) => ({
+          id: e.id,
+          canonicalName: e.canonicalName,
+          category: e.category,
+          description: e.description,
+          hasAttributes: Boolean(e.attributes && Object.keys(e.attributes).length > 0),
+        })),
+        allEntriesPreview: group.entries.map((e) => ({
+          id: e.id,
+          canonicalName: e.canonicalName,
+          category: e.category,
+          description: e.description,
+        })),
       });
     }
   }
 
-  let nextCol = collection;
-  for (const item of imported) {
-    nextCol = upsertCanonEntryInCollection(nextCol, item);
+  return summaries.sort((a, b) => {
+    if (a.looksLikePlainTextMisparse !== b.looksLikePlainTextMisparse) {
+      return a.looksLikePlainTextMisparse ? -1 : 1;
+    }
+    if (b.entryCount !== a.entryCount) return b.entryCount - a.entryCount;
+    return b.createdAt - a.createdAt;
+  });
+}
+
+export async function loadCanonRollbackBackups(
+  repository: Pick<IAssetRepository, 'getSetting'> = assetRepository
+): Promise<CanonImportRollbackBackup[]> {
+  try {
+    const stored = await repository.getSetting<CanonImportRollbackBackup[]>(
+      CANON_IMPORT_ROLLBACK_BACKUP_KEY
+    );
+    return Array.isArray(stored) ? stored : [];
+  } catch {
+    return [];
   }
+}
+
+export async function saveCanonRollbackBackups(
+  backups: CanonImportRollbackBackup[],
+  repository: Pick<IAssetRepository, 'saveSetting'> = assetRepository
+): Promise<void> {
+  await repository.saveSetting(CANON_IMPORT_ROLLBACK_BACKUP_KEY, backups.slice(0, 8));
+}
+
+/**
+ * Safely rolls back ONLY the entries created by the specified import batch.
+ * Requires explicit `confirmed: true`, writes a recoverable backup BEFORE deletion,
+ * and leaves all pre-existing entries, books, stories, assets, and caches untouched.
+ */
+export async function rollbackCanonImportBatch(params: {
+  collections: CanonCollection[];
+  batchKey: string;
+  confirmed: boolean;
+  repository?: Pick<IAssetRepository, 'getSetting' | 'saveSetting'>;
+}): Promise<{
+  updatedCollections: CanonCollection[];
+  backup: CanonImportRollbackBackup;
+  removedCount: number;
+  preservedCount: number;
+}> {
+  if (!params.confirmed) {
+    throw new Error('Explicit user confirmation is required before rolling back an import batch.');
+  }
+
+  const repo = params.repository || assetRepository;
+  const batches = detectCanonImportBatches(params.collections);
+  const targetBatch = batches.find((b) => b.batchKey === params.batchKey);
+  if (!targetBatch) {
+    throw new Error(`Import batch "${params.batchKey}" was not found or has already been removed.`);
+  }
+
+  const targetCol = params.collections.find((c) => c.id === targetBatch.collectionId);
+  if (!targetCol) {
+    throw new Error(`Target collection "${targetBatch.collectionId}" no longer exists.`);
+  }
+
+  const idSet = new Set(targetBatch.entryIds);
+  const entriesToDelete: CanonEntityEntry[] = [];
+  const remainingEntries: CanonEntityEntry[] = [];
+
+  for (const entry of targetCol.entries) {
+    if (idSet.has(entry.id)) {
+      entriesToDelete.push(entry);
+    } else {
+      remainingEntries.push(entry);
+    }
+  }
+
+  if (entriesToDelete.length === 0) {
+    throw new Error('No matching entries remained for rollback.');
+  }
+
+  // Step 1: Create and persist a recoverable backup BEFORE removing any entry
+  const backup: CanonImportRollbackBackup = {
+    backupId: `rollback_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    createdAt: Date.now(),
+    collectionId: targetCol.id,
+    collectionName: targetCol.name,
+    batchKey: targetBatch.batchKey,
+    sourceLabel: targetBatch.sourceLabel,
+    deletedCount: entriesToDelete.length,
+    deletedEntries: entriesToDelete,
+  };
+  const existingBackups = await loadCanonRollbackBackups(repo);
+  await saveCanonRollbackBackups([backup, ...existingBackups], repo);
+
+  // Step 2: Update ONLY the affected collection's entries list
+  const updatedCollections = params.collections.map((c) =>
+    c.id === targetCol.id
+      ? {
+          ...c,
+          entries: remainingEntries,
+          updatedAt: Date.now(),
+        }
+      : c
+  );
+  await saveCanonCollections(updatedCollections, repo);
+
   return {
-    updatedCollection: nextCol,
-    importedCount: imported.length,
+    updatedCollections,
+    backup,
+    removedCount: entriesToDelete.length,
+    preservedCount: remainingEntries.length,
+  };
+}
+
+/**
+ * Restores a previously rolled-back import batch from its saved backup without overwriting other records.
+ */
+export async function restoreCanonRollbackBackup(params: {
+  collections: CanonCollection[];
+  backupId: string;
+  repository?: Pick<IAssetRepository, 'getSetting' | 'saveSetting'>;
+}): Promise<{
+  updatedCollections: CanonCollection[];
+  restoredCount: number;
+}> {
+  const repo = params.repository || assetRepository;
+  const backups = await loadCanonRollbackBackups(repo);
+  const targetBackup = backups.find((b) => b.backupId === params.backupId);
+  if (!targetBackup) {
+    throw new Error(`Rollback backup "${params.backupId}" was not found.`);
+  }
+
+  const updatedCollections = params.collections.map((col) => {
+    if (col.id !== targetBackup.collectionId) return col;
+    let nextCol = col;
+    for (const entry of targetBackup.deletedEntries) {
+      nextCol = upsertCanonEntryInCollection(nextCol, entry);
+    }
+    return nextCol;
+  });
+
+  await saveCanonCollections(updatedCollections, repo);
+  return {
+    updatedCollections,
+    restoredCount: targetBackup.deletedEntries.length,
   };
 }
 

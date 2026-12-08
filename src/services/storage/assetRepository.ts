@@ -9,6 +9,9 @@ import {
   ImportedSourceRecord,
   BookRecord,
   SerializedCharacterExport,
+  DiaryEntry,
+  CustomFontAsset,
+  InteractionAsset,
 } from '../../types/vn';
 import { DeepSeekParser } from '../deepseekParser';
 import {
@@ -90,6 +93,18 @@ export interface IAssetRepository {
   getAllSettings?(): Promise<Array<{ key: string; value: any }>>;
   deleteSetting?(key: string): Promise<void>;
   getAllBlobIds?(): Promise<string[]>;
+  // Personal Diary & Custom Fonts (optional on mock IAssetRepository implementations)
+  getDiaryEntries?(bookId?: string): Promise<DiaryEntry[]>;
+  saveDiaryEntry?(entry: DiaryEntry): Promise<void>;
+  deleteDiaryEntry?(id: string): Promise<void>;
+  getCustomFonts?(): Promise<CustomFontAsset[]>;
+  saveCustomFont?(font: CustomFontAsset): Promise<void>;
+  deleteCustomFont?(id: string): Promise<void>;
+  getInteractions?(bookId?: string): Promise<InteractionAsset[]>;
+  getInteraction?(id: string): Promise<InteractionAsset | null>;
+  saveInteraction?(interaction: InteractionAsset, imageBlob?: Blob): Promise<void>;
+  deleteInteraction?(id: string): Promise<void>;
+
   replaceWorkspaceStores?(data: {
     backgrounds: BackgroundAsset[];
     characters: CharacterAsset[];
@@ -99,6 +114,9 @@ export interface IAssetRepository {
     books: BookRecord[];
     settings: Array<{ key: string; value: any }>;
     blobs?: Array<{ id: string; blob: Blob }>;
+    diary_entries?: DiaryEntry[];
+    custom_fonts?: CustomFontAsset[];
+    interactions?: InteractionAsset[];
   }): Promise<void>;
 
   // Export / Import
@@ -113,7 +131,7 @@ export interface IAssetRepository {
 }
 
 const DB_NAME = 'novelcraft_engine_db';
-const DB_VERSION = 4;
+const DB_VERSION = 6;
 
 export class IndexedDBAssetRepository implements IAssetRepository {
   private dbPromise: Promise<IDBDatabase> | null = null;
@@ -150,6 +168,18 @@ export class IndexedDBAssetRepository implements IAssetRepository {
         }
         if (!db.objectStoreNames.contains('imported_sources')) {
           db.createObjectStore('imported_sources', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('diary_entries')) {
+          const diaryStore = db.createObjectStore('diary_entries', { keyPath: 'id' });
+          diaryStore.createIndex('by_bookId', 'bookId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('custom_fonts')) {
+          db.createObjectStore('custom_fonts', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('interactions')) {
+          const interStore = db.createObjectStore('interactions', { keyPath: 'id' });
+          interStore.createIndex('by_bookId', 'bookId', { unique: false });
+          interStore.createIndex('by_type', 'type', { unique: false });
         }
       };
 
@@ -873,6 +903,134 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     return this.waitTransaction(tx, req, `deleteSetting(${key})`);
   }
 
+  // --- Personal Diary Entries & Custom Fonts ---
+  async getDiaryEntries(bookId?: string): Promise<DiaryEntry[]> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('diary_entries')) return [];
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('diary_entries', 'readonly');
+      const store = tx.objectStore('diary_entries');
+      const req = bookId && store.indexNames.contains('by_bookId')
+        ? store.index('by_bookId').getAll(bookId)
+        : store.getAll();
+      req.onsuccess = () => {
+        const rows = (req.result || []) as DiaryEntry[];
+        resolve(bookId ? rows.filter((r) => r.bookId === bookId) : rows);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveDiaryEntry(entry: DiaryEntry): Promise<void> {
+    const db = await this.getDB();
+    const tx = db.transaction('diary_entries', 'readwrite');
+    const store = tx.objectStore('diary_entries');
+    const req = store.put(entry);
+    return this.waitTransaction(tx, req, `saveDiaryEntry(${entry.id})`);
+  }
+
+  async deleteDiaryEntry(id: string): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('diary_entries')) return;
+    const tx = db.transaction('diary_entries', 'readwrite');
+    const store = tx.objectStore('diary_entries');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteDiaryEntry(${id})`);
+  }
+
+  async getCustomFonts(): Promise<CustomFontAsset[]> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('custom_fonts')) return [];
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('custom_fonts', 'readonly');
+      const store = tx.objectStore('custom_fonts');
+      const req = store.getAll();
+      req.onsuccess = () => resolve((req.result || []) as CustomFontAsset[]);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveCustomFont(font: CustomFontAsset): Promise<void> {
+    const db = await this.getDB();
+    const tx = db.transaction('custom_fonts', 'readwrite');
+    const store = tx.objectStore('custom_fonts');
+    const req = store.put(font);
+    return this.waitTransaction(tx, req, `saveCustomFont(${font.id})`);
+  }
+
+  async deleteCustomFont(id: string): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('custom_fonts')) return;
+    const tx = db.transaction('custom_fonts', 'readwrite');
+    const store = tx.objectStore('custom_fonts');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteCustomFont(${id})`);
+  }
+
+  // --- Interaction Assets (Type A Character Sprites & Type B Full Scene Compositions) ---
+  async getInteractions(bookId?: string): Promise<InteractionAsset[]> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('interactions')) return [];
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('interactions', 'readonly');
+      const store = tx.objectStore('interactions');
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const rows = (req.result || []) as InteractionAsset[];
+        if (!bookId) {
+          resolve(rows);
+          return;
+        }
+        resolve(rows.filter((r) => r.isShared === true || r.bookId === bookId || (!r.bookId && r.isShared !== false)));
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getInteraction(id: string): Promise<InteractionAsset | null> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('interactions')) return null;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('interactions', 'readonly');
+      const store = tx.objectStore('interactions');
+      const req = store.get(id);
+      req.onsuccess = () => resolve((req.result as InteractionAsset) || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveInteraction(interaction: InteractionAsset, imageBlob?: Blob): Promise<void> {
+    const db = await this.getDB();
+    if (imageBlob) {
+      await this.saveBlob(interaction.blobId, imageBlob);
+    }
+    const tx = db.transaction('interactions', 'readwrite');
+    const store = tx.objectStore('interactions');
+    const req = store.put(interaction);
+    return this.waitTransaction(tx, req, `saveInteraction(${interaction.id})`);
+  }
+
+  async deleteInteraction(id: string): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('interactions')) return;
+    const existing = await this.getInteraction(id);
+    if (!existing) return;
+
+    const all = await this.getInteractions();
+    const isBlobShared = existing.blobId
+      ? all.some((other) => other.id !== id && other.blobId === existing.blobId)
+      : false;
+
+    const tx = db.transaction('interactions', 'readwrite');
+    const store = tx.objectStore('interactions');
+    const req = store.delete(id);
+    await this.waitTransaction(tx, req, `deleteInteraction(${id})`);
+
+    if (existing.blobId && !isBlobShared) {
+      await this.deleteBlob(existing.blobId);
+    }
+  }
+
   async replaceWorkspaceStores(data: {
     backgrounds: BackgroundAsset[];
     characters: CharacterAsset[];
@@ -882,6 +1040,9 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     books: BookRecord[];
     settings: Array<{ key: string; value: any }>;
     blobs?: Array<{ id: string; blob: Blob }>;
+    diary_entries?: DiaryEntry[];
+    custom_fonts?: CustomFontAsset[];
+    interactions?: InteractionAsset[];
   }): Promise<void> {
     const db = await this.getDB();
     const storeNames = [
@@ -893,6 +1054,9 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       'settings',
       'books',
       'imported_sources',
+      'diary_entries',
+      'custom_fonts',
+      'interactions',
     ].filter((name) => db.objectStoreNames.contains(name));
 
     await new Promise<void>((resolve, reject) => {
@@ -946,6 +1110,18 @@ export class IndexedDBAssetRepository implements IAssetRepository {
         if (data.blobs && storeNames.includes('blobs')) {
           const s = tx.objectStore('blobs');
           for (const b of data.blobs) s.put(b.blob, b.id);
+        }
+        if (data.diary_entries && storeNames.includes('diary_entries')) {
+          const s = tx.objectStore('diary_entries');
+          for (const item of data.diary_entries) s.put(item);
+        }
+        if (data.custom_fonts && storeNames.includes('custom_fonts')) {
+          const s = tx.objectStore('custom_fonts');
+          for (const item of data.custom_fonts) s.put(item);
+        }
+        if (data.interactions && storeNames.includes('interactions')) {
+          const s = tx.objectStore('interactions');
+          for (const item of data.interactions) s.put(item);
         }
       } catch (err) {
         try {
@@ -1317,7 +1493,20 @@ export class IndexedDBAssetRepository implements IAssetRepository {
 
   async clearAll(): Promise<void> {
     const db = await this.getDB();
-    for (const storeName of ['blobs', 'backgrounds', 'characters', 'scenes', 'settings', 'imported_stories', 'books']) {
+    const storesToClear = [
+      'blobs',
+      'backgrounds',
+      'characters',
+      'scenes',
+      'settings',
+      'imported_stories',
+      'books',
+      'imported_sources',
+      'diary_entries',
+      'custom_fonts',
+      'interactions',
+    ].filter((name) => db.objectStoreNames.contains(name));
+    for (const storeName of storesToClear) {
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(storeName, 'readwrite');
         const store = tx.objectStore(storeName);

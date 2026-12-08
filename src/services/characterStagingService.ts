@@ -298,6 +298,7 @@ export function resolveStagePlacementsForPlay(params: {
   storyUpdatedAt?: number;
   activeSpeaker?: string;
   explicitSceneMatch?: boolean;
+  allowSceneRosterFallback?: boolean;
 }): SceneCharacterPlacement[] {
   const {
     turnCharacters,
@@ -307,6 +308,7 @@ export function resolveStagePlacementsForPlay(params: {
     storyUpdatedAt,
     activeSpeaker,
     explicitSceneMatch = false,
+    allowSceneRosterFallback = true,
   } = params;
 
   const resolveSpeakingState = (
@@ -341,10 +343,11 @@ export function resolveStagePlacementsForPlay(params: {
     (authoritativeScene?.updatedAt || 0) > (storyUpdatedAt || 0);
   const hasTurnRoster = Array.isArray(turnCharacters) && turnCharacters.length > 0;
   const sceneIsNewerThanStory =
+    allowSceneRosterFallback &&
     Boolean(authoritativeScene) &&
     (!hasTurnRoster || hasEditedSceneAfterStory);
 
-  // If entering StoryPlay with an empty turn roster or directly from a scene edited AFTER the last story update,
+  // If entering StoryPlay with an empty turn roster (or when roster fallback is enabled for a newly edited scene),
   // adopt that scene's roster & layer ordering, while STILL honoring any matching live turn expression when available.
   if (sceneIsNewerThanStory && authoritativeScene && scenePlacements.length > 0) {
     const turnExprByKey = new Map<string, string>();
@@ -434,7 +437,7 @@ export function resolveStagePlacementsForPlay(params: {
         characterId: tc.characterId,
         characterName: tc.characterName || sceneMatch?.placement.characterName || charObj?.name,
         expression: finalExpression,
-        outfitId: resolved.config.outfitId ?? tc.outfitId,
+        outfitId: tc.outfitId ?? resolved.config.outfitId,
         position: 'custom' as const,
         x: resolved.config.x,
         y: resolved.config.y,

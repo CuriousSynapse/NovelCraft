@@ -8,11 +8,13 @@ import {
   Download,
   BookOpen,
   Upload,
+  Feather,
+  CalendarClock,
 } from 'lucide-react';
 
 interface NavbarProps {
-  activeView: 'books' | 'play' | 'editor' | 'assets';
-  onSelectView: (view: 'books' | 'play' | 'editor' | 'assets') => void;
+  activeView: 'books' | 'play' | 'editor' | 'assets' | 'diary' | 'timeline';
+  onSelectView: (view: 'books' | 'play' | 'editor' | 'assets' | 'diary' | 'timeline') => void;
   onOpenAiSettings: () => void;
   onQuickExport: () => void;
   onOpenStoryImport?: () => void;
@@ -98,6 +100,31 @@ export const Navbar: React.FC<NavbarProps> = ({
           >
             <FolderKanban className="w-3.5 h-3.5" />
             <span>Asset Library</span>
+          </button>
+          <button
+            onClick={() => onSelectView('diary')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+              activeView === 'diary'
+                ? 'bg-amber-500 text-slate-950 font-semibold shadow-sm'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+            title="Open book-specific Personal Diary"
+          >
+            <Feather className="w-3.5 h-3.5" />
+            <span>Diary</span>
+          </button>
+          <button
+            onClick={() => onSelectView('timeline')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+              activeView === 'timeline'
+                ? 'bg-amber-500 text-slate-950 font-semibold shadow-sm'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+            title="Open Timeline & Schedule Engine"
+          >
+            <CalendarClock className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">Timeline &amp; Schedule</span>
+            <span className="xl:hidden">Schedule</span>
           </button>
         </nav>
 

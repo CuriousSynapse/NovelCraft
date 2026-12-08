@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookCanonConfig,
   BookCanonDeviation,
@@ -7,17 +7,25 @@ import {
   CanonCollection,
   CanonEntityCategory,
   CanonEntityEntry,
+  CanonImportBatchSummary,
+  CanonImportRollbackBackup,
+  CanonImportValidationResult,
   CanonVerificationStatus,
   ImportedStoryRecord,
 } from '../../types/vn';
 import {
+  applyValidatedCanonImportEntries,
   collectEffectiveBookDeviations,
   createCanonCollection,
   deleteCanonEntryFromCollection,
-  importCanonEntriesFromText,
+  detectCanonImportBatches,
+  loadCanonRollbackBackups,
+  restoreCanonRollbackBackup,
+  rollbackCanonImportBatch,
   saveCanonCollections,
   searchCanonEntries,
   upsertCanonEntryInCollection,
+  validateAndParseCanonImport,
 } from '../../services/canonKnowledgeService';
 import {
   ExternalCanonLookupResult,
@@ -27,14 +35,18 @@ import {
   AlertTriangle,
   BookMarked,
   CheckCircle2,
+  Download,
   ExternalLink,
+  FileText,
   GitBranch,
   Globe,
+  History,
   Library,
   Loader2,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -54,7 +66,7 @@ interface CanonKnowledgeModalProps {
   onClose: () => void;
 }
 
-type CanonTab = 'browse' | 'deviations' | 'add_import' | 'lookup';
+type CanonTab = 'browse' | 'deviations' | 'add_import' | 'lookup' | 'rollback';
 
 const CATEGORY_LABELS: Record<CanonEntityCategory, string> = {
   character: 'Character',
@@ -124,6 +136,18 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
   // Batch import state
   const [importText, setImportText] = useState('');
   const [importSourceLabel, setImportSourceLabel] = useState('User Reference Notes');
+  const [importFileName, setImportFileName] = useState<string | null>(null);
+  const [pendingImportPreview, setPendingImportPreview] =
+    useState<CanonImportValidationResult | null>(null);
+  const [importValidationErrors, setImportValidationErrors] = useState<string[]>([]);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Import rollback & forensic audit state
+  const [rollbackBackups, setRollbackBackups] = useState<CanonImportRollbackBackup[]>([]);
+  const [selectedRollbackBatchKey, setSelectedRollbackBatchKey] = useState<string | null>(null);
+  const [rollbackPreviewSearch, setRollbackPreviewSearch] = useState('');
+  const [pendingRollbackConfirmKey, setPendingRollbackConfirmKey] = useState<string | null>(null);
+  const [isRollingBack, setIsRollingBack] = useState(false);
 
   // Book-specific AU deviation form state
   const [devEntityName, setDevEntityName] = useState('');
@@ -145,6 +169,50 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
   const filteredEntries = useMemo(() => {
     return searchCanonEntries(activeCollection, searchQuery, categoryFilter);
   }, [activeCollection, searchQuery, categoryFilter]);
+
+  const detectedBatches = useMemo(
+    () => detectCanonImportBatches(collections),
+    [collections]
+  );
+
+  const suspiciousBatches = useMemo(
+    () =>
+      detectedBatches.filter(
+        (b) => b.looksLikePlainTextMisparse || b.entryCount >= 10
+      ),
+    [detectedBatches]
+  );
+
+  const activeRollbackBatch: CanonImportBatchSummary | null = useMemo(() => {
+    if (detectedBatches.length === 0) return null;
+    if (selectedRollbackBatchKey) {
+      const match = detectedBatches.find((b) => b.batchKey === selectedRollbackBatchKey);
+      if (match) return match;
+    }
+    return detectedBatches[0];
+  }, [detectedBatches, selectedRollbackBatchKey]);
+
+  const filteredRollbackPreview = useMemo(() => {
+    if (!activeRollbackBatch) return [];
+    const q = rollbackPreviewSearch.trim().toLowerCase();
+    if (!q) return activeRollbackBatch.allEntriesPreview;
+    return activeRollbackBatch.allEntriesPreview.filter(
+      (item) =>
+        item.canonicalName.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q)
+    );
+  }, [activeRollbackBatch, rollbackPreviewSearch]);
+
+  useEffect(() => {
+    let mounted = true;
+    loadCanonRollbackBackups().then((items) => {
+      if (mounted) setRollbackBackups(items);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const effectiveDeviations = useMemo(() => {
     return collectEffectiveBookDeviations({
@@ -337,26 +405,160 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
     await persistCollections(nextCols, `Removed "${entry.canonicalName}" from canon collection.`);
   };
 
-  const handleBatchImport = async () => {
-    if (!activeCollection || !importText.trim()) return;
-    const { updatedCollection, importedCount } = importCanonEntriesFromText(
-      activeCollection,
-      importText,
-      importSourceLabel.trim() || 'User Imported Reference'
-    );
-    if (importedCount === 0) {
-      setErrorNotice(
-        'No valid entries found. Use JSON or lines formatted as "Name | category | attr: value | Description".'
-      );
+  const handleImportFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeCollection) return;
+
+    setErrorNotice(null);
+    setStatusNotice(null);
+    setImportValidationErrors([]);
+    setPendingImportPreview(null);
+
+    const extMatch = file.name.toLowerCase().match(/(\.[a-z0-9]+)$/);
+    const ext = extMatch ? extMatch[1] : '';
+    if (ext !== '.json' && ext !== '.txt' && ext !== '.notes') {
+      const msg = `Unsupported file "${file.name}". Only structured .json or formatted .txt/.notes ("Name | category | attr: value | Description") files are allowed.`;
+      setErrorNotice(msg);
+      setImportValidationErrors([msg]);
       return;
     }
-    const nextCols = collections.map((c) => (c.id === updatedCollection.id ? updatedCollection : c));
+
+    try {
+      const text = await file.text();
+      setImportFileName(file.name);
+      setImportText(text);
+      if (
+        !importSourceLabel.trim() ||
+        importSourceLabel === 'User Reference Notes'
+      ) {
+        setImportSourceLabel(file.name);
+      }
+
+      const validation = validateAndParseCanonImport(activeCollection, text, {
+        fileName: file.name,
+        sourceLabel: file.name,
+      });
+      if (!validation.ok) {
+        setErrorNotice(validation.error || 'Import file failed validation. No records were created.');
+        setImportValidationErrors(validation.errors);
+        return;
+      }
+      setPendingImportPreview(validation);
+    } catch (err: any) {
+      setErrorNotice(err?.message || `Failed to read "${file.name}". No records were created.`);
+    }
+  };
+
+  const commitValidatedImport = async (validation: CanonImportValidationResult) => {
+    if (!activeCollection || !validation.ok || validation.entries.length === 0) return;
+    const updatedCollection = applyValidatedCanonImportEntries(
+      activeCollection,
+      validation.entries
+    );
+    const nextCols = collections.map((c) =>
+      c.id === updatedCollection.id ? updatedCollection : c
+    );
     await persistCollections(
       nextCols,
-      `Imported ${importedCount} canon entries into "${activeCollection.name}".`
+      `Imported ${validation.entries.length} validated canon entries into "${activeCollection.name}" (Batch: ${validation.batchId}).`
     );
     setImportText('');
+    setImportFileName(null);
+    setPendingImportPreview(null);
+    setImportValidationErrors([]);
     setActiveTab('browse');
+  };
+
+  const handleBatchImport = async (forcePreviewOnly: boolean = false) => {
+    if (!activeCollection) return;
+    setErrorNotice(null);
+    setStatusNotice(null);
+    setImportValidationErrors([]);
+
+    const validation = validateAndParseCanonImport(activeCollection, importText, {
+      fileName: importFileName || undefined,
+      sourceLabel: importSourceLabel.trim() || importFileName || 'User Imported Reference',
+    });
+
+    if (!validation.ok) {
+      setPendingImportPreview(null);
+      setErrorNotice(validation.error || 'Import rejected. No records were created.');
+      setImportValidationErrors(validation.errors);
+      return;
+    }
+
+    if (forcePreviewOnly || validation.requiresConfirmation || Boolean(importFileName)) {
+      setPendingImportPreview(validation);
+      return;
+    }
+
+    await commitValidatedImport(validation);
+  };
+
+  const downloadJsonBackup = (fileName: string, payload: unknown) => {
+    try {
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setErrorNotice('Failed to export JSON backup file.');
+    }
+  };
+
+  const handleConfirmRollbackBatch = async (batch: CanonImportBatchSummary) => {
+    if (pendingRollbackConfirmKey !== batch.batchKey) return;
+    setIsRollingBack(true);
+    setErrorNotice(null);
+    setStatusNotice(null);
+    try {
+      const result = await rollbackCanonImportBatch({
+        collections,
+        batchKey: batch.batchKey,
+        confirmed: true,
+      });
+      await onUpdateCollections(result.updatedCollections);
+      const refreshedBackups = await loadCanonRollbackBackups();
+      setRollbackBackups(refreshedBackups);
+      setPendingRollbackConfirmKey(null);
+      setSelectedRollbackBatchKey(null);
+      setRollbackPreviewSearch('');
+      setStatusNotice(
+        `Safely removed ${result.removedCount} imported records from "${batch.collectionName}" and saved a recoverable backup (${result.backup.backupId}). ${result.preservedCount} pre-existing records were preserved.`
+      );
+    } catch (err: any) {
+      setErrorNotice(err?.message || 'Failed to roll back import batch.');
+    } finally {
+      setIsRollingBack(false);
+    }
+  };
+
+  const handleRestoreBackup = async (backup: CanonImportRollbackBackup) => {
+    setIsRollingBack(true);
+    setErrorNotice(null);
+    setStatusNotice(null);
+    try {
+      const result = await restoreCanonRollbackBackup({
+        collections,
+        backupId: backup.backupId,
+      });
+      await onUpdateCollections(result.updatedCollections);
+      setStatusNotice(
+        `Restored ${result.restoredCount} records into "${backup.collectionName}" from backup ${backup.backupId}.`
+      );
+    } catch (err: any) {
+      setErrorNotice(err?.message || 'Failed to restore rollback backup.');
+    } finally {
+      setIsRollingBack(false);
+    }
   };
 
   const handleAddDeviation = async (e: React.FormEvent) => {
@@ -591,9 +793,16 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
               },
               { id: 'add_import', label: editingEntryId ? 'Edit Entry' : 'Add / Import Facts', icon: Upload },
               { id: 'lookup', label: 'External Reference Lookup', icon: Globe },
+              {
+                id: 'rollback',
+                label: `Import Rollback & Audit${detectedBatches.length > 0 ? ` (${detectedBatches.length})` : ''}`,
+                icon: History,
+              },
             ].map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
+              const isAlertRollback =
+                tab.id === 'rollback' && suspiciousBatches.length > 0 && !isActive;
               return (
                 <button
                   key={tab.id}
@@ -602,6 +811,8 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
                     isActive
                       ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50'
+                      : isAlertRollback
+                      ? 'bg-red-500/15 hover:bg-red-500/25 text-red-200 border border-red-500/40'
                       : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800'
                   }`}
                 >
@@ -612,6 +823,39 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
             })}
           </div>
         </div>
+
+        {/* Non-destructive suspicious batch alert banner */}
+        {suspiciousBatches.length > 0 && activeTab !== 'rollback' && (
+          <div className="px-6 pt-3">
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-amber-100">
+                    Detected {suspiciousBatches[0].entryCount} batch-imported records in "{suspiciousBatches[0].collectionName}"
+                    {suspiciousBatches[0].looksLikePlainTextMisparse
+                      ? ' (looks like a misparsed plain-text .txt import)'
+                      : ''}
+                  </p>
+                  <p className="text-[11px] text-amber-200/80">
+                    No records have been modified. Inspect the affected records and confirm a safe rollback (saving a backup first) while keeping all {suspiciousBatches[0].preExistingCount} pre-existing records intact.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedRollbackBatchKey(suspiciousBatches[0].batchKey);
+                  setPendingRollbackConfirmKey(null);
+                  setActiveTab('rollback');
+                }}
+                className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs shrink-0 cursor-pointer"
+              >
+                Inspect &amp; Roll Back Batch
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Notices */}
         {(statusNotice || errorNotice) && (
@@ -632,15 +876,39 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
               </div>
             )}
             {errorNotice && (
-              <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-xs flex items-center justify-between">
-                <span className="flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  {errorNotice}
-                </span>
+              <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-xs flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-1.5 min-w-0">
+                    <p className="leading-relaxed break-words">{errorNotice}</p>
+                    {(errorNotice.includes('402') ||
+                      errorNotice.toLowerCase().includes('prepayment credits') ||
+                      errorNotice.toLowerCase().includes('quota')) && (
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-200/90">
+                        <span>
+                          Local canon entries and manual/batch imports continue working without API credits.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (lookupQuery.trim() && !entryName.trim()) {
+                              setEntryName(lookupQuery.trim());
+                            }
+                            setErrorNotice(null);
+                            setActiveTab('add_import');
+                          }}
+                          className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 hover:bg-amber-500/30 font-medium cursor-pointer"
+                        >
+                          Add "{lookupQuery.trim() || 'Entry'}" Manually
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
                 <button
                   type="button"
                   onClick={() => setErrorNotice(null)}
-                  className="text-red-300/70 hover:text-red-200 cursor-pointer"
+                  className="text-red-300/70 hover:text-red-200 cursor-pointer shrink-0"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -1056,16 +1324,58 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
               </form>
 
               <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                <h3 className="text-xs font-bold text-slate-100 uppercase tracking-wider flex items-center gap-1.5">
-                  <Upload className="w-4 h-4 text-cyan-400" />
-                  Import Reference JSON or Notes
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold text-slate-100 uppercase tracking-wider flex items-center gap-1.5">
+                    <Upload className="w-4 h-4 text-cyan-400" />
+                    Import Reference JSON or Notes
+                  </h3>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={importFileInputRef}
+                      type="file"
+                      accept=".json,.txt,.notes"
+                      onChange={handleImportFileSelected}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => importFileInputRef.current?.click()}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-cyan-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      Upload .json / .txt / .notes
+                    </button>
+                    {importFileName && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImportFileName(null);
+                          setPendingImportPreview(null);
+                          setImportValidationErrors([]);
+                        }}
+                        className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                      >
+                        Clear File
+                      </button>
+                    )}
+                  </div>
+                </div>
+
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Paste JSON or line-based notes formatted as:{' '}
+                  Paste valid JSON (<code className="text-cyan-300">[{'{'} "canonicalName", "category", "attributes", "description" {'}'}]</code>) or strictly pipe-delimited notes formatted as:{' '}
                   <code className="text-cyan-300">
                     Name | category | attr: value; attr2: value2 | Description
                   </code>
+                  . Plain prose files are rejected atomically before any records are created.
                 </p>
+
+                {importFileName && (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-[11px] text-cyan-200 flex items-center justify-between">
+                    <span>Selected file: <strong>{importFileName}</strong></span>
+                    <span>{importText.split(/\r?\n/).length} lines</span>
+                  </div>
+                )}
+
                 <input
                   type="text"
                   value={importSourceLabel}
@@ -1074,21 +1384,118 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                   className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
                 />
                 <textarea
-                  rows={10}
+                  rows={8}
                   value={importText}
-                  onChange={(e) => setImportText(e.target.value)}
+                  onChange={(e) => {
+                    setImportText(e.target.value);
+                    setPendingImportPreview(null);
+                    setImportValidationErrors([]);
+                  }}
                   placeholder={
                     'Vin | character | metal: Allomancer (Mistborn) | Street urchin turned Mistborn in Luthadel.\nLuthadel | location | empire: Final Empire | Capital city of the Final Empire.'
                   }
                   className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-100"
                 />
-                <button
-                  type="button"
-                  onClick={handleBatchImport}
-                  className="w-full py-2 bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs rounded-xl cursor-pointer"
-                >
-                  Import Entries into {activeCollection?.name || 'Collection'}
-                </button>
+
+                {importValidationErrors.length > 0 && (
+                  <div className="p-3 rounded-xl bg-red-950/40 border border-red-500/40 space-y-1.5 text-[11px] text-red-200">
+                    <p className="font-semibold text-red-100">
+                      Validation Failed — 0 records created:
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5 max-h-32 overflow-y-auto font-mono">
+                      {importValidationErrors.map((errMsg, idx) => (
+                        <li key={idx}>{errMsg}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {pendingImportPreview && pendingImportPreview.ok && (
+                  <div className="p-3 rounded-xl bg-cyan-950/30 border border-cyan-500/40 space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-cyan-100">
+                          Import Preview Ready: {pendingImportPreview.entries.length} Valid{' '}
+                          {pendingImportPreview.format === 'json' ? 'JSON' : 'Line-Note'} Entries
+                        </p>
+                        <p className="text-[11px] text-cyan-200/80">
+                          Target: {activeCollection?.name} • Batch ID: {pendingImportPreview.batchId} •{' '}
+                          {pendingImportPreview.requiresConfirmation
+                            ? 'Large import confirmation required before saving.'
+                            : 'Review entries below and confirm.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setPendingImportPreview(null)}
+                        className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                      {pendingImportPreview.entries.slice(0, 15).map((entry, idx) => (
+                        <div
+                          key={entry.id}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <div className="truncate">
+                            <span className="text-slate-500 mr-1.5">#{idx + 1}</span>
+                            <span className="font-semibold text-slate-100">
+                              {entry.canonicalName}
+                            </span>
+                            <span className="text-slate-400 ml-2 truncate">
+                              — {entry.description}
+                            </span>
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 text-[10px] shrink-0">
+                            {entry.category}
+                          </span>
+                        </div>
+                      ))}
+                      {pendingImportPreview.entries.length > 15 && (
+                        <p className="text-[11px] text-cyan-300/80 italic px-1">
+                          ...and {pendingImportPreview.entries.length - 15} more validated entries.
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => commitValidatedImport(pendingImportPreview)}
+                        className="flex-1 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs rounded-xl cursor-pointer"
+                      >
+                        Confirm Import ({pendingImportPreview.entries.length} Entries)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPendingImportPreview(null)}
+                        className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded-xl cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleBatchImport(true)}
+                    disabled={!importText.trim()}
+                    className="px-3 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 font-medium text-xs rounded-xl cursor-pointer"
+                  >
+                    Validate &amp; Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleBatchImport(false)}
+                    disabled={!importText.trim()}
+                    className="flex-1 py-2 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl cursor-pointer"
+                  >
+                    Validate &amp; Import into {activeCollection?.name || 'Collection'}
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1240,6 +1647,265 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                         </div>
                       </div>
                     )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'rollback' && (
+            <div className="space-y-4">
+              <div className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-100 space-y-1">
+                <p className="font-semibold flex items-center gap-1.5">
+                  <History className="w-4 h-4 text-amber-400" />
+                  Forensic Import Inspection &amp; Safe Batch Rollback
+                </p>
+                <p className="text-[11px] text-amber-200/80">
+                  Identifies records created by a specific batch import (via batch ID, import timestamp, and indexed ID token) without touching pre-existing verified canon, manual custom entries, books, story progress, characters, or assets. A recoverable JSON backup is automatically saved before any deletion.
+                </p>
+              </div>
+
+              {detectedBatches.length === 0 ? (
+                <div className="p-8 text-center border border-dashed border-slate-800 rounded-xl text-xs text-slate-400 space-y-1.5">
+                  <p className="font-medium text-slate-300">No batch-imported canon records detected.</p>
+                  <p className="text-[11px]">
+                    All existing entries appear to be curated canon seeds, cached external lookups, or individual manual entries.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {/* Detected Batch Selector */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {detectedBatches.map((batch) => {
+                      const isSelected = activeRollbackBatch?.batchKey === batch.batchKey;
+                      return (
+                        <button
+                          key={batch.batchKey}
+                          type="button"
+                          onClick={() => {
+                            setSelectedRollbackBatchKey(batch.batchKey);
+                            setPendingRollbackConfirmKey(null);
+                          }}
+                          className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer space-y-1.5 ${
+                            isSelected
+                              ? 'bg-slate-900 border-amber-500/60'
+                              : 'bg-slate-950 border-slate-800 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-100 truncate">
+                              {batch.collectionName} — {batch.sourceLabel}
+                            </span>
+                            {batch.looksLikePlainTextMisparse && (
+                              <span className="px-1.5 py-0.5 rounded bg-red-500/20 border border-red-500/40 text-[10px] font-semibold text-red-200 shrink-0">
+                                Likely .txt Misparse
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                            <span className="text-red-300 font-semibold">
+                              {batch.entryCount} records to remove
+                            </span>
+                            <span className="text-slate-500">•</span>
+                            <span className="text-emerald-300">
+                              {batch.preExistingCount} pre-existing preserved
+                            </span>
+                            <span className="text-slate-500">•</span>
+                            <span className="text-slate-400">
+                              {new Date(batch.createdAt).toLocaleString()}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Active Batch Inspection & Explicit Confirmation */}
+                  {activeRollbackBatch && (
+                    <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-100">
+                            Selected Batch: {activeRollbackBatch.entryCount} Records in "{activeRollbackBatch.collectionName}"
+                          </h3>
+                          <p className="text-[11px] text-slate-400">
+                            Source: {activeRollbackBatch.sourceLabel} • Imported:{' '}
+                            {new Date(activeRollbackBatch.createdAt).toLocaleString()} • Pre-existing untouched:{' '}
+                            <strong className="text-emerald-300">
+                              {activeRollbackBatch.preExistingCount}
+                            </strong>
+                            {activeRollbackBatch.plainTextPlaceholderCount > 0 && (
+                              <>
+                                {' '}
+                                • Plain-text placeholder/prose matches:{' '}
+                                <strong className="text-amber-300">
+                                  {activeRollbackBatch.plainTextPlaceholderCount}
+                                </strong>
+                              </>
+                            )}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadJsonBackup(
+                                `canon-batch-preview-${activeRollbackBatch.collectionId}.json`,
+                                {
+                                  exportedAt: new Date().toISOString(),
+                                  batch: activeRollbackBatch,
+                                }
+                              )
+                            }
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            Export Preview JSON
+                          </button>
+                          {pendingRollbackConfirmKey !== activeRollbackBatch.batchKey && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingRollbackConfirmKey(activeRollbackBatch.batchKey)
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-500/50 text-red-200 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Prepare Safe Rollback...
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {pendingRollbackConfirmKey === activeRollbackBatch.batchKey && (
+                        <div className="p-3.5 rounded-xl bg-red-950/40 border border-red-500/50 space-y-2.5">
+                          <p className="text-xs text-red-100 font-semibold">
+                            Confirm Removal of {activeRollbackBatch.entryCount} Batch-Imported Records
+                          </p>
+                          <p className="text-[11px] text-red-200/90 leading-relaxed">
+                            Only the <strong>{activeRollbackBatch.entryCount}</strong> records listed below will be deleted from{' '}
+                            <strong>{activeRollbackBatch.collectionName}</strong>. A recoverable backup will be saved automatically before deletion. All{' '}
+                            <strong>{activeRollbackBatch.preExistingCount}</strong> pre-existing canon records, plus all books, story progress, characters, assets, and settings, remain completely untouched.
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isRollingBack}
+                              onClick={() => handleConfirmRollbackBatch(activeRollbackBatch)}
+                              className="px-4 py-2 rounded-lg bg-red-500 hover:bg-red-400 disabled:opacity-50 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                            >
+                              {isRollingBack ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="w-3.5 h-3.5" />
+                              )}
+                              Confirm Rollback &amp; Save Backup (Remove {activeRollbackBatch.entryCount} Records)
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isRollingBack}
+                              onClick={() => setPendingRollbackConfirmKey(null)}
+                              className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                        <input
+                          type="text"
+                          value={rollbackPreviewSearch}
+                          onChange={(e) => setRollbackPreviewSearch(e.target.value)}
+                          placeholder={`Filter all ${activeRollbackBatch.entryCount} records selected for deletion...`}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-100"
+                        />
+                      </div>
+
+                      <div className="max-h-64 overflow-y-auto border border-slate-800 rounded-lg divide-y divide-slate-800/80 bg-slate-900/50">
+                        {filteredRollbackPreview.map((item, idx) => (
+                          <div
+                            key={item.id}
+                            className="px-3 py-2 text-[11px] flex items-start justify-between gap-3"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-2">
+                                <span className="text-slate-500 font-mono">#{idx + 1}</span>
+                                <span className="font-semibold text-slate-100 truncate">
+                                  {item.canonicalName}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] shrink-0">
+                                  {item.category}
+                                </span>
+                              </div>
+                              <p className="text-slate-400 truncate">{item.description}</p>
+                            </div>
+                            <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                              {item.id.slice(-14)}
+                            </span>
+                          </div>
+                        ))}
+                        {filteredRollbackPreview.length === 0 && (
+                          <p className="p-4 text-center text-xs text-slate-400">
+                            No records in this batch match "{rollbackPreviewSearch}".
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Saved Recoverable Backups */}
+              {rollbackBackups.length > 0 && (
+                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+                  <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                    <RotateCcw className="w-3.5 h-3.5 text-emerald-400" />
+                    Recoverable Rollback Backups ({rollbackBackups.length})
+                  </h3>
+                  <div className="space-y-2">
+                    {rollbackBackups.map((backup) => (
+                      <div
+                        key={backup.backupId}
+                        className="p-3 rounded-lg bg-slate-900 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                      >
+                        <div>
+                          <p className="font-semibold text-slate-100">
+                            {backup.collectionName} — {backup.deletedCount} records backed up
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            Source: {backup.sourceLabel} • Backed up:{' '}
+                            {new Date(backup.createdAt).toLocaleString()} • ID: {backup.backupId}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadJsonBackup(
+                                `canon-rollback-backup-${backup.backupId}.json`,
+                                backup
+                              )
+                            }
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] flex items-center gap-1 cursor-pointer"
+                          >
+                            <Download className="w-3 h-3" />
+                            JSON
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isRollingBack}
+                            onClick={() => handleRestoreBackup(backup)}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            Restore Backup
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

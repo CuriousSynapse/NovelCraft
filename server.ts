@@ -1,10 +1,14 @@
-import express, { Request, Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import http from 'http';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import {
+  buildInteractionPromptSection,
+  buildInteractionRedetectPrompt,
+} from './src/services/interactionDetectionService';
 
 dotenv.config();
 
@@ -227,11 +231,191 @@ function hasValidTurnProse(parsed: any): boolean {
   );
 }
 
+interface ParsedGeminiError {
+  statusCode: number;
+  apiStatus?: string;
+  errorCode:
+    | 'PREPAYMENT_CREDITS_DEPLETED'
+    | 'QUOTA_EXCEEDED'
+    | 'AUTH_ERROR'
+    | 'MODEL_NOT_FOUND'
+    | 'SERVICE_UNAVAILABLE'
+    | 'TIMEOUT'
+    | 'PROVIDER_ERROR';
+  userMessage: string;
+  rawInnerMessage: string;
+  isInsufficientBalance: boolean;
+  isTerminalAuthOrBilling: boolean;
+  failureCategory: 'response_timeout' | 'connection_timeout' | 'provider_error';
+  failureState?: string;
+}
+
+function parseGeminiApiError(err: any, featureLabel = 'Gemini AI request'): ParsedGeminiError {
+  const rawErrMsg = String(err?.message || err || '').trim();
+  let parsedCode = Number(err?.status || err?.code || 0) || 0;
+  let apiStatus = typeof err?.status === 'string' ? err.status : '';
+  let innerMsg = rawErrMsg;
+
+  const jsonStart = rawErrMsg.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(rawErrMsg.slice(jsonStart));
+      const errObj = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+      if (typeof errObj?.code === 'number' && !parsedCode) {
+        parsedCode = errObj.code;
+      } else if (typeof errObj?.code === 'number' && errObj.code >= 400) {
+        parsedCode = errObj.code;
+      }
+      if (typeof errObj?.status === 'string' && errObj.status) {
+        apiStatus = errObj.status;
+      }
+      if (typeof errObj?.message === 'string' && errObj.message.trim()) {
+        innerMsg = errObj.message.trim();
+      }
+    } catch {
+      // Keep rawErrMsg when not JSON
+    }
+  }
+
+  const lowerMsg = `${innerMsg} ${rawErrMsg}`.toLowerCase();
+  const failureCategory =
+    err?.failureCategory || (err?.isTimeout ? 'response_timeout' : 'provider_error');
+  const failureState = err?.failureState;
+
+  if (err?.isTimeout) {
+    return {
+      statusCode: 504,
+      apiStatus,
+      errorCode: 'TIMEOUT',
+      userMessage: innerMsg || `${featureLabel} timed out. Please try again.`,
+      rawInnerMessage: innerMsg,
+      isInsufficientBalance: false,
+      isTerminalAuthOrBilling: false,
+      failureCategory,
+      failureState,
+    };
+  }
+
+  if (
+    parsedCode === 402 ||
+    lowerMsg.includes('prepayment credits are depleted') ||
+    lowerMsg.includes('credits are depleted') ||
+    lowerMsg.includes('billing#prepay')
+  ) {
+    return {
+      statusCode: 402,
+      apiStatus: apiStatus || 'RESOURCE_EXHAUSTED',
+      errorCode: 'PREPAYMENT_CREDITS_DEPLETED',
+      userMessage:
+        'Gemini API prepayment credits are depleted (HTTP 402). Manage your project billing at https://ai.studio/projects or select a billing-enabled GEMINI_API_KEY in Settings > Secrets.',
+      rawInnerMessage: innerMsg,
+      isInsufficientBalance: true,
+      isTerminalAuthOrBilling: true,
+      failureCategory: 'provider_error',
+      failureState,
+    };
+  }
+
+  if (
+    parsedCode === 401 ||
+    parsedCode === 403 ||
+    (parsedCode === 400 && (lowerMsg.includes('api key') || lowerMsg.includes('api_key'))) ||
+    rawErrMsg.includes('API_KEY_INVALID') ||
+    rawErrMsg.includes('PERMISSION_DENIED') ||
+    apiStatus === 'PERMISSION_DENIED'
+  ) {
+    return {
+      statusCode: parsedCode === 400 ? 400 : 403,
+      apiStatus: apiStatus || 'PERMISSION_DENIED',
+      errorCode: 'AUTH_ERROR',
+      userMessage:
+        'Gemini API authentication error. Please verify your GEMINI_API_KEY in Settings > Secrets.',
+      rawInnerMessage: innerMsg,
+      isInsufficientBalance: false,
+      isTerminalAuthOrBilling: true,
+      failureCategory: 'provider_error',
+      failureState,
+    };
+  }
+
+  if (parsedCode === 429 || apiStatus === 'RESOURCE_EXHAUSTED' || lowerMsg.includes('quota')) {
+    return {
+      statusCode: 429,
+      apiStatus: apiStatus || 'RESOURCE_EXHAUSTED',
+      errorCode: 'QUOTA_EXCEEDED',
+      userMessage:
+        'Gemini API rate limit or quota exceeded (HTTP 429). Please wait a moment, verify billing/quota in Settings > Secrets, or switch to Flash Lite / DeepSeek.',
+      rawInnerMessage: innerMsg,
+      isInsufficientBalance: false,
+      isTerminalAuthOrBilling: false,
+      failureCategory: 'provider_error',
+      failureState,
+    };
+  }
+
+  if (parsedCode === 404 || apiStatus === 'NOT_FOUND') {
+    return {
+      statusCode: 404,
+      apiStatus: apiStatus || 'NOT_FOUND',
+      errorCode: 'MODEL_NOT_FOUND',
+      userMessage: `Requested Gemini model was not found or is unsupported (${innerMsg.slice(0, 140)}).`,
+      rawInnerMessage: innerMsg,
+      isInsufficientBalance: false,
+      isTerminalAuthOrBilling: false,
+      failureCategory: 'provider_error',
+      failureState,
+    };
+  }
+
+  if (parsedCode === 503 || apiStatus === 'UNAVAILABLE' || rawErrMsg.includes('UNAVAILABLE')) {
+    return {
+      statusCode: 503,
+      apiStatus: apiStatus || 'UNAVAILABLE',
+      errorCode: 'SERVICE_UNAVAILABLE',
+      userMessage:
+        'Gemini model is temporarily unavailable due to high demand (HTTP 503). Please retry or use Flash Lite.',
+      rawInnerMessage: innerMsg,
+      isInsufficientBalance: false,
+      isTerminalAuthOrBilling: false,
+      failureCategory: 'provider_error',
+      failureState,
+    };
+  }
+
+  return {
+    statusCode: parsedCode >= 400 && parsedCode < 600 ? parsedCode : 502,
+    apiStatus,
+    errorCode: 'PROVIDER_ERROR',
+    userMessage: innerMsg
+      ? `${featureLabel} failed: ${innerMsg.slice(0, 220)}`
+      : `${featureLabel} failed. Please try again.`,
+    rawInnerMessage: innerMsg,
+    isInsufficientBalance: false,
+    isTerminalAuthOrBilling: false,
+    failureCategory,
+    failureState,
+  };
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  const PORT = parseInt(process.env.PORT || '3000', 10);
+  const getArgValue = (flag: string): string | undefined => {
+    const idx = process.argv.indexOf(flag);
+    if (idx !== -1 && process.argv[idx + 1] && !process.argv[idx + 1].startsWith('-')) {
+      return process.argv[idx + 1];
+    }
+    const eq = process.argv.find((arg) => arg.startsWith(`${flag}=`));
+    return eq ? eq.slice(flag.length + 1) : undefined;
+  };
   const isProd = process.env.NODE_ENV === 'production';
+  const cliPort = getArgValue('--port') || getArgValue('-p');
+  const cliHost = getArgValue('--host');
+  const envPort = process.env.PORT;
+  // In dev inside Cloud Run/AI Studio, PORT=8080 may be inherited from nginx; dev must listen on 3000.
+  const rawPort = cliPort || (!isProd && envPort === '8080' ? '3000' : envPort) || '3000';
+  const PORT = parseInt(rawPort, 10) || 3000;
+  const HOST = cliHost && cliHost !== 'true' ? cliHost : '0.0.0.0';
 
   app.use(express.json({ limit: '50mb' }));
 
@@ -424,13 +608,17 @@ async function startServer() {
         lastError = err;
         lastFailureState =
           err?.failureState || (chunksReceived + thoughtChunksReceived > 0 ? 'stream_stalled' : 'no_first_chunk');
-        if (chunksReceived + thoughtChunksReceived > 0 && lastFailureState === 'stream_stalled') {
+        if (
+          parseGeminiApiError(err, 'Gemini diagnostic').isTerminalAuthOrBilling ||
+          (chunksReceived + thoughtChunksReceived > 0 && lastFailureState === 'stream_stalled')
+        ) {
           break;
         }
       }
     }
 
-    return res.status(Number(lastError?.status) || 502).json({
+    const mappedDiag = parseGeminiApiError(lastError, 'Gemini diagnostic');
+    return res.status(mappedDiag.statusCode).json({
       success: false,
       provider: 'gemini',
       model: candidateModels[candidateModels.length - 1],
@@ -442,8 +630,10 @@ async function startServer() {
       chunksReceived: 0,
       totalDurationMs: Date.now() - startedAt,
       failureState: lastFailureState,
-      failureCategory: lastError?.failureCategory || 'provider_error',
-      error: String(lastError?.message || 'Gemini diagnostic request failed.').slice(0, 300),
+      failureCategory: mappedDiag.failureCategory,
+      isInsufficientBalance: mappedDiag.isInsufficientBalance,
+      errorCode: mappedDiag.errorCode,
+      error: mappedDiag.userMessage,
     });
   });
 
@@ -454,8 +644,13 @@ async function startServer() {
       registeredBackgrounds,
       registeredCharacters,
       currentScene,
+      manualLocationOverride,
       history,
       playerAction,
+      playerActionKind,
+      continuationDirective,
+      locationTransitionTarget,
+      locationTransitionPrompt,
       aiDirectionText,
       storyPremise,
       storyBibleText,
@@ -463,6 +658,9 @@ async function startServer() {
       storySoFarSummary,
       continuityRules,
       storyMemoryPrompt,
+      dialogueSuggestionPrompt,
+      continuityCorrectionFeedback,
+      repetitionCorrectionFeedback,
       canonKnowledgePrompt,
       gameBibleText,
       playerCharacterProfile,
@@ -473,6 +671,8 @@ async function startServer() {
       inactivityTimeoutMs,
       firstTokenTimeoutMs,
       bookId = 'active_book',
+      registeredInteractions = [],
+      activeInteraction = null,
       requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     } = req.body;
 
@@ -505,17 +705,72 @@ async function startServer() {
       180_000
     );
 
-    // Format strict asset registry constraints for the AI
-    const backgroundsList = registeredBackgrounds
-      .map((bg: any) => `- ID: "${bg.id}" (Name: ${bg.name}, Tags: ${bg.tags?.join(', ') || 'none'})`)
-      .join('\n');
+    // Format strict asset registry constraints grouped by Category -> Physical Location -> Visual Variants
+    const backgroundsList = (() => {
+      if (!Array.isArray(registeredBackgrounds) || registeredBackgrounds.length === 0) {
+        return 'none registered yet';
+      }
+      const grouped = new Map<
+        string,
+        { category: string; physicalLocation: string; variants: string[]; desc?: string; aliases: Set<string> }
+      >();
+      for (const bg of registeredBackgrounds) {
+        const phys = String(bg.physicalLocation || bg.name || bg.id || '').trim();
+        const cat = String(bg.category || 'Other / Custom').trim();
+        const key = `${cat.toLowerCase()}::${phys.toLowerCase()}`;
+        const variantStr = bg.visualVariant
+          ? `"${bg.id}" (${bg.visualVariant})`
+          : `"${bg.id}"`;
+        const existing = grouped.get(key);
+        if (existing) {
+          existing.variants.push(variantStr);
+          if (!existing.desc && bg.description) existing.desc = String(bg.description).trim();
+          for (const a of bg.aliases || []) existing.aliases.add(String(a).trim());
+        } else {
+          grouped.set(key, {
+            category: cat,
+            physicalLocation: phys,
+            variants: [variantStr],
+            desc: bg.description ? String(bg.description).trim() : undefined,
+            aliases: new Set((bg.aliases || []).map((a: any) => String(a).trim()).filter(Boolean)),
+          });
+        }
+      }
+      return Array.from(grouped.values())
+        .map((g) => {
+          const aliasPart =
+            g.aliases.size > 0 ? ` | Aliases: ${Array.from(g.aliases).slice(0, 4).join(', ')}` : '';
+          const descPart = g.desc ? ` | Description: ${g.desc.slice(0, 140)}` : '';
+          return `- [${g.category}] Physical Location: "${g.physicalLocation}" | Variants: [${g.variants.join(', ')}]${aliasPart}${descPart}`;
+        })
+        .join('\n');
+    })();
 
     const charactersList = registeredCharacters
       .map((char: any) => {
         const expressions = Object.keys(char.expressions || {}).join(', ');
-        return `- ID: "${char.id}" (Name: ${char.name}, Available Expressions: [${expressions}])`;
+        const outfitsPart = char.outfitsDescription
+          ? `, Outfits: [${char.outfitsDescription}]`
+          : '';
+        return `- ID: "${char.id}" (Name: ${char.name}, Available Expressions: [${expressions}]${outfitsPart})`;
       })
       .join('\n');
+
+    const hasRegisteredInteractions =
+      Array.isArray(registeredInteractions) && registeredInteractions.length > 0;
+    const builtInteractionPrompt = hasRegisteredInteractions
+      ? buildInteractionPromptSection({
+          registeredInteractions,
+          activeInteraction,
+        })
+      : { rulesSection: '', contextSection: '', schemaField: '' };
+    const interactionsContextSection = builtInteractionPrompt.contextSection;
+    const interactionsRulesSection = builtInteractionPrompt.rulesSection
+      ? `\n\n${builtInteractionPrompt.rulesSection}`
+      : '';
+    const interactionsSchemaField = builtInteractionPrompt.schemaField
+      ? `${builtInteractionPrompt.schemaField}\n`
+      : '';
 
     // Section 0: Game Bible & Operational Instructions
     const gameBibleSection = gameBibleText
@@ -577,7 +832,7 @@ async function startServer() {
 
     const storyMemorySection =
       typeof storyMemoryPrompt === 'string' && storyMemoryPrompt.trim()
-        ? storyMemoryPrompt.trim().slice(0, 7500)
+        ? storyMemoryPrompt.trim().slice(0, 12000)
         : '';
 
     const canonKnowledgeSection =
@@ -585,14 +840,36 @@ async function startServer() {
         ? canonKnowledgePrompt.trim().slice(0, 3200)
         : '';
 
-    // Section 4: Recent Conversation (last 10 turns, individually clipped to bound prompt size)
+    const dialogueSuggestionSection =
+      typeof dialogueSuggestionPrompt === 'string' && dialogueSuggestionPrompt.trim()
+        ? dialogueSuggestionPrompt.trim().slice(0, 3500)
+        : '';
+
+    const continuityCorrectionSection =
+      typeof continuityCorrectionFeedback === 'string' && continuityCorrectionFeedback.trim()
+        ? continuityCorrectionFeedback.trim().slice(0, 2000)
+        : '';
+
+    const continuationDirectiveSection =
+      typeof continuationDirective === 'string' && continuationDirective.trim()
+        ? continuationDirective.trim().slice(0, 2600)
+        : playerActionKind === 'continue_scene'
+        ? '=== INTERNAL CONTINUATION DIRECTIVE (NOT PLAYER DIALOGUE) ===\nThe player selected "Continue Scene". Move chronologically forward to the next story beat after the latest completed turn without repeating or paraphrasing the previous response.'
+        : '';
+
+    const repetitionCorrectionSection =
+      typeof repetitionCorrectionFeedback === 'string' && repetitionCorrectionFeedback.trim()
+        ? repetitionCorrectionFeedback.trim().slice(0, 2600)
+        : '';
+
+    // Section 4: Recent Conversation (last 20 turns, individually clipped to bound prompt size)
     const recentConvo = (history || [])
-      .slice(-10)
+      .slice(-20)
       .map((h: any) => {
         const lines: string[] = [];
-        if (h.narration) lines.push(`[Narrative]: ${String(h.narration).slice(0, 900)}`);
+        if (h.narration) lines.push(`[Narrative]: ${String(h.narration).slice(0, 1300)}`);
         if (h.dialogue) {
-          const dlg = String(h.dialogue).slice(0, 900);
+          const dlg = String(h.dialogue).slice(0, 1300);
           lines.push(h.speaker && h.speaker !== 'Narrator' ? `${h.speaker}: "${dlg}"` : dlg);
         }
         return lines.join('\n');
@@ -605,15 +882,33 @@ async function startServer() {
       currentScene?.name || currentScene?.backgroundId || 'Unspecified'
     }"\nLocation/Background ID: "${
       currentScene?.backgroundId || 'none'
-    }"\nCharacters on stage: ${JSON.stringify(currentScene?.characters || [])}`;
+    }"${
+      manualLocationOverride
+        ? `\nAUTHORITATIVE LOCATION LOCK: The user manually corrected the current physical location to "${
+            currentScene?.name || currentScene?.backgroundId || 'this location'
+          }". Keep sceneUpdate.transition=false and stay in this exact location unless the narrative genuinely establishes physical travel and arrival at a new destination.`
+        : ''
+    }\nCharacters on stage: ${JSON.stringify(currentScene?.characters || [])}`;
 
-    // Section 6: Player Action
-    const playerActionSection = `=== PLAYER ACTION ===\n"${playerAction || 'Continue the scene directly'}"`;
+    // Section 6: Player Action (canonical text verbatim — internal continuation instructions stay strictly separate)
+    const canonicalPlayerActionText =
+      typeof playerAction === 'string' && playerAction.trim()
+        ? playerAction.trim()
+        : 'Continue Scene';
+    const playerActionSection = `=== PLAYER ACTION ===\n"${canonicalPlayerActionText}"`;
+
+    // Section 6B: Explicit Go To Location transition directive (when player used Go To Location)
+    const locationTransitionSection =
+      typeof locationTransitionPrompt === 'string' && locationTransitionPrompt.trim()
+        ? locationTransitionPrompt.trim().slice(0, 2200)
+        : locationTransitionTarget && typeof locationTransitionTarget === 'object' && locationTransitionTarget.destinationName
+        ? `=== EXPLICIT PLAYER LOCATION TRANSITION REQUEST ===\nThe player explicitly chose to go to "${String(locationTransitionTarget.destinationName)}" (locationId: "${String(locationTransitionTarget.backgroundId || locationTransitionTarget.destinationId || '')}"). Narrate departing "${currentScene?.name || currentScene?.backgroundId || 'the previous location'}" and physically arriving at "${String(locationTransitionTarget.destinationName)}", emit "sceneUpdate": { "transition": true, "location": "${String(locationTransitionTarget.destinationName)}", "previousLocation": "${currentScene?.name || ''}", "locationId": "${String(locationTransitionTarget.backgroundId || locationTransitionTarget.destinationId || '')}", "reason": "physical_arrival" }, preserve fictional date/time unless travel realistically takes minutes, and do NOT teleport stationary NPCs from the previous location.`
+        : '';
 
     // Section 7: Optional Additional Player Direction (supplementary guidance only, strictly separate from playerAction)
     const aiDirectionSection =
       typeof aiDirectionText === 'string' && aiDirectionText.trim()
-        ? aiDirectionText.trim().slice(0, 2800)
+        ? aiDirectionText.trim().slice(0, 5200)
         : '';
 
     let narrativeStyleInstruction = '';
@@ -654,28 +949,38 @@ PRIORITY ORDER & CANON ENFORCEMENT (STRICT HIERARCHY):
 5. The recent conversation, current continuation point, current scene, and latest PLAYER ACTION define where the story directly continues without restarting the plot, ignoring prior events, or resetting character dynamics.
 6. ADDITIONAL PLAYER DIRECTION (if provided) is supplementary out-of-character guidance for style, pacing, and interpretation of THIS response ONLY. Never treat it as the protagonist's in-game action or dialogue, and if any direction conflicts with priorities 1–4, preserve the higher-priority rule/canon and satisfy the direction only as far as possible without contradicting it.
 
-${narrativeStyleInstruction}
+${narrativeStyleInstruction}${
+      dialogueSuggestionSection ? `\n\n${dialogueSuggestionSection}` : ''
+    }
 
 CRITICAL ASSET & LOCATION RULES:
-1. Prefer "backgroundId" from the registered backgrounds list when the scene takes place in one of those exact locations.
-2. When the narrative physically transitions to a NEW location NOT in the registered backgrounds list (e.g., King's Cross Station, Diagon Alley, Hogsmeade, a new building or planet), create a clean snake_case "backgroundId" (e.g. "kings_cross_station"), set "locationName" to its proper display title (e.g. "King's Cross Station"), and provide a concise factual "locationDescription" derived strictly from the scene context. NEVER substitute an unrelated registered location ID.
-3. EXPLICIT SCENE TRANSITIONS ("sceneUpdate"): Include "sceneUpdate": { "transition": true|false, "location": "...", "previousLocation": "...", "locationId": "...", "sceneDescription": "...", "reason": "physical_arrival"|"within_same_location"|"dialogue_mention"|"memory_recall"|"scene_continuity", "arrivalSegmentIndex": 0 }.
-   - Set "sceneUpdate.transition": true ONLY when characters PHYSICALLY MOVE TO AND ARRIVE AT a different room, building, street, or distinct area.
-   - Set "sceneUpdate.transition": false (keeping CURRENT SCENE's location/backgroundId) when characters only move within the SAME room, merely mention another place in dialogue/thought, or recall a memory/flashback of another place.
-   - Preserve SPECIFIC sub-locations (e.g. "Hogwarts Corridor", "Great Hall", "Hogwarts Library", "Platform 9¾" instead of collapsing to generic "Hogwarts Castle" or "King's Cross Station").
+1. Prefer "backgroundId" from the registered physical locations list when the scene takes place in one of those locations, selecting the visual variant that best matches the time of day and lighting.
+2. When the narrative physically transitions to a NEW location NOT in the registered physical locations list, create a clean snake_case "backgroundId" (e.g. "kings_cross_station"), set "locationName" to its proper display title (e.g. "King's Cross Station"), and provide a concise factual "locationDescription" derived strictly from the scene context. NEVER substitute an unrelated registered location ID.
+3. EXPLICIT SCENE TRANSITIONS ("sceneUpdate"): Include "sceneUpdate": { "transition": true|false, "location": "...", "previousLocation": "...", "locationId": "...", "sceneDescription": "...", "reason": "physical_arrival"|"in_transit"|"within_same_location"|"dialogue_mention"|"memory_recall"|"uncertain"|"scene_continuity", "arrivalSegmentIndex": 0 }.
+   - Set "sceneUpdate.transition": true ("reason": "physical_arrival") ONLY when characters PHYSICALLY LEAVE the current location and ARRIVE AT a different physical location in this beat.
+   - Set "sceneUpdate.transition": false (keeping CURRENT SCENE's location/backgroundId) when:
+     * Characters begin travelling toward a destination without arriving yet ("reason": "in_transit").
+     * Characters only move within the SAME room/classroom/building ("reason": "within_same_location").
+     * Characters merely mention, discuss, or plan to visit another place ("reason": "dialogue_mention").
+     * Characters recall a memory, imagine, or hypothetically discuss another place ("reason": "memory_recall").
+     * Movement is suggested but destination or arrival is not established yet ("reason": "uncertain").
+   - Preserve SPECIFIC sub-locations (e.g. "Great Hall Corridor", "Great Hall", "Hogwarts Library", "Black Lake" instead of collapsing to generic "Hogwarts Castle").
    - If arrival occurs mid-response across multi-beat "segments", place "sceneUpdate" on the arrival segment (and set "arrivalSegmentIndex").
 4. For characters, prefer exact "characterId" from the registered characters list when matching an existing character. If a NEW named NPC appears on stage who is not registered yet, use a clean snake_case "characterId" (e.g. "luna_lovegood") and include their "characterName" (e.g. "Luna Lovegood").
 5. EMOTIONAL STATE VS. FACIAL EXPRESSION RULES (STRICT):
-   - Separate INTERNAL EMOTIONAL STATE ("emotion": e.g. "happy", "amused", "frustrated", "sad", "nervous", "embarrassed", "angry", "curious", "confident", "confused", "neutral") from VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed Available Expressions, or standard sprite mood if unregistered).
-   - Determine EACH character's emotion and expression solely from THAT character's own dialogue, physical actions, personality, and previous beat — NEVER project overall scene tension, dark atmosphere, or another character's anxiety onto someone who is speaking calmly.
+   - Separate INTERNAL EMOTIONAL STATE ("emotion": e.g. "happy", "amused", "grinning", "smiling", "laughing", "smirking", "frustrated", "sad", "nervous", "embarrassed", "angry", "curious", "confident", "confused", "neutral") from VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed Available Expressions, or standard sprite mood if unregistered).
+   - Match facial actions accurately: NEVER map a grin or smile to "raised_eyebrow" or "laughing", and NEVER map a raised eyebrow to "grinning" or "happy". If the narrative describes a grin, smile, laugh, or raised eyebrow, choose that character's exact matching expression (or "neutral" if unavailable).
+   - Determine EACH character's emotion and expression solely from THAT character's own dialogue, facial actions, and personality — NEVER project overall scene tension, lighthearted humor, or another character's laughter/anxiety onto a bystander or the protagonist.
    - Calm, logical, analytical, or matter-of-fact explanations MUST use "neutral" (or composed/thoughtful/confident if available for that character) — NEVER "uncertain", "worried", or "confused".
    - Do NOT equate questions with "confused", calm disagreement with "angry", a serious situation with "sad", or a mild remark with "surprised".
    - Only use an expression contrasting the dialogue when sarcasm, deception, or concealed emotion is explicitly written in prose.
-   - Retain a character's previous expression across consecutive sentences/beats when their emotional state has not meaningfully shifted.
+   - Retain an expression across consecutive segments within the same beat only when emotional state has not shifted, and return cleanly to "neutral" in new turns when prose returns to neutral.
 6. "position" must be strictly one of: "left", "center", "right".
-7. ONLY include characters physically present in this exact scene inside "characters" (do NOT carry over characters from previous locations who are no longer present).
-8. Set "protagonistEmotion" and "protagonistExpression" (and optional per-line fields) to reflect the protagonist's emotional reaction, strictly preferring an available expression slug from the protagonist's registered character entry if present.
-9. The AI must never invent image file paths or URLs.
+7. BEAT CHARACTER PRESENCE & STAGING (STRICT): Include EVERY character physically present and visible in this exact scene inside "characters" — INCLUDING silent characters sitting, reading, skipping stones, watching, or standing nearby (do NOT omit non-speaking physical occupants). EXCLUDE characters left behind at an earlier location, characters who physically walked out/departed, and characters merely mentioned in dialogue or memory.
+   - If character arrival/departure or location transition happens mid-response across multi-beat "segments", include optional "characters": [ { "characterId": "...", "characterName": "...", "expression": "...", "position": "left" | "center" | "right", "isSpeaking": true | false } ] and/or "sceneUpdate" on the specific segment where the change occurs.
+8. Set "protagonistEmotion" and "protagonistExpression" (and optional per-line fields) ONLY when the protagonist's own narrative actions, spoken words, or PLAYER ACTION justify a reaction — DEFAULT "protagonistExpression" to "neutral" and NEVER default the protagonist to "laughing", "happy", or "smiling" simply because another character laughs or the scene is lighthearted.
+9. CONTEXTUAL OUTFITS (STRICT): Keep each character in their "default" outfit during normal classes, corridors, meals, or unrelated scenes. Only propose a non-default outfit from that character's listed Outfits (via "outfitUpdates" or character "outfitId") when the current scene/narrative clearly justifies it (e.g., Quidditch uniform only during Quidditch practice/match, sleepwear only for bedtime/dorm). Once that activity ends, switch back to "default". Never invent outfit IDs.
+10. The AI must never invent image file paths or URLs.${interactionsRulesSection}
 
 REGISTERED BACKGROUNDS:
 ${backgroundsList}
@@ -683,7 +988,7 @@ ${backgroundsList}
 REGISTERED CHARACTERS & EXPRESSIONS:
 ${charactersList}
 
-${storyPremise ? `OVERARCHING PREMISE:\n${storyPremise}` : ''}
+${interactionsContextSection ? `${interactionsContextSection}\n\n` : ''}${storyPremise ? `OVERARCHING PREMISE:\n${storyPremise}` : ''}
 `;
 
     const prompt = `[CONTEXT SECTIONS]
@@ -693,9 +998,9 @@ ${recentConvo || 'Story beginning.'}
 
 ${currentSceneDesc}
 
-${playerActionSection}${aiDirectionSection ? `\n\n${aiDirectionSection}` : ''}
+${playerActionSection}${continuationDirectiveSection ? `\n\n${continuationDirectiveSection}` : ''}${aiDirectionSection ? `\n\n${aiDirectionSection}` : ''}${locationTransitionSection ? `\n\n${locationTransitionSection}` : ''}${dialogueSuggestionSection ? `\n\n${dialogueSuggestionSection}` : ''}${continuityCorrectionSection ? `\n\n${continuityCorrectionSection}` : ''}${repetitionCorrectionSection ? `\n\n${repetitionCorrectionSection}` : ''}
 
-Generate the next dramatic beat continuing seamlessly from the current scene while strictly respecting the Story Bible and AUTHORITATIVE STORY MEMORY (honor active deals/obligations, settled facts, and strict character knowledge boundaries).
+Generate the next chronological beat continuing seamlessly AFTER the latest completed turn while strictly respecting the Story Bible, AUTHORITATIVE STORY TIMELINE, completed classes/milestones, AUTHORITATIVE STORY MEMORY (honor active deals/obligations, settled facts, and strict character knowledge boundaries), and PLAYER PERSPECTIVE rules for "choices". Never repeat or replay the immediately preceding narration or dialogue.
 
 NARRATIVE VS. SPOKEN DIALOGUE SEPARATION RULES (STRICT):
 - Distinguish Narration from Spoken Dialogue carefully:
@@ -709,7 +1014,7 @@ NARRATIVE VS. SPOKEN DIALOGUE SEPARATION RULES (STRICT):
 - NEVER repeat the player's submitted PLAYER ACTION word-for-word as AI narration.
 - If narration and dialogue alternate multiple times (e.g. narration -> protagonist speech -> narration -> NPC speech -> trailing narration), EITHER return a chronological "segments" array:
   "segments": [
-    { "type": "narration", "text": "..." },
+    { "type": "narration", "text": "...", "sceneUpdate": { "transition": false }, "characters": [] },
     { "type": "dialogue", "speaker": "Character Name", "text": "Spoken words ONLY", "emotion": "neutral", "expression": "neutral", "protagonistEmotion": "neutral", "protagonistExpression": "neutral" }
   ]
   OR use "narrative" + chronological "dialogue": [{ "speaker": "...", "text": "...", "emotion": "...", "expression": "...", "narrative": "..." }].
@@ -737,6 +1042,7 @@ Respond ONLY with valid JSON following this structure:
       "characterName": "Proper Character Name",
       "emotion": "neutral",
       "expression": "neutral",
+      "outfitId": "Optional: \"default\" or exact listed outfit ID when scene context calls for an outfit change",
       "position": "left" | "center" | "right",
       "isSpeaking": true | false
     }
@@ -754,7 +1060,7 @@ Respond ONLY with valid JSON following this structure:
     }
   ],
   "choices": [
-    { "text": "Choice 1 text", "promptHint": "Action hint" }
+    { "text": "Exact player choice text displayed on the button and submitted verbatim when selected" }
   ],
   "memoryUpdates": {
     "agreements": [
@@ -764,13 +1070,50 @@ Respond ONLY with valid JSON following this structure:
       { "category": "revealed_info" | "secret" | "discovery" | "decision" | "settled_fact", "summary": "...", "subjects": ["..."], "knownBy": ["ONLY characters physically present or explicitly told"], "doNotRequestion": true }
     ],
     "events": [
-      { "category": "event" | "consequence" | "conflict" | "unresolved_task", "summary": "...", "consequences": ["..."], "participants": ["..."], "witnessedBy": ["..."], "resolved": false }
+      { "category": "event" | "consequence" | "conflict" | "unresolved_task" | "class_attendance" | "milestone", "subjectName": "Optional class/milestone name", "inBookDate": "Optional in-book date when event actually OCCURRED", "inBookTimeOfDay": "Optional morning/afternoon/evening/night", "temporalConfidence": "confirmed" | "inferred" | "unknown", "temporalStatus": "historical" | "ongoing" | "recurring" | "current", "isRecallOnly": false, "recalledBy": "Optional speaker if merely remembering an earlier event", "location": "Optional location", "summary": "...", "consequences": ["..."], "participants": ["..."], "witnessedBy": ["..."], "resolved": false }
     ],
     "relationships": [
       { "participants": ["Name1", "Name2"], "type": "trust" | "conflict" | "alliance" | "betrayal" | "romantic" | "shared_experience", "summary": "...", "impact": "..." }
     ]
-  }
-}`;
+  },
+  "timeProposal": {
+    "action": "none" | "advance_minutes" | "advance_hours" | "advance_days" | "set_time" | "set_period" | "uncertain",
+    "minutesDelta": 0,
+    "hoursDelta": 0,
+    "daysDelta": 0,
+    "targetTime": "Optional HH:mm 24h time if explicitly reached",
+    "targetTimeOfDay": "Optional morning | afternoon | evening | night",
+    "narrativeCue": "Brief quote/reason for time movement",
+    "confidence": "explicit" | "inferred" | "vague"
+  },
+  "scheduleUpdates": [
+    {
+      "type": "attended" | "missed" | "cancelled" | "rescheduled" | "special_event",
+      "subject": "Optional subject/activity name",
+      "date": "Optional YYYY-MM-DD",
+      "startTime": "Optional HH:mm",
+      "endTime": "Optional HH:mm",
+      "location": "Optional room/place",
+      "reason": "Brief factual explanation"
+    }
+  ],
+  ${interactionsSchemaField}"outfitUpdates": [
+    {
+      "characterId": "registered characterId",
+      "outfitId": "\"default\" or exact listed outfit ID",
+      "reason": "Narrative justification for wearing or reverting this outfit"
+    }
+  ]
+}
+
+TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
+- APPLICATION OWNS TIME & SCHEDULES: Never invent dates, weekdays, or timetable classes. Only propose explicit narrative time progression via "timeProposal" (set "action": "none" if negligible time passes; never advance days on chapter/scene labels alone; use "confidence": "vague" for ambiguous cues).
+- Report actually attended, missed, cancelled, or rescheduled scheduled classes in "scheduleUpdates". Never log future anticipated classes as attended.
+- The date/time an event is REMEMBERED OR DISCUSSED ("recalledAt") must NEVER be confused with the date/time it ACTUALLY HAPPENED ("occurredAt").
+- If characters recall or discuss a past event (e.g., walking up the staircase twice yesterday), attribute it to its original historical date ("yesterday", "earlier", or its exact "Occurred:" date) — NEVER say "twice tonight" or attribute past occurrences to today/tonight.
+- When an historical event's date is marked unknown, refer to it neutrally ("earlier", "previously") — NEVER invent a date or substitute CURRENT STORY TIME.
+- When characters ONLY remember or talk about an earlier event without a new occurrence happening now, set "isRecallOnly": true on the event update (or omit duplicating it as a new present event) so it logs a recall timestamp without creating a duplicate today-dated event.
+- Strictly obey AUTHORITATIVE STORY MEMORY knowledge boundaries: characters marked DOES NOT KNOW were NOT present and MUST NOT mention, reference, or act on secrets or private deals they have not witnessed or been told in-scene.`;
 
     const promptBreakdown = {
       systemChars: systemInstruction.length,
@@ -780,10 +1123,22 @@ Respond ONLY with valid JSON following this structure:
       characterProfilesChars: profilesSection.length,
       summaryChars: storySoFarSection.length,
       storyMemoryChars: storyMemorySection.length,
+      canonKnowledgeChars: canonKnowledgeSection.length,
+      continuityContextChars:
+        dialogueSuggestionSection.length +
+        continuityCorrectionSection.length +
+        continuationDirectiveSection.length +
+        repetitionCorrectionSection.length,
       historyChars: recentConvo.length,
       sceneChars: currentSceneDesc.length,
       playerActionChars: playerActionSection.length,
       aiDirectionChars: aiDirectionSection.length,
+      ...(hasRegisteredInteractions
+        ? {
+            interactionAssetsChars:
+              interactionsContextSection.length + interactionsRulesSection.length,
+          }
+        : {}),
       totalPromptChars: systemInstruction.length + prompt.length,
     };
     const promptChars = promptBreakdown.totalPromptChars;
@@ -808,40 +1163,7 @@ Respond ONLY with valid JSON following this structure:
       },
     });
 
-    const mapGeminiError = (err: any) => {
-      const rawErrMsg = String(err?.message || '');
-      const statusCode = Number(err?.status || err?.code) || (err?.isTimeout ? 504 : 502);
-      const failureCategory = err?.failureCategory || (err?.isTimeout ? 'response_timeout' : 'provider_error');
-      const failureState = err?.failureState;
-      let userMessage =
-        'Gemini AI generation failed. The model was unable to generate narrative content for this scene.';
-
-      if (err?.isTimeout) {
-        userMessage = rawErrMsg || 'Gemini story generation timed out. Please try again.';
-      } else if (
-        statusCode === 403 ||
-        statusCode === 400 ||
-        rawErrMsg.includes('API_KEY_INVALID') ||
-        rawErrMsg.includes('PERMISSION_DENIED')
-      ) {
-        userMessage =
-          'Gemini API authentication error. Please verify your GEMINI_API_KEY in Settings > Secrets.';
-      } else if (statusCode === 429 || rawErrMsg.includes('RESOURCE_EXHAUSTED')) {
-        userMessage =
-          'Gemini API rate limit or quota exceeded (HTTP 429). Please wait a moment or switch to Flash Lite / DeepSeek.';
-      } else if (statusCode === 503 || rawErrMsg.includes('UNAVAILABLE')) {
-        userMessage =
-          'Gemini model is temporarily unavailable due to high demand (HTTP 503). Please retry or use Flash Lite.';
-      } else if (rawErrMsg) {
-        userMessage = `Gemini AI generation failed: ${rawErrMsg.slice(0, 220)}`;
-      }
-      return {
-        statusCode: statusCode >= 400 && statusCode < 600 ? statusCode : 502,
-        userMessage,
-        failureCategory,
-        failureState,
-      };
-    };
+    const mapGeminiError = (err: any) => parseGeminiApiError(err, 'Gemini AI generation');
 
     if (stream) {
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1049,6 +1371,7 @@ Respond ONLY with valid JSON following this structure:
                 chunksReceived,
                 thoughtChunksReceived,
                 charsReceived,
+                textDelta,
                 responseEstablishedMs,
                 timeToFirstChunkMs,
                 elapsedMs: now - startedAt,
@@ -1130,8 +1453,8 @@ Respond ONLY with valid JSON following this structure:
           if (!lastError.failureState) {
             lastError.failureState = gotAnyChunk ? 'stream_stalled' : 'no_first_chunk';
           }
-          // Stop trying further fallback models only if client closed OR partial content already arrived mid-stream
-          if (clientClosed || gotAnyChunk) {
+          // Stop trying further fallback models if client closed, partial content arrived, or error is terminal auth/billing (e.g. 402/403)
+          if (clientClosed || gotAnyChunk || mapGeminiError(modelErr).isTerminalAuthOrBilling) {
             break;
           }
         }
@@ -1145,12 +1468,16 @@ Respond ONLY with valid JSON following this structure:
       const totalObservedChunks = chunksReceived + thoughtChunksReceived;
       const finalFailureState =
         mapped.failureState || (totalObservedChunks > 0 ? 'stream_stalled' : 'no_first_chunk');
-      console.error(
-        `[NovelCraft] Gemini streaming story generation failed (${finalFailureState}):`,
-        mapped.userMessage
-      );
+      if (!mapped.isTerminalAuthOrBilling) {
+        console.warn(
+          `[NovelCraft] Gemini streaming story generation failed (${finalFailureState}):`,
+          mapped.userMessage
+        );
+      }
       writeSseEvent(res, 'error', {
         error: mapped.userMessage,
+        errorCode: mapped.errorCode,
+        isInsufficientBalance: mapped.isInsufficientBalance,
         status: mapped.statusCode,
         model: lastModelTried,
         failureCategory: mapped.failureCategory,
@@ -1253,14 +1580,23 @@ Respond ONLY with valid JSON following this structure:
       } catch (modelErr: any) {
         modelController.abort();
         lastError = modelErr;
-        if (modelErr?.failureState === 'parsing_failed') break;
+        if (
+          modelErr?.failureState === 'parsing_failed' ||
+          mapGeminiError(modelErr).isTerminalAuthOrBilling
+        ) {
+          break;
+        }
       }
     }
 
     const mapped = mapGeminiError(lastError);
-    console.error('[NovelCraft] Gemini non-streaming story generation failed:', mapped.userMessage);
+    if (!mapped.isTerminalAuthOrBilling) {
+      console.warn('[NovelCraft] Gemini non-streaming story generation failed:', mapped.userMessage);
+    }
     return res.status(mapped.statusCode).json({
       error: mapped.userMessage,
+      errorCode: mapped.errorCode,
+      isInsufficientBalance: mapped.isInsufficientBalance,
       failureCategory: mapped.failureCategory,
       failureState: mapped.failureState || 'no_first_chunk',
       realApiCalled: true,
@@ -1630,6 +1966,7 @@ Respond ONLY with valid JSON following this structure:
         let modelUsed = targetModel;
         let providerResponseId: string | undefined;
         let lastProgressEmit = 0;
+        let pendingContentDelta = '';
         let timeToFirstChunkMs: number | undefined;
         let lastChunkAt: number | undefined;
         const chunkGapsMs: number[] = [];
@@ -1681,6 +2018,7 @@ Respond ONLY with valid JSON following this structure:
               }
               if (typeof delta.content === 'string' && delta.content) {
                 assembledContent += delta.content;
+                pendingContentDelta += delta.content;
                 receivedContentDelta = true;
                 chunksReceived += 1;
                 if (timeToFirstChunkMs === undefined) timeToFirstChunkMs = nowChunk - submittedAt;
@@ -1692,6 +2030,8 @@ Respond ONLY with valid JSON following this structure:
             const now = Date.now();
             if ((receivedThinkingDelta || receivedContentDelta) && now - lastProgressEmit >= 250) {
               lastProgressEmit = now;
+              const emittedTextDelta = pendingContentDelta;
+              pendingContentDelta = '';
               writeSseEvent(res, 'progress', {
                 model: modelUsed,
                 phase: receivedContentDelta ? 'streaming' : 'thinking',
@@ -1699,6 +2039,7 @@ Respond ONLY with valid JSON following this structure:
                 chunksReceived,
                 thoughtChunksReceived,
                 charsReceived: assembledContent.length + assembledReasoning.length,
+                ...(emittedTextDelta ? { textDelta: emittedTextDelta } : {}),
                 responseEstablishedMs,
                 timeToFirstChunkMs,
                 elapsedMs: now - startedAt,
@@ -1909,9 +2250,209 @@ Respond ONLY with valid JSON following this structure:
       }
       return res.json({ parsed });
     } catch (err: any) {
-      console.warn('[NovelCraft] Memory backfill extraction error:', err?.message || err);
-      return res.status(err?.status || 502).json({
-        error: err?.message || 'Memory backfill extraction failed.',
+      const mapped = parseGeminiApiError(err, 'Memory backfill extraction');
+      if (!mapped.isTerminalAuthOrBilling) {
+        console.warn('[NovelCraft] Memory backfill extraction error:', mapped.userMessage);
+      }
+      return res.status(mapped.statusCode).json({
+        error: mapped.userMessage,
+        errorCode: mapped.errorCode,
+        isInsufficientBalance: mapped.isInsufficientBalance,
+      });
+    }
+  });
+
+  // Side-effect-free Interaction Scene Re-Detection ("Detect again") supporting both Gemini and DeepSeek
+  app.post('/api/story/detect-interaction', async (req: Request, res: Response) => {
+    try {
+      const {
+        provider = 'gemini',
+        model,
+        deepseekApiKey,
+        deepseekBaseURL,
+        registeredInteractions,
+        characters = [],
+        currentLocationName = '',
+        currentBackgroundId = '',
+        currentNarration = '',
+        currentDialogue = '',
+        currentSpeaker = '',
+        playerAction = '',
+        stagedCharacterNames = [],
+        recentBeats = [],
+        aiDirectionText = '',
+        activeInteraction = null,
+        timeoutMs = 30_000,
+      } = req.body || {};
+
+      if (!Array.isArray(registeredInteractions) || registeredInteractions.length === 0) {
+        return res.json({
+          provider: provider === 'deepseek' ? 'deepseek' : 'gemini',
+          model: model || (provider === 'deepseek' ? 'deepseek-chat' : 'gemini-4-hydrogen'),
+          proposal: {
+            action: 'none',
+            confidence: 'high',
+            reason: 'No enabled interaction assets exist in this book.',
+          },
+        });
+      }
+
+      const safeCharacters = Array.isArray(characters) ? characters.slice(0, 80) : [];
+      const safeRecentBeats = Array.isArray(recentBeats) ? recentBeats.slice(-5) : [];
+      const safeStagedNames = Array.isArray(stagedCharacterNames)
+        ? stagedCharacterNames.filter((n: unknown): n is string => typeof n === 'string').slice(0, 20)
+        : [];
+
+      const { systemInstruction, userPrompt } = buildInteractionRedetectPrompt({
+        registeredInteractions: registeredInteractions.slice(0, 60),
+        characters: safeCharacters,
+        currentLocationName: typeof currentLocationName === 'string' ? currentLocationName : '',
+        currentBackgroundId: typeof currentBackgroundId === 'string' ? currentBackgroundId : '',
+        currentNarration: typeof currentNarration === 'string' ? currentNarration : '',
+        currentDialogue: typeof currentDialogue === 'string' ? currentDialogue : '',
+        currentSpeaker: typeof currentSpeaker === 'string' ? currentSpeaker : '',
+        playerAction: typeof playerAction === 'string' ? playerAction : '',
+        stagedCharacterNames: safeStagedNames,
+        recentBeats: safeRecentBeats,
+        aiDirectionText: typeof aiDirectionText === 'string' ? aiDirectionText : '',
+        activeInteraction,
+      });
+
+      const effectiveTimeoutMs = clampTimeoutMs(timeoutMs, 30_000, 8_000, 60_000);
+
+      if (provider === 'deepseek') {
+        const effectiveApiKey =
+          typeof deepseekApiKey === 'string' && deepseekApiKey.trim()
+            ? deepseekApiKey.trim()
+            : process.env.DEEPSEEK_API_KEY;
+        if (!effectiveApiKey) {
+          return res.status(400).json({
+            error: 'DeepSeek API key is missing. Configure it in AI Settings or switch to Gemini.',
+          });
+        }
+
+        // Strict URL allowlist check to prevent SSRF via untrusted baseURL
+        let safeBaseUrl = 'https://api.deepseek.com';
+        if (typeof deepseekBaseURL === 'string' && deepseekBaseURL.trim()) {
+          try {
+            const parsedUrl = new URL(deepseekBaseURL.trim());
+            const host = parsedUrl.hostname.toLowerCase();
+            if (
+              parsedUrl.protocol === 'https:' &&
+              (host === 'api.deepseek.com' || host.endsWith('.deepseek.com'))
+            ) {
+              safeBaseUrl = `${parsedUrl.protocol}//${parsedUrl.host}${parsedUrl.pathname.replace(/\/+$/, '')}`;
+            } else {
+              return res.status(400).json({ error: 'Invalid DeepSeek base URL host.' });
+            }
+          } catch {
+            return res.status(400).json({ error: 'Invalid DeepSeek base URL format.' });
+          }
+        }
+
+        const targetModel =
+          typeof model === 'string' && model.trim() ? model.trim() : 'deepseek-chat';
+        const abortCtrl = new AbortController();
+        const timer = setTimeout(() => abortCtrl.abort(), effectiveTimeoutMs);
+        try {
+          const upstream = await fetch(`${safeBaseUrl}/v1/chat/completions`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${effectiveApiKey}`,
+            },
+            body: JSON.stringify({
+              model: targetModel,
+              messages: [
+                { role: 'system', content: systemInstruction },
+                { role: 'user', content: userPrompt },
+              ],
+              ...(targetModel === 'deepseek-chat'
+                ? { response_format: { type: 'json_object' }, temperature: 0.1 }
+                : {}),
+              max_tokens: 1024,
+              stream: false,
+            }),
+            signal: abortCtrl.signal,
+          });
+          clearTimeout(timer);
+
+          if (!upstream.ok) {
+            const errBody = await upstream.text().catch(() => '');
+            return res.status(upstream.status).json({
+              error: `DeepSeek scene detection failed (HTTP ${upstream.status}).`,
+              details: errBody.slice(0, 300),
+            });
+          }
+
+          const data: any = await upstream.json();
+          const rawText = data?.choices?.[0]?.message?.content || '{}';
+          const parsed = parseJsonTurnResponse(rawText);
+          if (!parsed || typeof parsed !== 'object') {
+            return res.status(502).json({ error: 'DeepSeek returned invalid JSON for scene detection.' });
+          }
+          return res.json({
+            provider: 'deepseek',
+            model: targetModel,
+            proposal: parsed,
+          });
+        } catch (dsErr: any) {
+          clearTimeout(timer);
+          return res.status(dsErr?.name === 'AbortError' ? 504 : 502).json({
+            error:
+              dsErr?.name === 'AbortError'
+                ? 'DeepSeek scene detection timed out.'
+                : dsErr?.message || 'DeepSeek scene detection failed.',
+          });
+        }
+      }
+
+      // Default: Gemini server-side evaluation via @google/genai
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey) {
+        return res.status(400).json({
+          error: 'Gemini API key is not configured on the server (GEMINI_API_KEY is missing).',
+        });
+      }
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+      const targetGeminiModel = 'gemini-4-hydrogen';
+      const result = await withPromiseTimeout(
+        ai.models.generateContent({
+          model: targetGeminiModel,
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        }),
+        effectiveTimeoutMs,
+        () => new Error('Gemini scene detection timed out.')
+      );
+
+      const rawText = result?.text || '{}';
+      const parsed = parseJsonTurnResponse(rawText);
+      if (!parsed || typeof parsed !== 'object') {
+        return res.status(502).json({ error: 'Gemini returned invalid JSON for scene detection.' });
+      }
+      return res.json({
+        provider: 'gemini',
+        model: targetGeminiModel,
+        proposal: parsed,
+      });
+    } catch (err: any) {
+      const mapped = parseGeminiApiError(err, 'Interaction scene re-detection');
+      return res.status(mapped.statusCode).json({
+        error: mapped.userMessage,
+        errorCode: mapped.errorCode,
       });
     }
   });
@@ -1937,17 +2478,16 @@ Respond ONLY with valid JSON following this structure:
       });
     }
 
-    try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
         },
-      });
+      },
+    });
 
-      const systemInstruction = `You are a strict fictional-universe canon archivist for "${String(universeName).slice(0, 120)}".
+    const systemInstruction = `You are a strict fictional-universe canon archivist for "${String(universeName).slice(0, 120)}".
 Prefer authoritative primary sources (${Array.isArray(preferredSources) ? preferredSources.join(', ') : 'official canon sources'}).
 CRITICAL ACCURACY RULES:
 1. Extract ONLY verifiable canonical facts supported by search results.
@@ -1963,73 +2503,99 @@ CRITICAL ACCURACY RULES:
   "uncertainNotes": "Optional note if any part is disputed or unverified"
 }`;
 
-      const effectiveTimeoutMs = clampTimeoutMs(timeoutMs, 30_000, 10_000, 60_000);
-      const result = await withPromiseTimeout(
-        ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: `Look up authoritative canon facts for "${query.trim()}" in the "${universeName}" universe. Exclude fan theories and unverified speculation.`,
-          config: {
-            systemInstruction,
-            tools: [{ googleSearch: {} }],
-          },
-        }),
-        effectiveTimeoutMs,
-        () => new Error('External canon lookup timed out.')
-      );
+    const effectiveTimeoutMs = clampTimeoutMs(timeoutMs, 30_000, 10_000, 60_000);
+    const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+    let lastErr: any = null;
 
-      const rawText = result?.text || '{}';
-      const parsed = parseJsonTurnResponse(rawText) || {};
-      const chunks = result?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-      const sources = chunks
-        .map((ch: any) => ch?.web)
-        .filter((w: any) => w?.uri)
-        .map((w: any) => {
-          const uri = String(w.uri);
-          const lowerUri = uri.toLowerCase();
-          const isAuthoritative =
-            lowerUri.includes('harrypotter.com') ||
-            lowerUri.includes('wizardingworld.com') ||
-            lowerUri.includes('hp-lexicon.org') ||
-            lowerUri.includes('bloomsbury.com') ||
-            lowerUri.includes('jkrowling.com');
-          const isCommunityForum =
-            lowerUri.includes('reddit.com') ||
-            lowerUri.includes('tumblr.com') ||
-            lowerUri.includes('archiveofourown') ||
-            lowerUri.includes('fanfiction.net') ||
-            lowerUri.includes('quora.com');
-          return {
-            title: String(w.title || uri),
-            url: uri,
-            sourceType: lowerUri.includes('wizardingworld') || lowerUri.includes('harrypotter.com')
-              ? 'wizarding_world'
-              : lowerUri.includes('hp-lexicon')
-              ? 'hp_lexicon'
-              : 'web_search',
-            reliability: isCommunityForum
-              ? 'community_uncertain'
-              : isAuthoritative
-              ? 'authoritative'
-              : 'secondary',
-            retrievedAt: Date.now(),
-          };
+    for (let i = 0; i < candidateModels.length; i++) {
+      const model = candidateModels[i];
+      const remainingMs = Math.max(5_000, Math.floor(effectiveTimeoutMs / (candidateModels.length - i)));
+      try {
+        const result = await withPromiseTimeout(
+          ai.models.generateContent({
+            model,
+            contents: `Look up authoritative canon facts for "${query.trim()}" in the "${universeName}" universe. Exclude fan theories and unverified speculation.`,
+            config: {
+              systemInstruction,
+              tools: [{ googleSearch: {} }],
+              ...(model === 'gemini-4-hydrogen'
+                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                : {}),
+            },
+          }),
+          remainingMs,
+          () => Object.assign(new Error('External canon lookup timed out.'), { isTimeout: true })
+        );
+
+        const rawText = result?.text || '{}';
+        const parsed = parseJsonTurnResponse(rawText) || {};
+        const chunks = result?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+        const sources = chunks
+          .map((ch: any) => ch?.web)
+          .filter((w: any) => w?.uri)
+          .map((w: any) => {
+            const uri = String(w.uri);
+            const lowerUri = uri.toLowerCase();
+            const isAuthoritative =
+              lowerUri.includes('harrypotter.com') ||
+              lowerUri.includes('wizardingworld.com') ||
+              lowerUri.includes('hp-lexicon.org') ||
+              lowerUri.includes('bloomsbury.com') ||
+              lowerUri.includes('jkrowling.com');
+            const isCommunityForum =
+              lowerUri.includes('reddit.com') ||
+              lowerUri.includes('tumblr.com') ||
+              lowerUri.includes('archiveofourown') ||
+              lowerUri.includes('fanfiction.net') ||
+              lowerUri.includes('quora.com');
+            return {
+              title: String(w.title || uri),
+              url: uri,
+              sourceType:
+                lowerUri.includes('wizardingworld') || lowerUri.includes('harrypotter.com')
+                  ? 'wizarding_world'
+                  : lowerUri.includes('hp-lexicon')
+                  ? 'hp_lexicon'
+                  : 'web_search',
+              reliability: isCommunityForum
+                ? 'community_uncertain'
+                : isAuthoritative
+                ? 'authoritative'
+                : 'secondary',
+              retrievedAt: Date.now(),
+            };
+          });
+
+        return res.json({
+          canonicalName: parsed.canonicalName || query.trim(),
+          category: parsed.category || 'character',
+          summary: parsed.summary || '',
+          attributes: parsed.attributes && typeof parsed.attributes === 'object' ? parsed.attributes : {},
+          isCertain: Boolean(
+            parsed.isCertain !== false && sources.some((s: any) => s.reliability !== 'community_uncertain')
+          ),
+          uncertainNotes: parsed.uncertainNotes || '',
+          sourceReferences: sources,
         });
-
-      return res.json({
-        canonicalName: parsed.canonicalName || query.trim(),
-        category: parsed.category || 'character',
-        summary: parsed.summary || '',
-        attributes: parsed.attributes && typeof parsed.attributes === 'object' ? parsed.attributes : {},
-        isCertain: Boolean(parsed.isCertain !== false && sources.some((s: any) => s.reliability !== 'community_uncertain')),
-        uncertainNotes: parsed.uncertainNotes || '',
-        sourceReferences: sources,
-      });
-    } catch (err: any) {
-      console.warn('[NovelCraft] Canon lookup error:', err?.message || err);
-      return res.status(err?.status || 502).json({
-        error: err?.message || 'External canon lookup failed.',
-      });
+      } catch (err: any) {
+        lastErr = err;
+        const mapped = parseGeminiApiError(err, 'External canon lookup');
+        if (mapped.isTerminalAuthOrBilling) {
+          break;
+        }
+      }
     }
+
+    const mapped = parseGeminiApiError(lastErr, 'External canon lookup');
+    if (mapped.statusCode >= 500) {
+      console.warn('[NovelCraft] Canon lookup transient failure:', mapped.userMessage);
+    }
+    return res.status(mapped.statusCode).json({
+      error: mapped.userMessage,
+      errorCode: mapped.errorCode,
+      unavailable: mapped.isTerminalAuthOrBilling,
+      isInsufficientBalance: mapped.isInsufficientBalance,
+    });
   });
 
   // Optional Image Generation endpoint for Scene / Character Initialization
@@ -2086,9 +2652,14 @@ CRITICAL ACCURACY RULES:
         error: 'Image model returned no image data. Please upload an image or choose one from the library.',
       });
     } catch (err: any) {
-      console.warn('[NovelCraft] Asset image generation unavailable:', err?.message || err);
-      return res.status(err?.status || 502).json({
-        error: `AI image generation unavailable (${err?.message?.slice(0, 140) || 'API error'}). Upload an image file or select an existing library asset instead.`,
+      const mapped = parseGeminiApiError(err, 'AI image generation');
+      if (mapped.statusCode >= 500) {
+        console.warn('[NovelCraft] Asset image generation unavailable:', mapped.userMessage);
+      }
+      return res.status(mapped.statusCode).json({
+        error: `${mapped.userMessage} You can still upload an image file or select an existing library asset.`,
+        errorCode: mapped.errorCode,
+        isInsufficientBalance: mapped.isInsufficientBalance,
         unavailable: true,
       });
     }
@@ -2187,6 +2758,7 @@ CRITICAL ACCURACY RULES:
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
       },
       appType: 'spa',
     });
@@ -2198,8 +2770,13 @@ CRITICAL ACCURACY RULES:
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[NovelCraft] Server listening on http://0.0.0.0:${PORT}`);
+  httpServer.on('error', (err) => {
+    console.error('[NovelCraft] HTTP server error:', err);
+    process.exit(1);
+  });
+
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`[NovelCraft] Server listening on http://${HOST}:${PORT}`);
   });
 }
 

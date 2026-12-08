@@ -35,6 +35,10 @@ export const CHARACTER_VOICES: Record<string, string> = {
 export interface FishAudioStoredSettings {
   model: FishAudioModel;
   defaultVoiceId: string;
+  narratorVoiceId?: string;
+  narrativeTtsEnabled?: boolean;
+  dialogueTtsEnabled?: boolean;
+  autoPlayNarrative?: boolean;
   characterVoices: Record<string, string>;
   autoEmotionEnabled?: boolean;
 }
@@ -49,22 +53,38 @@ export function isValidFishAudioModel(value: unknown): value is FishAudioModel {
   return value === 's2-pro' || value === 's2.1-pro-free' || value === 'drama-3';
 }
 
+function getTargetStorage(storage?: StorageLike | null): StorageLike | null {
+  return storage !== undefined
+    ? storage
+    : typeof window !== 'undefined' && window.localStorage
+    ? window.localStorage
+    : typeof globalThis !== 'undefined' && (globalThis as any).localStorage
+    ? ((globalThis as any).localStorage as StorageLike)
+    : null;
+}
+
+function notifyFishAudioSettingsUpdated(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    try {
+      window.dispatchEvent(new Event('novelcraft:fish-audio-settings-updated'));
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function loadFishAudioSettings(storage?: StorageLike | null): FishAudioStoredSettings {
   const defaults: FishAudioStoredSettings = {
     model: DEFAULT_FISH_AUDIO_MODEL,
     defaultVoiceId: '',
+    narratorVoiceId: '',
+    narrativeTtsEnabled: true,
+    dialogueTtsEnabled: true,
+    autoPlayNarrative: true,
     characterVoices: {},
   };
 
-  const targetStorage =
-    storage !== undefined
-      ? storage
-      : typeof window !== 'undefined' && window.localStorage
-      ? window.localStorage
-      : typeof globalThis !== 'undefined' && (globalThis as any).localStorage
-      ? ((globalThis as any).localStorage as StorageLike)
-      : null;
-
+  const targetStorage = getTargetStorage(storage);
   if (!targetStorage) return defaults;
 
   try {
@@ -90,6 +110,14 @@ export function loadFishAudioSettings(storage?: StorageLike | null): FishAudioSt
       model: isValidFishAudioModel(parsed.model) ? parsed.model : DEFAULT_FISH_AUDIO_MODEL,
       defaultVoiceId:
         typeof parsed.defaultVoiceId === 'string' ? parsed.defaultVoiceId.trim() : '',
+      narratorVoiceId:
+        typeof parsed.narratorVoiceId === 'string' ? parsed.narratorVoiceId.trim() : '',
+      narrativeTtsEnabled:
+        typeof parsed.narrativeTtsEnabled === 'boolean' ? parsed.narrativeTtsEnabled : true,
+      dialogueTtsEnabled:
+        typeof parsed.dialogueTtsEnabled === 'boolean' ? parsed.dialogueTtsEnabled : true,
+      autoPlayNarrative:
+        typeof parsed.autoPlayNarrative === 'boolean' ? parsed.autoPlayNarrative : true,
       characterVoices: cleanVoices,
       ...(typeof parsed.autoEmotionEnabled === 'boolean'
         ? { autoEmotionEnabled: parsed.autoEmotionEnabled }
@@ -117,21 +145,21 @@ export function saveFishAudioSettings(
     model: isValidFishAudioModel(settings.model) ? settings.model : DEFAULT_FISH_AUDIO_MODEL,
     defaultVoiceId:
       typeof settings.defaultVoiceId === 'string' ? settings.defaultVoiceId.trim() : '',
+    narratorVoiceId:
+      typeof settings.narratorVoiceId === 'string' ? settings.narratorVoiceId.trim() : '',
+    narrativeTtsEnabled:
+      typeof settings.narrativeTtsEnabled === 'boolean' ? settings.narrativeTtsEnabled : true,
+    dialogueTtsEnabled:
+      typeof settings.dialogueTtsEnabled === 'boolean' ? settings.dialogueTtsEnabled : true,
+    autoPlayNarrative:
+      typeof settings.autoPlayNarrative === 'boolean' ? settings.autoPlayNarrative : true,
     characterVoices: cleanVoices,
     ...(typeof settings.autoEmotionEnabled === 'boolean'
       ? { autoEmotionEnabled: settings.autoEmotionEnabled }
       : {}),
   };
 
-  const targetStorage =
-    storage !== undefined
-      ? storage
-      : typeof window !== 'undefined' && window.localStorage
-      ? window.localStorage
-      : typeof globalThis !== 'undefined' && (globalThis as any).localStorage
-      ? ((globalThis as any).localStorage as StorageLike)
-      : null;
-
+  const targetStorage = getTargetStorage(storage);
   if (targetStorage) {
     try {
       targetStorage.setItem(FISH_AUDIO_SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
@@ -140,26 +168,33 @@ export function saveFishAudioSettings(
     }
   }
 
-  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-    try {
-      window.dispatchEvent(new Event('novelcraft:fish-audio-settings-updated'));
-    } catch {
-      // ignore
-    }
-  }
-
+  notifyFishAudioSettingsUpdated();
   return normalized;
 }
 
+/**
+ * Merges a partial Fish Audio settings update onto persisted settings without wiping
+ * existing character voice mappings, narrator voice ID, model, or default fallback.
+ */
+export function updateFishAudioSettings(
+  partial: Partial<FishAudioStoredSettings>,
+  storage?: StorageLike | null
+): FishAudioStoredSettings {
+  const current = loadFishAudioSettings(storage);
+  return saveFishAudioSettings(
+    {
+      ...current,
+      ...partial,
+      characterVoices: partial.characterVoices
+        ? partial.characterVoices
+        : current.characterVoices,
+    },
+    storage
+  );
+}
+
 export function clearFishAudioSettings(storage?: StorageLike | null): void {
-  const targetStorage =
-    storage !== undefined
-      ? storage
-      : typeof window !== 'undefined' && window.localStorage
-      ? window.localStorage
-      : typeof globalThis !== 'undefined' && (globalThis as any).localStorage
-      ? ((globalThis as any).localStorage as StorageLike)
-      : null;
+  const targetStorage = getTargetStorage(storage);
 
   if (targetStorage) {
     try {
@@ -171,6 +206,10 @@ export function clearFishAudioSettings(storage?: StorageLike | null): void {
           JSON.stringify({
             model: DEFAULT_FISH_AUDIO_MODEL,
             defaultVoiceId: '',
+            narratorVoiceId: '',
+            narrativeTtsEnabled: true,
+            dialogueTtsEnabled: true,
+            autoPlayNarrative: true,
             characterVoices: {},
           })
         );
@@ -180,13 +219,7 @@ export function clearFishAudioSettings(storage?: StorageLike | null): void {
     }
   }
 
-  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-    try {
-      window.dispatchEvent(new Event('novelcraft:fish-audio-settings-updated'));
-    } catch {
-      // ignore
-    }
-  }
+  notifyFishAudioSettingsUpdated();
 }
 
 export function normalizeSpeakerKey(name: string): string {
@@ -232,6 +265,39 @@ function matchVoiceFromMap(
 }
 
 /**
+ * Resolves the dedicated Narrator voice `reference_id` independently of any character voice.
+ * Priority: explicit `narratorVoiceOverride` -> saved `Narrator` entry in `customVoiceMap` ->
+ * `defaultVoiceOverride` -> `CHARACTER_VOICES.Narrator` -> `DEFAULT_FISH_AUDIO_VOICE_ID`.
+ */
+export function resolveNarratorVoiceId(
+  customVoiceMap?: Record<string, string>,
+  narratorVoiceOverride?: string,
+  defaultVoiceOverride?: string
+): string {
+  const explicitNarrator = narratorVoiceOverride?.trim();
+  if (explicitNarrator) {
+    return explicitNarrator;
+  }
+
+  const legacyNarrator = matchVoiceFromMap(customVoiceMap, 'Narrator', 'narrator');
+  if (legacyNarrator) {
+    return legacyNarrator;
+  }
+
+  const effectiveFallback = defaultVoiceOverride?.trim();
+  if (effectiveFallback) {
+    return effectiveFallback;
+  }
+
+  const staticNarrator = CHARACTER_VOICES.Narrator?.trim();
+  if (staticNarrator) {
+    return staticNarrator;
+  }
+
+  return DEFAULT_FISH_AUDIO_VOICE_ID;
+}
+
+/**
  * Resolves a character display name (e.g. "Draco", "Draco Malfoy") to a Fish Audio
  * voice model `reference_id`. Checks custom/saved overrides first, then static
  * `CHARACTER_VOICES` defaults, and finally falls back to `defaultVoiceOverride`
@@ -240,7 +306,8 @@ function matchVoiceFromMap(
 export function resolveCharacterVoiceId(
   speakerName?: string,
   customVoiceMap?: Record<string, string>,
-  defaultVoiceOverride?: string
+  defaultVoiceOverride?: string,
+  narratorVoiceOverride?: string
 ): string {
   const effectiveFallback =
     defaultVoiceOverride?.trim() || DEFAULT_FISH_AUDIO_VOICE_ID;
@@ -252,14 +319,17 @@ export function resolveCharacterVoiceId(
   const trimmed = speakerName.trim();
   const normalizedTarget = normalizeSpeakerKey(trimmed);
 
-  // Special handling for Narrator if a custom default fallback is saved and Narrator wasn't explicitly overridden
+  if (normalizedTarget === 'narrator') {
+    return resolveNarratorVoiceId(
+      customVoiceMap,
+      narratorVoiceOverride,
+      defaultVoiceOverride
+    );
+  }
+
   const customMatch = matchVoiceFromMap(customVoiceMap, trimmed, normalizedTarget);
   if (customMatch) {
     return customMatch;
-  }
-
-  if (normalizedTarget === 'narrator' && defaultVoiceOverride?.trim()) {
-    return defaultVoiceOverride.trim();
   }
 
   const staticMatch = matchVoiceFromMap(CHARACTER_VOICES, trimmed, normalizedTarget);

@@ -272,6 +272,8 @@ export interface TimedStreamRequestParams {
   requestPrepDurationMs?: number;
   fetchImpl?: typeof fetch;
   onTelemetry?: (telemetry: LiveGenerationTelemetry) => void;
+  onStreamText?: (accumulatedText: string, delta: string) => void;
+  signal?: AbortSignal;
 }
 
 export interface TimedStreamResult {
@@ -299,6 +301,8 @@ export async function executeTimedStreamRequest(
     requestPrepDurationMs,
     fetchImpl = fetch,
     onTelemetry,
+    onStreamText,
+    signal: externalSignal,
   } = params;
 
   const startedAt = baseDiagnostics.startedAt || Date.now();
@@ -315,14 +319,29 @@ export async function executeTimedStreamRequest(
   let chunksReceived = 0;
   let thoughtChunksReceived = 0;
   let charsReceived = 0;
+  let accumulatedStreamText = '';
   let effectiveModel = model;
   let apiStatus: number | string = 'PENDING';
   let abortCategory: AiFailureCategory | null = null;
   let abortFailureState: AiFailureState | undefined;
   let abortReason = '';
+  let abortedByExternalSignal = false;
   let statusNote: string | undefined;
 
   const controller = new AbortController();
+  const handleExternalAbort = () => {
+    abortedByExternalSignal = true;
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      handleExternalAbort();
+    } else {
+      externalSignal.addEventListener('abort', handleExternalAbort, { once: true });
+    }
+  }
 
   const emitTelemetry = (phase: LiveGenerationTelemetry['phase']) => {
     onTelemetry?.({
@@ -450,6 +469,9 @@ export async function executeTimedStreamRequest(
       clearTimeout(inactivityTimer);
       inactivityTimer = null;
     }
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', handleExternalAbort);
+    }
   };
 
   try {
@@ -466,6 +488,11 @@ export async function executeTimedStreamRequest(
       });
     } catch (err: any) {
       cleanupTimers();
+      if (abortedByExternalSignal || externalSignal?.aborted) {
+        const abortErr = new Error('Story generation cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       if (err?.name === 'AbortError' && abortCategory) {
         throw new StoryGenerationError(abortReason, {
           category: abortCategory,
@@ -693,6 +720,10 @@ export async function executeTimedStreamRequest(
         if (typeof data?.statusNote === 'string') {
           statusNote = data.statusNote;
         }
+        if (typeof data?.textDelta === 'string' && data.textDelta.length > 0) {
+          accumulatedStreamText += data.textDelta;
+          onStreamText?.(accumulatedStreamText, data.textDelta);
+        }
         streamingActive = typeof data?.streamingActive === 'boolean' ? data.streamingActive : true;
 
         const nextTotalChunks = chunksReceived + thoughtChunksReceived;
@@ -757,6 +788,11 @@ export async function executeTimedStreamRequest(
       }
     } catch (streamErr: any) {
       cleanupTimers();
+      if (abortedByExternalSignal || externalSignal?.aborted) {
+        const abortErr = new Error('Story generation cancelled.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const totalObservedChunks = chunksReceived + thoughtChunksReceived;
       if (streamErr?.name === 'AbortError' && abortCategory) {
         throw new StoryGenerationError(abortReason, {

@@ -16,6 +16,11 @@ import {
   resolveSceneStorageTarget,
 } from '../../services/scenePersistenceService';
 import {
+  formatBackgroundDisplayTitle,
+  organizeBackgroundLibrary,
+} from '../../services/backgroundOrganizationService';
+import { CategorizedBackgroundSelector } from '../StoryEngine/CategorizedBackgroundSelector';
+import {
   clearAllSceneOverrides,
   getCanonicalStagingKey,
   getCharacterGlobalDefaultStaging,
@@ -1082,10 +1087,17 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
               className="px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-200"
             >
               <option value="">No Backdrop (Canvas Grid)</option>
-              {backgrounds.map((bg) => (
-                <option key={bg.id} value={bg.id}>
-                  {bg.name}
-                </option>
+              {organizeBackgroundLibrary(backgrounds, {
+                activeBook,
+                sortBy: 'location',
+              }).categories.map((catGroup) => (
+                <optgroup key={catGroup.category} label={catGroup.category}>
+                  {catGroup.items.map((item) => (
+                    <option key={item.asset.id} value={item.asset.id}>
+                      {formatBackgroundDisplayTitle(item)}
+                    </option>
+                  ))}
+                </optgroup>
               ))}
             </select>
           </div>
@@ -1412,28 +1424,20 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
                   {activeViewportBg?.name || 'No backdrop selected'}
                 </span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                {backgrounds.map((bg) => {
-                  const isSelected = bg.id === selectedBgId;
-                  return (
-                    <button
-                      key={bg.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedBgId(bg.id);
-                        scheduleSceneAutoSave({ ...draftSceneRef.current, backgroundId: bg.id });
-                      }}
-                      className={`rounded-lg border p-2.5 text-left transition-all cursor-pointer ${
-                        isSelected
-                          ? 'border-amber-400 bg-amber-500/10 ring-1 ring-amber-400'
-                          : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
-                      }`}
-                    >
-                      <p className="text-xs font-semibold text-slate-200 truncate">{bg.name}</p>
-                    </button>
-                  );
-                })}
-              </div>
+              <CategorizedBackgroundSelector
+                backgrounds={backgrounds}
+                activeBook={activeBook}
+                selectedBackgroundId={selectedBgId}
+                activeStageBackgroundId={selectedBgId}
+                onSelect={(bg) => {
+                  setSelectedBgId(bg.id);
+                  scheduleSceneAutoSave({ ...draftSceneRef.current, backgroundId: bg.id });
+                }}
+                showScopeFilter={true}
+                showThumbnails={false}
+                maxHeightClass="max-h-64"
+                testIdPrefix="scene-editor-backdrop"
+              />
             </div>
           )}
 

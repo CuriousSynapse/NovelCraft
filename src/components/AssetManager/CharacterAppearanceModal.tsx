@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BookRecord, CharacterAsset, CharacterExpression } from '../../types/vn';
+import { BookRecord, CharacterAsset, CharacterExpression, OutfitCategory } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
 import {
   findPreviousAppearanceEntry,
@@ -9,6 +9,11 @@ import {
   resolveCharacterSpriteForStage,
   saveCharacterAgeAppearance,
 } from '../../services/characterAgeService';
+import {
+  inferOutfitCategoryAndTags,
+  OUTFIT_CATEGORIES,
+  OUTFIT_CATEGORY_LABELS,
+} from '../../services/characterOutfitService';
 import { Upload, Check, Sparkles, Image as ImageIcon, Shirt, Clock } from 'lucide-react';
 
 interface CharacterAppearanceModalProps {
@@ -18,6 +23,10 @@ interface CharacterAppearanceModalProps {
   initialTargetAge?: number;
   initialVariantId?: string;
   initialOutfitMode?: boolean;
+  initialOutfitId?: string;
+  initialOutfitName?: string;
+  initialOutfitCategory?: OutfitCategory;
+  initialOutfitContextTags?: string[];
   onBookUpdated?: (updatedBook: BookRecord) => Promise<void> | void;
   onSaved: (updatedChar: CharacterAsset, updatedBook?: BookRecord | null) => Promise<void> | void;
   onClose: () => void;
@@ -40,6 +49,10 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
   initialTargetAge,
   initialVariantId,
   initialOutfitMode = false,
+  initialOutfitId,
+  initialOutfitName,
+  initialOutfitCategory,
+  initialOutfitContextTags,
   onBookUpdated,
   onSaved,
   onClose,
@@ -89,10 +102,20 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
       bookAgeState.pendingAppearanceAge === defaultTargetAge
   );
 
-  // Optional outfit toggle
+  // Optional outfit toggle + contextual metadata (NEVER auto-replaces default or auto-equips globally)
   const [uploadAsOutfit, setUploadAsOutfit] = useState<boolean>(initialOutfitMode);
-  const [outfitName, setOutfitName] = useState<string>('');
+  const [outfitName, setOutfitName] = useState<string>(initialOutfitName || '');
   const [outfitDescription, setOutfitDescription] = useState<string>('');
+  const [outfitCategory, setOutfitCategory] = useState<OutfitCategory>(
+    initialOutfitCategory || 'custom'
+  );
+  const [hasEditedCategory, setHasEditedCategory] = useState<boolean>(Boolean(initialOutfitCategory));
+  const [outfitContextTagsText, setOutfitContextTagsText] = useState<string>(
+    initialOutfitContextTags ? initialOutfitContextTags.join(', ') : ''
+  );
+  const [hasEditedTags, setHasEditedTags] = useState<boolean>(Boolean(initialOutfitContextTags?.length));
+  const [setOutfitAsDefault, setSetOutfitAsDefault] = useState<boolean>(false);
+  const [equipOutfitInBook, setEquipOutfitInBook] = useState<boolean>(false);
 
   // Upload or reuse existing image
   const [uploadMode, setUploadMode] = useState<'upload' | 'existing'>('upload');
@@ -266,14 +289,21 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
 
     setIsSaving(true);
     setErrorMessage(null);
+    const parsedTags = outfitContextTagsText
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const cleanOutfitId =
+      initialOutfitId ||
+      outfitName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '_');
+
     try {
       let updated: CharacterAsset;
       if (uploadMode === 'upload' && pendingBlob) {
         if (uploadAsOutfit) {
-          const cleanOutfitId = outfitName
-            .trim()
-            .toLowerCase()
-            .replace(/[^a-z0-9_-]/g, '_');
           updated = await saveCharacterAgeAppearance(character.id, {
             age: targetAge,
             label: ageLabel.trim() || `Age ${targetAge}`,
@@ -287,12 +317,17 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                 outfitId: cleanOutfitId,
                 outfitName: outfitName.trim(),
                 outfitDescription: outfitDescription.trim() || undefined,
+                outfitCategory,
+                outfitContextTags: parsedTags,
+                setAsDefault: setOutfitAsDefault,
                 expressionSlug: cleanExprSlug,
                 expressionLabel: expressionLabel.trim() || cleanExprSlug,
                 blob: pendingBlob,
               },
             ],
-            activeOutfitId: cleanOutfitId,
+            setOutfitAsDefault,
+            makeOutfitActive: equipOutfitInBook,
+            ...(equipOutfitInBook ? { activeOutfitId: cleanOutfitId } : {}),
             makeActive,
           });
         } else {
@@ -325,23 +360,52 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
           label: expressionLabel.trim() || cleanExprSlug,
           updatedAt: Date.now(),
         };
-        updated = await saveCharacterAgeAppearance(character.id, {
-          age: targetAge,
-          label: ageLabel.trim() || `Age ${targetAge}`,
-          appearanceDescription: appearanceDescription.trim() || undefined,
-          variantId: resolvedVariantId,
-          variantName: resolvedVariantName,
-          setAsDefaultForAge,
-          bookId: activeBook?.id,
-          defaultExpression:
-            targetAgeEntry?.variants?.[resolvedVariantId]?.defaultExpression ||
-            targetAgeEntry?.defaultExpression ||
-            cleanExprSlug,
-          reusedExpressions: {
-            [cleanExprSlug]: reusedExpr,
-          },
-          makeActive,
-        });
+        if (uploadAsOutfit) {
+          updated = await saveCharacterAgeAppearance(character.id, {
+            age: targetAge,
+            label: ageLabel.trim() || `Age ${targetAge}`,
+            appearanceDescription: appearanceDescription.trim() || undefined,
+            variantId: resolvedVariantId,
+            variantName: resolvedVariantName,
+            setAsDefaultForAge,
+            bookId: activeBook?.id,
+            reusedOutfitUploads: [
+              {
+                outfitId: cleanOutfitId,
+                outfitName: outfitName.trim(),
+                outfitDescription: outfitDescription.trim() || undefined,
+                outfitCategory,
+                outfitContextTags: parsedTags,
+                setAsDefault: setOutfitAsDefault,
+                expressionSlug: cleanExprSlug,
+                expressionLabel: expressionLabel.trim() || cleanExprSlug,
+                expr: reusedExpr,
+              },
+            ],
+            setOutfitAsDefault,
+            makeOutfitActive: equipOutfitInBook,
+            ...(equipOutfitInBook ? { activeOutfitId: cleanOutfitId } : {}),
+            makeActive,
+          });
+        } else {
+          updated = await saveCharacterAgeAppearance(character.id, {
+            age: targetAge,
+            label: ageLabel.trim() || `Age ${targetAge}`,
+            appearanceDescription: appearanceDescription.trim() || undefined,
+            variantId: resolvedVariantId,
+            variantName: resolvedVariantName,
+            setAsDefaultForAge,
+            bookId: activeBook?.id,
+            defaultExpression:
+              targetAgeEntry?.variants?.[resolvedVariantId]?.defaultExpression ||
+              targetAgeEntry?.defaultExpression ||
+              cleanExprSlug,
+            reusedExpressions: {
+              [cleanExprSlug]: reusedExpr,
+            },
+            makeActive,
+          });
+        }
       } else {
         throw new Error('No sprite selected.');
       }
@@ -619,17 +683,58 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                   className="accent-indigo-500 rounded"
                 />
                 <Shirt className="w-3.5 h-3.5" />
-                <span>Assign to an Age-Specific Outfit (Optional)</span>
+                <span>Assign to a Contextual Outfit (Optional)</span>
               </label>
               {uploadAsOutfit ? (
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <input
                     type="text"
                     value={outfitName}
-                    onChange={(e) => setOutfitName(e.target.value)}
-                    placeholder="Outfit name e.g. Quidditch Robes, Winter Cloak"
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setOutfitName(val);
+                      if (!hasEditedCategory || !hasEditedTags) {
+                        const inferred = inferOutfitCategoryAndTags({ name: val });
+                        if (!hasEditedCategory) setOutfitCategory(inferred.category);
+                        if (!hasEditedTags) setOutfitContextTagsText(inferred.contextTags.join(', '));
+                      }
+                    }}
+                    placeholder="Outfit name e.g. Quidditch Uniform, Winter Cloak"
                     className="w-full px-2.5 py-1 bg-slate-800 border border-slate-700 rounded text-xs text-slate-100"
                   />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <select
+                      value={outfitCategory}
+                      aria-label="Outfit Category"
+                      onChange={(e) => {
+                        const nextCat = e.target.value as OutfitCategory;
+                        setOutfitCategory(nextCat);
+                        setHasEditedCategory(true);
+                        if (!hasEditedTags) {
+                          const inferred = inferOutfitCategoryAndTags({ category: nextCat });
+                          setOutfitContextTagsText(inferred.contextTags.join(', '));
+                        }
+                      }}
+                      className="w-full px-2 py-1 bg-slate-800 border border-slate-700 rounded text-[11px] text-slate-100"
+                    >
+                      {OUTFIT_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {OUTFIT_CATEGORY_LABELS[cat]}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={outfitContextTagsText}
+                      onChange={(e) => {
+                        setOutfitContextTagsText(e.target.value);
+                        setHasEditedTags(true);
+                      }}
+                      placeholder="Tags: Quidditch practice, match"
+                      aria-label="Outfit Context Tags"
+                      className="w-full px-2 py-1 bg-slate-800 border border-slate-700 rounded text-[11px] text-slate-100"
+                    />
+                  </div>
                   <input
                     type="text"
                     value={outfitDescription}
@@ -637,10 +742,32 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                     placeholder="Optional outfit notes"
                     className="w-full px-2.5 py-1 bg-slate-800 border border-slate-700 rounded text-xs text-slate-100"
                   />
+                  <div className="space-y-1 pt-0.5 text-[11px] text-slate-400">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={setOutfitAsDefault}
+                        onChange={(e) => setSetOutfitAsDefault(e.target.checked)}
+                        className="accent-indigo-500 rounded"
+                      />
+                      <span>Set as Default Outfit (off = keep existing default)</span>
+                    </label>
+                    {activeBook && (
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={equipOutfitInBook}
+                          onChange={(e) => setEquipOutfitInBook(e.target.checked)}
+                          className="accent-amber-500 rounded"
+                        />
+                        <span>Wear right now in &ldquo;{activeBook.title}&rdquo;</span>
+                      </label>
+                    )}
+                  </div>
                 </div>
               ) : (
                 <p className="text-[11px] text-slate-500 leading-snug">
-                  Saved directly to Age {targetAge}&apos;s expression set. Previous age expressions stay preserved cleanly in history.
+                  Saved directly to Age {targetAge}&apos;s default expression set. Previous age expressions stay preserved cleanly in history.
                 </p>
               )}
             </div>

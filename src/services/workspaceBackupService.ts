@@ -18,6 +18,9 @@ import {
   WorkspaceBackupProgress,
   WorkspaceRestoreCategoryCounts,
   WorkspaceRestoreResult,
+  DiaryEntry,
+  CustomFontAsset,
+  InteractionAsset,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
 import {
@@ -30,6 +33,25 @@ import {
   FishAudioStoredSettings,
 } from '../config/characterVoices';
 import { PLAYER_PROFILE_STORAGE_KEY_PREFIX } from './playerCharacterProfileService';
+import {
+  DIARY_ENTRIES_FALLBACK_SETTING_KEY,
+  getAllDiaryEntries,
+  saveDiaryEntryRecord,
+  deleteDiaryEntryRecord,
+} from './diaryService';
+import {
+  CUSTOM_FONTS_FALLBACK_SETTING_KEY,
+  listCustomFonts,
+} from './customFontService';
+import { DEFAULT_PARCHMENT_BLOB_ID } from './diaryTimelineService';
+import {
+  INTERACTION_ASSETS_FALLBACK_SETTING_KEY,
+  collectInteractionBlobIds,
+  deleteInteractionAsset,
+  listAllInteractionAssets,
+  remapInteractionParticipantIds,
+  saveInteractionAssetRecord,
+} from './interactionAssetService';
 
 export const WORKSPACE_BACKUP_FORMAT = 'novelcraft_workspace_backup' as const;
 export const WORKSPACE_BACKUP_VERSION = 1;
@@ -39,6 +61,9 @@ export const WORKSPACE_BACKUP_META_STORAGE_KEY = 'novelcraft_workspace_backup_me
 const EXCLUDED_SETTING_KEYS = new Set([
   'backup_pre_book_migration',
   'app_imported_sources_fallback',
+  DIARY_ENTRIES_FALLBACK_SETTING_KEY,
+  CUSTOM_FONTS_FALLBACK_SETTING_KEY,
+  INTERACTION_ASSETS_FALLBACK_SETTING_KEY,
 ]);
 
 const KNOWN_SETTING_KEYS = [
@@ -101,6 +126,9 @@ export interface WorkspaceSafetySnapshot {
   settings: Array<{ key: string; value: any }>;
   blobs: Array<{ id: string; blob: Blob }>;
   localStorageEntries: Array<{ key: string; value: string }>;
+  diaryEntries?: DiaryEntry[];
+  customFonts?: CustomFontAsset[];
+  interactions?: InteractionAsset[];
 }
 
 const textEncoder = new TextEncoder();
@@ -554,16 +582,29 @@ export async function exportFullWorkspaceBackup(
     message: 'Reading books, stories, assets, and workspace settings...',
   });
 
-  const [books, stories, importedSources, backgrounds, characters, scenes, rawSettings] =
-    await Promise.all([
-      repo.getBooks(),
-      repo.getImportedStories(),
-      repo.getImportedSources(),
-      repo.getBackgrounds(),
-      repo.getCharacters(),
-      repo.getScenes(),
-      readAllSettingsFromRepo(repo),
-    ]);
+  const [
+    books,
+    stories,
+    importedSources,
+    backgrounds,
+    characters,
+    scenes,
+    rawSettings,
+    diaryEntries,
+    customFonts,
+    interactions,
+  ] = await Promise.all([
+    repo.getBooks(),
+    repo.getImportedStories(),
+    repo.getImportedSources(),
+    repo.getBackgrounds(),
+    repo.getCharacters(),
+    repo.getScenes(),
+    readAllSettingsFromRepo(repo),
+    getAllDiaryEntries(repo),
+    listCustomFonts(repo),
+    listAllInteractionAssets(repo),
+  ]);
 
   const localStorageEntries = collectNovelCraftLocalStorage(storage);
 
@@ -579,6 +620,20 @@ export async function exportFullWorkspaceBackup(
   }
   for (const char of characters) {
     collectCharacterBlobIds(char, blobIdSet);
+  }
+  for (const font of customFonts) {
+    if (font.blobId) blobIdSet.add(font.blobId);
+  }
+  for (const bId of collectInteractionBlobIds(interactions)) {
+    blobIdSet.add(bId);
+  }
+  for (const bk of books) {
+    if (bk.diarySettings?.backgroundBlobId) {
+      blobIdSet.add(bk.diarySettings.backgroundBlobId);
+    }
+  }
+  if (await repo.getBlob(DEFAULT_PARCHMENT_BLOB_ID)) {
+    blobIdSet.add(DEFAULT_PARCHMENT_BLOB_ID);
   }
   const allBlobIds = Array.from(blobIdSet).sort();
 
@@ -660,6 +715,15 @@ export async function exportFullWorkspaceBackup(
   for (const scene of scenes) {
     await appendRecordLine({ recordType: 'scene', data: scene });
   }
+  for (const entry of diaryEntries) {
+    await appendRecordLine({ recordType: 'diary_entry', data: entry });
+  }
+  for (const font of customFonts) {
+    await appendRecordLine({ recordType: 'custom_font', data: font });
+  }
+  for (const inter of interactions) {
+    await appendRecordLine({ recordType: 'interaction', data: inter });
+  }
   for (const setting of rawSettings) {
     await appendRecordLine({
       recordType: 'setting',
@@ -720,9 +784,12 @@ export async function exportFullWorkspaceBackup(
     backgrounds: backgrounds.length,
     characters: characters.length,
     scenes: scenes.length,
+    interactions: interactions.length,
     blobs: exportedBlobCount,
     settingsKeys: rawSettings.length,
     localStorageKeys: localStorageEntries.length,
+    diaryEntries: diaryEntries.length,
+    customFonts: customFonts.length,
   };
 
   const header: WorkspaceBackupHeader = {
@@ -848,9 +915,12 @@ export async function validateAndPreviewWorkspaceBackup(
     backgrounds: 0,
     characters: 0,
     scenes: 0,
+    interactions: 0,
     blobs: 0,
     settingsKeys: 0,
     localStorageKeys: 0,
+    diaryEntries: 0,
+    customFonts: 0,
   };
   const warnings: string[] = [];
 
@@ -928,6 +998,15 @@ export async function validateAndPreviewWorkspaceBackup(
       case 'scene':
         actualCounts.scenes++;
         break;
+      case 'interaction':
+        actualCounts.interactions = (actualCounts.interactions || 0) + 1;
+        break;
+      case 'diary_entry':
+        actualCounts.diaryEntries = (actualCounts.diaryEntries || 0) + 1;
+        break;
+      case 'custom_font':
+        actualCounts.customFonts = (actualCounts.customFonts || 0) + 1;
+        break;
       case 'setting':
         actualCounts.settingsKeys++;
         break;
@@ -991,9 +1070,12 @@ export async function validateAndPreviewWorkspaceBackup(
     'backgrounds',
     'characters',
     'scenes',
+    'interactions',
     'blobs',
     'settingsKeys',
     'localStorageKeys',
+    'diaryEntries',
+    'customFonts',
   ];
   for (const field of countFields) {
     if (
@@ -1036,16 +1118,29 @@ export async function createWorkspaceSafetySnapshot(
   storage?: LocalStorageLike | null
 ): Promise<WorkspaceSafetySnapshot> {
   const targetStorage = resolveLocalStorage(storage);
-  const [books, stories, importedSources, backgrounds, characters, scenes, settings] =
-    await Promise.all([
-      repo.getBooks(),
-      repo.getImportedStories(),
-      repo.getImportedSources(),
-      repo.getBackgrounds(),
-      repo.getCharacters(),
-      repo.getScenes(),
-      readAllSettingsFromRepo(repo),
-    ]);
+  const [
+    books,
+    stories,
+    importedSources,
+    backgrounds,
+    characters,
+    scenes,
+    settings,
+    diaryEntries,
+    customFonts,
+    interactions,
+  ] = await Promise.all([
+    repo.getBooks(),
+    repo.getImportedStories(),
+    repo.getImportedSources(),
+    repo.getBackgrounds(),
+    repo.getCharacters(),
+    repo.getScenes(),
+    readAllSettingsFromRepo(repo),
+    getAllDiaryEntries(repo),
+    listCustomFonts(repo),
+    listAllInteractionAssets(repo),
+  ]);
 
   const blobIds = new Set<string>();
   if (typeof repo.getAllBlobIds === 'function') {
@@ -1058,6 +1153,20 @@ export async function createWorkspaceSafetySnapshot(
   }
   for (const char of characters) {
     collectCharacterBlobIds(char, blobIds);
+  }
+  for (const font of customFonts) {
+    if (font.blobId) blobIds.add(font.blobId);
+  }
+  for (const bId of collectInteractionBlobIds(interactions)) {
+    blobIds.add(bId);
+  }
+  for (const bk of books) {
+    if (bk.diarySettings?.backgroundBlobId) {
+      blobIds.add(bk.diarySettings.backgroundBlobId);
+    }
+  }
+  if (await repo.getBlob(DEFAULT_PARCHMENT_BLOB_ID)) {
+    blobIds.add(DEFAULT_PARCHMENT_BLOB_ID);
   }
 
   const blobs: Array<{ id: string; blob: Blob }> = [];
@@ -1077,6 +1186,9 @@ export async function createWorkspaceSafetySnapshot(
     settings,
     blobs,
     localStorageEntries: collectNovelCraftLocalStorage(targetStorage),
+    diaryEntries,
+    customFonts,
+    interactions,
   };
 }
 
@@ -1091,6 +1203,9 @@ async function clearAndPopulateRepoFallback(
     books: BookRecord[];
     settings: Array<{ key: string; value: any }>;
     blobs: Array<{ id: string; blob: Blob }>;
+    diary_entries?: DiaryEntry[];
+    custom_fonts?: CustomFontAsset[];
+    interactions?: InteractionAsset[];
   }
 ): Promise<void> {
   if (typeof repo.replaceWorkspaceStores === 'function') {
@@ -1099,14 +1214,18 @@ async function clearAndPopulateRepoFallback(
   }
 
   // Fallback for mock/in-memory IAssetRepository implementations in tests
-  const [oldBgs, oldChars, oldScenes, oldStories, oldSources, oldBooks] = await Promise.all([
-    repo.getBackgrounds(),
-    repo.getCharacters(),
-    repo.getScenes(),
-    repo.getImportedStories(),
-    repo.getImportedSources(),
-    repo.getBooks(),
-  ]);
+  const [oldBgs, oldChars, oldScenes, oldStories, oldSources, oldBooks, oldDiaryEntries, oldFonts, oldInteractions] =
+    await Promise.all([
+      repo.getBackgrounds(),
+      repo.getCharacters(),
+      repo.getScenes(),
+      repo.getImportedStories(),
+      repo.getImportedSources(),
+      repo.getBooks(),
+      getAllDiaryEntries(repo),
+      listCustomFonts(repo),
+      listAllInteractionAssets(repo),
+    ]);
 
   const oldBlobIds = new Set<string>();
   if (typeof repo.getAllBlobIds === 'function') {
@@ -1114,6 +1233,11 @@ async function clearAndPopulateRepoFallback(
   }
   for (const bg of oldBgs) if (bg.blobId) oldBlobIds.add(bg.blobId);
   for (const ch of oldChars) collectCharacterBlobIds(ch, oldBlobIds);
+  for (const ft of oldFonts) if (ft.blobId) oldBlobIds.add(ft.blobId);
+  for (const bId of collectInteractionBlobIds(oldInteractions)) oldBlobIds.add(bId);
+  for (const bk of oldBooks) {
+    if (bk.diarySettings?.backgroundBlobId) oldBlobIds.add(bk.diarySettings.backgroundBlobId);
+  }
 
   for (const s of oldScenes) await repo.deleteScene(s.id);
   for (const src of oldSources) await repo.deleteImportedSource(src.id);
@@ -1121,9 +1245,19 @@ async function clearAndPopulateRepoFallback(
   for (const b of oldBooks) await repo.deleteBook(b.id);
   for (const bg of oldBgs) await repo.deleteBackground(bg.id);
   for (const ch of oldChars) await repo.deleteCharacter(ch.id);
+  for (const inter of oldInteractions) await deleteInteractionAsset(inter.id, repo);
+  for (const d of oldDiaryEntries) await deleteDiaryEntryRecord(d.id, repo);
+  for (const ft of oldFonts) {
+    if (typeof repo.deleteCustomFont === 'function') {
+      await repo.deleteCustomFont(ft.id);
+    }
+  }
   for (const blobId of oldBlobIds) await repo.deleteBlob(blobId);
   if (typeof repo.deleteSetting === 'function') {
     for (const key of KNOWN_SETTING_KEYS) await repo.deleteSetting(key);
+    await repo.deleteSetting(DIARY_ENTRIES_FALLBACK_SETTING_KEY);
+    await repo.deleteSetting(CUSTOM_FONTS_FALLBACK_SETTING_KEY);
+    await repo.deleteSetting(INTERACTION_ASSETS_FALLBACK_SETTING_KEY);
   } else {
     await repo.setActiveBookId(null);
     await repo.setActiveStoryId(null);
@@ -1137,6 +1271,26 @@ async function clearAndPopulateRepoFallback(
   for (const st of data.imported_stories) await repo.saveImportedStory(st);
   for (const bk of data.books) await repo.saveBook(bk);
   for (const entry of data.settings) await repo.saveSetting(entry.key, entry.value);
+
+  if (data.diary_entries?.length) {
+    if (typeof repo.saveDiaryEntry === 'function') {
+      for (const de of data.diary_entries) await repo.saveDiaryEntry(de);
+    } else {
+      await repo.saveSetting(DIARY_ENTRIES_FALLBACK_SETTING_KEY, data.diary_entries);
+    }
+  }
+  if (data.custom_fonts?.length) {
+    if (typeof repo.saveCustomFont === 'function') {
+      for (const cf of data.custom_fonts) await repo.saveCustomFont(cf);
+    } else {
+      await repo.saveSetting(CUSTOM_FONTS_FALLBACK_SETTING_KEY, data.custom_fonts);
+    }
+  }
+  if (data.interactions?.length) {
+    for (const inter of data.interactions) {
+      await saveInteractionAssetRecord(inter, undefined, repo);
+    }
+  }
 }
 
 function replaceLocalStorageEntries(
@@ -1174,6 +1328,9 @@ export async function restoreWorkspaceSafetySnapshot(
     books: snapshot.books,
     settings: snapshot.settings,
     blobs: snapshot.blobs,
+    diary_entries: snapshot.diaryEntries || [],
+    custom_fonts: snapshot.customFonts || [],
+    interactions: snapshot.interactions || [],
   });
   replaceLocalStorageEntries(snapshot.localStorageEntries, targetStorage);
 }
@@ -1186,9 +1343,12 @@ function emptyCategoryCounts(): WorkspaceRestoreCategoryCounts {
     backgrounds: 0,
     characters: 0,
     scenes: 0,
+    interactions: 0,
     blobs: 0,
     settingsKeys: 0,
     localStorageKeys: 0,
+    diaryEntries: 0,
+    customFonts: 0,
   };
 }
 
@@ -1393,6 +1553,9 @@ export async function restoreFullWorkspaceBackup(
   const backupBackgrounds: BackgroundAsset[] = [];
   const backupCharacters: CharacterAsset[] = [];
   const backupScenes: SceneConfig[] = [];
+  const backupDiaryEntries: DiaryEntry[] = [];
+  const backupCustomFonts: CustomFontAsset[] = [];
+  const backupInteractions: InteractionAsset[] = [];
   const backupSettings: Array<{ key: string; value: any }> = [];
   const backupLocalStorage: Array<{ key: string; value: string }> = [];
   let encryptedCreds: EncryptedWorkspaceCredentials | null = null;
@@ -1420,6 +1583,15 @@ export async function restoreFullWorkspaceBackup(
         break;
       case 'scene':
         backupScenes.push(parsed.data as SceneConfig);
+        break;
+      case 'interaction':
+        backupInteractions.push(parsed.data as InteractionAsset);
+        break;
+      case 'diary_entry':
+        backupDiaryEntries.push(parsed.data as DiaryEntry);
+        break;
+      case 'custom_font':
+        backupCustomFonts.push(parsed.data as CustomFontAsset);
         break;
       case 'setting':
         if (
@@ -1528,6 +1700,9 @@ export async function restoreFullWorkspaceBackup(
         books: finalBooks,
         settings: finalSettings,
         blobs: [],
+        diary_entries: backupDiaryEntries,
+        custom_fonts: backupCustomFonts,
+        interactions: backupInteractions,
       });
 
       if (options.__simulateFailureAfterClearForTest) {
@@ -1573,9 +1748,12 @@ export async function restoreFullWorkspaceBackup(
       imported.backgrounds = backupBackgrounds.length;
       imported.characters = backupCharacters.length;
       imported.scenes = backupScenes.length;
+      imported.interactions = backupInteractions.length;
       imported.blobs = restoredBlobCount;
       imported.settingsKeys = finalSettings.length;
       imported.localStorageKeys = backupLocalStorage.length;
+      imported.diaryEntries = backupDiaryEntries.length;
+      imported.customFonts = backupCustomFonts.length;
 
       emit?.({
         phase: 'complete',
@@ -1629,6 +1807,9 @@ export async function restoreFullWorkspaceBackup(
     existingCharacters,
     existingScenes,
     existingSettings,
+    existingDiaryEntries,
+    existingFonts,
+    existingInteractions,
   ] = await Promise.all([
     repo.getBooks(),
     repo.getImportedStories(),
@@ -1637,6 +1818,9 @@ export async function restoreFullWorkspaceBackup(
     repo.getCharacters(),
     repo.getScenes(),
     readAllSettingsFromRepo(repo),
+    getAllDiaryEntries(repo),
+    listCustomFonts(repo),
+    listAllInteractionAssets(repo),
   ]);
 
   const usedBookIds = new Set(existingBooks.map((b) => b.id));
@@ -1645,12 +1829,17 @@ export async function restoreFullWorkspaceBackup(
   const usedBgIds = new Set(existingBackgrounds.map((b) => b.id));
   const usedCharIds = new Set(existingCharacters.map((c) => c.id));
   const usedSceneIds = new Set(existingScenes.map((s) => s.id));
+  const usedInteractionIds = new Set(existingInteractions.map((i) => i.id));
+  const usedDiaryIds = new Set(existingDiaryEntries.map((d) => d.id));
+  const usedFontIds = new Set(existingFonts.map((f) => f.id));
   const usedBlobIds = new Set<string>();
   if (typeof repo.getAllBlobIds === 'function') {
     for (const id of await repo.getAllBlobIds()) usedBlobIds.add(id);
   }
   for (const bg of existingBackgrounds) if (bg.blobId) usedBlobIds.add(bg.blobId);
   for (const ch of existingCharacters) collectCharacterBlobIds(ch, usedBlobIds);
+  for (const ft of existingFonts) if (ft.blobId) usedBlobIds.add(ft.blobId);
+  for (const bId of collectInteractionBlobIds(existingInteractions)) usedBlobIds.add(bId);
 
   // 1. Plan Book IDs (never overwrite existing books)
   const bookIdMap = new Map<string, string>();
@@ -1977,6 +2166,96 @@ export async function restoreFullWorkspaceBackup(
     });
   }
 
+  // 6a. Plan Interaction Assets IDs & remap blob / book / participant references
+  const interactionIdMap = new Map<string, string>();
+  const interactionsToSave: InteractionAsset[] = [];
+  const charIdMapObj: Record<string, string> = Object.fromEntries(charIdMap.entries());
+  for (const inter of backupInteractions) {
+    let targetInterId = inter.id;
+    if (usedInteractionIds.has(inter.id)) {
+      const existingMatch = existingInteractions.find((e) => e.id === inter.id);
+      if (existingMatch && existingMatch.isShared === true && inter.isShared === true) {
+        interactionIdMap.set(inter.id, existingMatch.id);
+        skipped.interactions = (skipped.interactions || 0) + 1;
+        continue;
+      }
+      targetInterId = allocateUniqueId(
+        normalizeAssetSlug(inter.id) || inter.id,
+        usedInteractionIds,
+        'restored'
+      );
+      duplicated.interactions = (duplicated.interactions || 0) + 1;
+    } else {
+      usedInteractionIds.add(inter.id);
+      imported.interactions = (imported.interactions || 0) + 1;
+    }
+    interactionIdMap.set(inter.id, targetInterId);
+
+    const targetBlobId = ensureMappedBlobId(inter.blobId);
+    interactionsToSave.push({
+      ...inter,
+      id: targetInterId,
+      blobId: targetBlobId,
+      bookId: inter.isShared ? undefined : inter.bookId ? bookIdMap.get(inter.bookId) || inter.bookId : undefined,
+      participantIds: remapInteractionParticipantIds(inter.participantIds || [], charIdMapObj),
+    });
+  }
+
+  // 6b. Plan Custom Fonts with SHA-256 deduplication & book diary background blobs
+  const fontIdMap = new Map<string, string>();
+  const fontsToSave: CustomFontAsset[] = [];
+  const existingFontsBySha = new Map<string, CustomFontAsset>();
+  for (const f of existingFonts) {
+    if (f.sha256) existingFontsBySha.set(f.sha256, f);
+  }
+
+  for (const font of backupCustomFonts) {
+    const matchedBySha = font.sha256 ? existingFontsBySha.get(font.sha256) : undefined;
+    if (matchedBySha) {
+      fontIdMap.set(font.id, matchedBySha.id);
+      const existingBlob = matchedBySha.blobId ? await repo.getBlob(matchedBySha.blobId) : null;
+      if (!existingBlob && font.blobId) {
+        const targetBlobId = matchedBySha.blobId || font.blobId;
+        blobIdMap.set(font.blobId, targetBlobId);
+        neededTargetBlobIds.add(targetBlobId);
+      }
+      skipped.customFonts = (skipped.customFonts || 0) + 1;
+      continue;
+    }
+
+    let targetFontId = font.id;
+    let targetFamily = font.familyName;
+    if (usedFontIds.has(font.id)) {
+      targetFontId = allocateUniqueId(font.id, usedFontIds, 'restored');
+      targetFamily = `${font.familyName}_restored_${Math.random().toString(36).slice(2, 6)}`;
+      duplicated.customFonts = (duplicated.customFonts || 0) + 1;
+    } else {
+      usedFontIds.add(font.id);
+      imported.customFonts = (imported.customFonts || 0) + 1;
+    }
+    fontIdMap.set(font.id, targetFontId);
+
+    const targetBlobId = ensureMappedBlobId(font.blobId);
+    const nextFont: CustomFontAsset = {
+      ...font,
+      id: targetFontId,
+      familyName: targetFamily,
+      blobId: targetBlobId,
+    };
+    if (nextFont.sha256) existingFontsBySha.set(nextFont.sha256, nextFont);
+    fontsToSave.push(nextFont);
+  }
+
+  for (const bk of backupBooks) {
+    if (bk.diarySettings?.backgroundBlobId) {
+      ensureMappedBlobId(bk.diarySettings.backgroundBlobId);
+    }
+  }
+  if (!(await repo.getBlob(DEFAULT_PARCHMENT_BLOB_ID))) {
+    blobIdMap.set(DEFAULT_PARCHMENT_BLOB_ID, DEFAULT_PARCHMENT_BLOB_ID);
+    neededTargetBlobIds.add(DEFAULT_PARCHMENT_BLOB_ID);
+  }
+
   // 7. Pass 2: Stream only needed blobs one-by-one into repository
   let savedBlobCount = 0;
   const totalBlobs = preview.counts.blobs;
@@ -2021,6 +2300,9 @@ export async function restoreFullWorkspaceBackup(
   for (const sc of scenesToSave) {
     await repo.saveScene(sc);
   }
+  for (const inter of interactionsToSave) {
+    await saveInteractionAssetRecord(inter, undefined, repo);
+  }
   for (const src of backupSources) {
     await repo.saveImportedSource({
       ...src,
@@ -2030,6 +2312,34 @@ export async function restoreFullWorkspaceBackup(
   }
   for (const st of backupStories) {
     const targetStoryId = storyIdMap.get(st.id) || st.id;
+    const origCpActiveInter = st.continuationPoint?.activeInteraction;
+    const remappedCpActiveInter = origCpActiveInter
+      ? {
+          ...origCpActiveInter,
+          interactionId:
+            interactionIdMap.get(origCpActiveInter.interactionId) ||
+            origCpActiveInter.interactionId,
+          participantIds: remapInteractionParticipantIds(
+            origCpActiveInter.participantIds || [],
+            charIdMapObj
+          ),
+          ...(origCpActiveInter.previousSceneState
+            ? {
+                previousSceneState: {
+                  ...origCpActiveInter.previousSceneState,
+                  backgroundId:
+                    bgIdMap.get(origCpActiveInter.previousSceneState.backgroundId) ||
+                    origCpActiveInter.previousSceneState.backgroundId,
+                  characters: (origCpActiveInter.previousSceneState.characters || []).map((c) => ({
+                    ...c,
+                    characterId: charIdMap.get(c.characterId) || c.characterId,
+                  })),
+                },
+              }
+            : {}),
+        }
+      : origCpActiveInter;
+
     const remappedCp = st.continuationPoint
       ? {
           ...st.continuationPoint,
@@ -2042,6 +2352,9 @@ export async function restoreFullWorkspaceBackup(
             ...c,
             characterId: charIdMap.get(c.characterId) || c.characterId,
           })),
+          ...(remappedCpActiveInter !== undefined
+            ? { activeInteraction: remappedCpActiveInter }
+            : {}),
         }
       : st.continuationPoint;
 
@@ -2087,6 +2400,26 @@ export async function restoreFullWorkspaceBackup(
         )
       : undefined;
 
+    const remappedDiarySettings = bk.diarySettings
+      ? {
+          ...bk.diarySettings,
+          ...(bk.diarySettings.selectedFontId
+            ? {
+                selectedFontId:
+                  fontIdMap.get(bk.diarySettings.selectedFontId) ||
+                  bk.diarySettings.selectedFontId,
+              }
+            : {}),
+          ...(bk.diarySettings.backgroundBlobId
+            ? {
+                backgroundBlobId:
+                  blobIdMap.get(bk.diarySettings.backgroundBlobId) ||
+                  bk.diarySettings.backgroundBlobId,
+              }
+            : {}),
+        }
+      : undefined;
+
     await repo.saveBook({
       ...bk,
       id: targetBookId,
@@ -2104,11 +2437,41 @@ export async function restoreFullWorkspaceBackup(
       backgroundIds: (bk.backgroundIds || []).map((id) => bgIdMap.get(id) || id),
       characterIds: (bk.characterIds || []).map((id) => charIdMap.get(id) || id),
       sceneIds: (bk.sceneIds || []).map((id) => sceneIdMap.get(id) || id),
+      ...(bk.interactionIds?.length
+        ? {
+            interactionIds: bk.interactionIds.map((id) => interactionIdMap.get(id) || id),
+          }
+        : {}),
       ...(bk.lastEditedSceneId
         ? { lastEditedSceneId: sceneIdMap.get(bk.lastEditedSceneId) || bk.lastEditedSceneId }
         : {}),
+      ...(bk.authoritativeLocation
+        ? {
+            authoritativeLocation: {
+              ...bk.authoritativeLocation,
+              locationId:
+                bgIdMap.get(bk.authoritativeLocation.locationId) ||
+                bk.authoritativeLocation.locationId,
+              ...(bk.authoritativeLocation.backgroundId
+                ? {
+                    backgroundId:
+                      bgIdMap.get(bk.authoritativeLocation.backgroundId) ||
+                      bk.authoritativeLocation.backgroundId,
+                  }
+                : {}),
+              ...(bk.authoritativeLocation.sceneId
+                ? {
+                    sceneId:
+                      sceneIdMap.get(bk.authoritativeLocation.sceneId) ||
+                      bk.authoritativeLocation.sceneId,
+                  }
+                : {}),
+            },
+          }
+        : {}),
       ...(remappedStaging ? { characterStagingDefaults: remappedStaging } : {}),
       ...(remappedAgeStates ? { characterAgeStates: remappedAgeStates } : {}),
+      ...(remappedDiarySettings ? { diarySettings: remappedDiarySettings } : {}),
       ...(credsForBook
         ? {
             aiConfiguration: {
@@ -2118,6 +2481,37 @@ export async function restoreFullWorkspaceBackup(
           }
         : {}),
     });
+  }
+
+  // 8b. Save deduplicated Custom Fonts and book-scoped Personal Diary entries
+  if (fontsToSave.length > 0) {
+    if (typeof repo.saveCustomFont === 'function') {
+      for (const ft of fontsToSave) {
+        await repo.saveCustomFont(ft);
+      }
+    } else {
+      const mergedFonts = [...fontsToSave, ...existingFonts];
+      await repo.saveSetting(CUSTOM_FONTS_FALLBACK_SETTING_KEY, mergedFonts);
+    }
+  }
+
+  for (const entry of backupDiaryEntries) {
+    let targetEntryId = entry.id;
+    if (usedDiaryIds.has(entry.id)) {
+      targetEntryId = allocateUniqueId(entry.id, usedDiaryIds, 'restored');
+      duplicated.diaryEntries = (duplicated.diaryEntries || 0) + 1;
+    } else {
+      usedDiaryIds.add(entry.id);
+      imported.diaryEntries = (imported.diaryEntries || 0) + 1;
+    }
+    await saveDiaryEntryRecord(
+      {
+        ...entry,
+        id: targetEntryId,
+        bookId: bookIdMap.get(entry.bookId) || entry.bookId,
+      },
+      repo
+    );
   }
 
   // 9. Merge Settings safely (never overwrite active book or existing AI config)
@@ -2179,6 +2573,30 @@ export async function restoreFullWorkspaceBackup(
               JSON.stringify({
                 model: current.model || incoming.model,
                 defaultVoiceId: current.defaultVoiceId || incoming.defaultVoiceId || '',
+                narratorVoiceId: current.narratorVoiceId || incoming.narratorVoiceId || '',
+                narrativeTtsEnabled:
+                  typeof current.narrativeTtsEnabled === 'boolean'
+                    ? current.narrativeTtsEnabled
+                    : typeof incoming.narrativeTtsEnabled === 'boolean'
+                    ? incoming.narrativeTtsEnabled
+                    : true,
+                dialogueTtsEnabled:
+                  typeof current.dialogueTtsEnabled === 'boolean'
+                    ? current.dialogueTtsEnabled
+                    : typeof incoming.dialogueTtsEnabled === 'boolean'
+                    ? incoming.dialogueTtsEnabled
+                    : true,
+                autoPlayNarrative:
+                  typeof current.autoPlayNarrative === 'boolean'
+                    ? current.autoPlayNarrative
+                    : typeof incoming.autoPlayNarrative === 'boolean'
+                    ? incoming.autoPlayNarrative
+                    : true,
+                ...(typeof current.autoEmotionEnabled === 'boolean'
+                  ? { autoEmotionEnabled: current.autoEmotionEnabled }
+                  : typeof incoming.autoEmotionEnabled === 'boolean'
+                  ? { autoEmotionEnabled: incoming.autoEmotionEnabled }
+                  : {}),
                 characterVoices: mergedVoices,
               })
             );

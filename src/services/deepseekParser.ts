@@ -6,8 +6,57 @@ import {
   MessageClassification,
   StoryBeatSegment,
   SceneTransitionUpdate,
+  InteractionLifecycleAction,
+  TurnInteractionProposal,
 } from '../types/vn';
 import { parseRawSceneUpdate } from './sceneTransitionService';
+import { isPronounOrNarrativeFragment } from './assetMatcher';
+import { isGenericPlayerRoleLabel } from './playerCharacterProfileService';
+
+function parseRawInteractionUpdate(raw: any): TurnInteractionProposal | undefined {
+  if (!raw || typeof raw !== 'object' || typeof raw.action !== 'string') {
+    return undefined;
+  }
+  const normAction = String(raw.action).trim().toLowerCase();
+  if (
+    normAction !== 'start' &&
+    normAction !== 'continue' &&
+    normAction !== 'end' &&
+    normAction !== 'none'
+  ) {
+    return undefined;
+  }
+  const participantIds = Array.isArray(raw.participantIds)
+    ? raw.participantIds
+        .filter((v: any): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map((v: string) => v.trim())
+    : undefined;
+  const startSegmentIndex =
+    typeof raw.startSegmentIndex === 'number' &&
+    Number.isInteger(raw.startSegmentIndex) &&
+    raw.startSegmentIndex >= 0
+      ? raw.startSegmentIndex
+      : undefined;
+  const endSegmentIndex =
+    typeof raw.endSegmentIndex === 'number' &&
+    Number.isInteger(raw.endSegmentIndex) &&
+    raw.endSegmentIndex >= 0
+      ? raw.endSegmentIndex
+      : undefined;
+
+  return {
+    action: normAction as InteractionLifecycleAction,
+    ...(typeof raw.interactionId === 'string' && raw.interactionId.trim()
+      ? { interactionId: raw.interactionId.trim() }
+      : {}),
+    ...(participantIds && participantIds.length > 0 ? { participantIds } : {}),
+    ...(startSegmentIndex !== undefined ? { startSegmentIndex } : {}),
+    ...(endSegmentIndex !== undefined ? { endSegmentIndex } : {}),
+    ...(typeof raw.reason === 'string' && raw.reason.trim()
+      ? { reason: raw.reason.trim() }
+      : {}),
+  };
+}
 
 /**
  * Robust DeepSeek Conversation & API Parser
@@ -700,7 +749,11 @@ export class DeepSeekParser {
     ];
 
     // If speaker is explicitly provided in raw message metadata
-    if (rawSpeaker && !invalidSpeakers.includes(rawSpeaker.toLowerCase().trim())) {
+    if (
+      rawSpeaker &&
+      !invalidSpeakers.includes(rawSpeaker.toLowerCase().trim()) &&
+      !this.isInvalidSpeakerLabel(rawSpeaker)
+    ) {
       return { speaker: rawSpeaker.trim(), cleanContent: text, classification: 'dialogue' };
     }
 
@@ -774,9 +827,8 @@ export class DeepSeekParser {
     if (
       prefixMatch &&
       prefixMatch[1] &&
-      !['Note', 'Scene', 'System', 'Context', 'Action', 'Options', 'Choices', 'Assistant', 'Narrator', 'Chapter'].includes(
-        prefixMatch[1].trim()
-      )
+      !this.EXPLICIT_TAG_NON_SPEAKERS.has(prefixMatch[1].trim().toLowerCase()) &&
+      !this.isInvalidSpeakerLabel(prefixMatch[1])
     ) {
       return {
         speaker: prefixMatch[1].trim(),
@@ -862,6 +914,56 @@ export class DeepSeekParser {
     '???',
     'unspecified',
     'storyteller',
+    'he',
+    'she',
+    'they',
+    'it',
+    'him',
+    'her',
+    'them',
+    'his',
+    'hers',
+    'theirs',
+    'its',
+    'himself',
+    'herself',
+    'themselves',
+    'myself',
+    'ourselves',
+    'i',
+    'me',
+    'my',
+    'mine',
+    'we',
+    'us',
+    'our',
+    'ours',
+    'someone',
+    'somebody',
+    'anyone',
+    'anybody',
+    'everyone',
+    'everybody',
+    'nobody',
+    'no one',
+    'noone',
+    'something',
+    'anything',
+    'everything',
+    'nothing',
+    'narrator',
+    'narrative',
+    'narration',
+    'meanwhile',
+    'suddenly',
+    'however',
+    'later',
+    'earlier',
+    'instead',
+    'inside',
+    'outside',
+    'crowd',
+    'voices',
   ];
 
   private static readonly SPEECH_VERBS_PATTERN =
@@ -900,6 +1002,10 @@ export class DeepSeekParser {
     const lower = cleaned.toLowerCase();
     if (this.INVALID_SPEAKERS.includes(lower)) return true;
     if (/^[?\-_.]+$/.test(cleaned)) return true;
+    // Allow explicit player role markers so resolveCharacterSpeakerMatch can map them to the actual player character name
+    if (!isGenericPlayerRoleLabel(cleaned)) {
+      if (isPronounOrNarrativeFragment(cleaned)) return true;
+    }
     return false;
   }
 
@@ -994,8 +1100,13 @@ export class DeepSeekParser {
     if (!trimmed) return '';
     const lower = trimmed.toLowerCase();
 
-    if (lower === 'you' || lower === 'player' || lower === 'protagonist') {
-      return (playerCharacterName && playerCharacterName.trim()) || 'You';
+    const cleanPlayerName =
+      playerCharacterName && !isGenericPlayerRoleLabel(playerCharacterName)
+        ? playerCharacterName.trim()
+        : '';
+
+    if (isGenericPlayerRoleLabel(trimmed)) {
+      return cleanPlayerName || 'You';
     }
     if (this.isInvalidSpeakerLabel(trimmed) || lower === 'narrator') {
       return '';
@@ -1019,12 +1130,11 @@ export class DeepSeekParser {
       }
     }
 
-    // 3. Check playerCharacterName first-name match
-    if (playerCharacterName && playerCharacterName.trim()) {
-      const pTrim = playerCharacterName.trim();
-      const pLower = pTrim.toLowerCase();
+    // 3. Check playerCharacterName full or first-name match
+    if (cleanPlayerName) {
+      const pLower = cleanPlayerName.toLowerCase();
       if (pLower === lower || pLower.split(/\s+/)[0] === lower) {
-        return pTrim;
+        return cleanPlayerName;
       }
     }
 
@@ -1246,6 +1356,7 @@ export class DeepSeekParser {
       const candidate = propMatch[1].trim();
       const lower = candidate.toLowerCase();
       if (
+        !this.isInvalidSpeakerLabel(candidate) &&
         ![
           'the',
           'this',
@@ -1261,6 +1372,15 @@ export class DeepSeekParser {
           'after',
           'before',
           'during',
+          'meanwhile',
+          'suddenly',
+          'however',
+          'later',
+          'earlier',
+          'instead',
+          'perhaps',
+          'maybe',
+          'actually',
           'silence',
           'thunder',
           'rain',
@@ -1275,11 +1395,19 @@ export class DeepSeekParser {
           'her',
           'him',
           'his',
+          'hers',
           'their',
+          'theirs',
+          'herself',
+          'himself',
+          'themselves',
           'one',
           'someone',
+          'somebody',
           'everyone',
+          'everybody',
           'anyone',
+          'anybody',
           'nobody',
           'nothing',
           'something',
@@ -2016,7 +2144,11 @@ export class DeepSeekParser {
         );
       }
 
-      if (rawSpkCandidate && rawSpkCandidate.toLowerCase() !== 'narrator') {
+      if (
+        rawSpkCandidate &&
+        rawSpkCandidate.toLowerCase() !== 'narrator' &&
+        !this.isInvalidSpeakerLabel(rawSpkCandidate)
+      ) {
         return (
           this.resolveCharacterSpeakerMatch(rawSpkCandidate, charEntries, playerCharacterName) ||
           rawSpkCandidate
@@ -2058,11 +2190,13 @@ export class DeepSeekParser {
       locationName?: string;
       locationDescription?: string;
       sceneUpdate?: SceneTransitionUpdate;
+      interactionUpdate?: TurnInteractionProposal;
     };
 
     const extractSegmentSceneMeta = (item: any): SegmentSceneMeta | undefined => {
       if (!item || typeof item !== 'object') return undefined;
       const su = parseRawSceneUpdate(item.sceneUpdate);
+      const iu = parseRawInteractionUpdate(item.interactionUpdate);
       const bgId =
         (typeof item.backgroundId === 'string' && item.backgroundId.trim()) ||
         (typeof item.locationId === 'string' && item.locationId.trim()) ||
@@ -2081,13 +2215,14 @@ export class DeepSeekParser {
       const sceneId =
         typeof item.sceneId === 'string' && item.sceneId.trim() ? item.sceneId.trim() : undefined;
 
-      if (!su && !bgId && !locName && !locDesc && !sceneId) return undefined;
+      if (!su && !iu && !bgId && !locName && !locDesc && !sceneId) return undefined;
       return {
         ...(sceneId ? { sceneId } : {}),
         ...(bgId ? { backgroundId: bgId } : {}),
         ...(locName ? { locationName: locName } : {}),
         ...(locDesc ? { locationDescription: locDesc } : {}),
         ...(su ? { sceneUpdate: su } : {}),
+        ...(iu ? { interactionUpdate: iu } : {}),
       };
     };
 
@@ -2102,11 +2237,15 @@ export class DeepSeekParser {
         ...(b?.sceneUpdate || a?.sceneUpdate
           ? { sceneUpdate: b?.sceneUpdate || a?.sceneUpdate }
           : {}),
+        ...(b?.interactionUpdate || a?.interactionUpdate
+          ? { interactionUpdate: b?.interactionUpdate || a?.interactionUpdate }
+          : {}),
       };
     };
 
     let pendingNarrative = '';
     let pendingSceneMeta: SegmentSceneMeta | undefined = undefined;
+    let pendingFromStandaloneBeat = false;
 
     const emitNarrationProse = (
       rawNarProse: string,
@@ -2145,9 +2284,11 @@ export class DeepSeekParser {
             });
             pendingNarrative = cleaned;
             pendingSceneMeta = metadata?.sceneMeta;
+            pendingFromStandaloneBeat = true;
           } else {
             pendingNarrative = mergeNonDuplicateNarrative(pendingNarrative, cleaned);
             pendingSceneMeta = mergeSceneMeta(pendingSceneMeta, metadata?.sceneMeta);
+            pendingFromStandaloneBeat = true;
           }
         } else {
           pendingNarrative = mergeNonDuplicateNarrative(pendingNarrative, cleaned);
@@ -2173,6 +2314,7 @@ export class DeepSeekParser {
           usedSceneMeta = true;
           pendingNarrative = '';
           pendingSceneMeta = undefined;
+          pendingFromStandaloneBeat = false;
           if (!deduped.narration && !deduped.dialogue) continue;
           pushSegmentSafely({
             id: `seg_${segments.length}_${Date.now()}`,
@@ -2206,12 +2348,17 @@ export class DeepSeekParser {
       if (itemNarCleaned) {
         emitNarrationProse(itemNarCleaned, {
           protagonistExpression: params.protagonistExpression,
+          preserveAsSeparateStandaloneIfNarOnly: pendingFromStandaloneBeat,
           sceneMeta: params.sceneMeta,
         });
       }
+      pendingFromStandaloneBeat = false;
 
       const rawSpkClean = this.sanitizeSpeakerName(params.rawSpeaker);
-      const isNarratorEntry = rawSpkClean.toLowerCase() === 'narrator';
+      const rawSpeakerLower =
+        typeof params.rawSpeaker === 'string' ? params.rawSpeaker.trim().toLowerCase() : '';
+      const isNarratorEntry =
+        rawSpkClean.toLowerCase() === 'narrator' || rawSpeakerLower === 'narrator';
       const rawTextStr = typeof params.rawText === 'string' ? params.rawText : '';
 
       if (isNarratorEntry) {
@@ -2694,6 +2841,33 @@ export class DeepSeekParser {
       parsedPayload && typeof parsedPayload.memoryUpdates === 'object' && parsedPayload.memoryUpdates !== null
         ? parsedPayload.memoryUpdates
         : undefined;
+    const rawTimeProposal =
+      parsedPayload && typeof parsedPayload.timeProposal === 'object' && parsedPayload.timeProposal !== null
+        ? parsedPayload.timeProposal
+        : undefined;
+    const rawScheduleProposals =
+      parsedPayload && Array.isArray(parsedPayload.scheduleUpdates)
+        ? parsedPayload.scheduleUpdates
+        : parsedPayload && Array.isArray(parsedPayload.scheduleProposals)
+        ? parsedPayload.scheduleProposals
+        : undefined;
+    const rawOutfitUpdates =
+      parsedPayload && Array.isArray(parsedPayload.outfitUpdates)
+        ? parsedPayload.outfitUpdates
+            .filter(
+              (u: any) =>
+                u && typeof u === 'object' && (u.characterId || u.characterName) && u.outfitId
+            )
+            .map((u: any) => ({
+              characterId: String(u.characterId || u.characterName).trim(),
+              ...(u.characterName ? { characterName: String(u.characterName).trim() } : {}),
+              outfitId: String(u.outfitId).trim(),
+              ...(u.reason ? { reason: String(u.reason).trim() } : {}),
+            }))
+        : undefined;
+    const rawInteractionUpdate: TurnInteractionProposal | undefined = parseRawInteractionUpdate(
+      parsedPayload?.interactionUpdate
+    );
 
     if (parsedPayload) {
       const structured = this.buildStructuredSegments(
@@ -2739,6 +2913,12 @@ export class DeepSeekParser {
           segments: structured.segments.length > 1 ? structured.segments : undefined,
           isDecisionPoint,
           ...(rawMemoryUpdates ? { memoryUpdates: rawMemoryUpdates } : {}),
+          ...(rawTimeProposal ? { timeProposal: rawTimeProposal } : {}),
+          ...(rawScheduleProposals ? { scheduleProposals: rawScheduleProposals } : {}),
+          ...(rawOutfitUpdates && rawOutfitUpdates.length > 0
+            ? { outfitUpdates: rawOutfitUpdates }
+            : {}),
+          ...(rawInteractionUpdate ? { interactionUpdate: rawInteractionUpdate } : {}),
         };
       }
     }
@@ -2815,6 +2995,12 @@ export class DeepSeekParser {
         segments: syntheticStructured.segments.length > 1 ? syntheticStructured.segments : undefined,
         isDecisionPoint: extractedChoices.length > 0,
         ...(rawMemoryUpdates ? { memoryUpdates: rawMemoryUpdates } : {}),
+        ...(rawTimeProposal ? { timeProposal: rawTimeProposal } : {}),
+        ...(rawScheduleProposals ? { scheduleProposals: rawScheduleProposals } : {}),
+        ...(rawOutfitUpdates && rawOutfitUpdates.length > 0
+          ? { outfitUpdates: rawOutfitUpdates }
+          : {}),
+        ...(rawInteractionUpdate ? { interactionUpdate: rawInteractionUpdate } : {}),
       };
     }
 
@@ -2830,6 +3016,12 @@ export class DeepSeekParser {
       choices: extractedChoices.length > 0 ? extractedChoices : undefined,
       isDecisionPoint: extractedChoices.length > 0,
       ...(rawMemoryUpdates ? { memoryUpdates: rawMemoryUpdates } : {}),
+      ...(rawTimeProposal ? { timeProposal: rawTimeProposal } : {}),
+      ...(rawScheduleProposals ? { scheduleProposals: rawScheduleProposals } : {}),
+      ...(rawOutfitUpdates && rawOutfitUpdates.length > 0
+        ? { outfitUpdates: rawOutfitUpdates }
+        : {}),
+      ...(rawInteractionUpdate ? { interactionUpdate: rawInteractionUpdate } : {}),
     };
   }
 

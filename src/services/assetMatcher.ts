@@ -11,6 +11,9 @@ import {
 
 const NON_SPRITE_SPEAKERS = new Set([
   'narrator',
+  'narration',
+  'narrative',
+  'narrate',
   'player',
   'system',
   'unspecified',
@@ -22,11 +25,135 @@ const NON_SPRITE_SPEAKERS = new Set([
   'ai',
   'bot',
   'you',
+  'your',
+  'yours',
+  'yourself',
   'speaker',
   'unknown',
   'unknown_speaker',
   'voice',
+  'voices',
   'protagonist',
+  // Pronouns & reflexives (must NEVER be registered as uninitialized character records)
+  'he',
+  'she',
+  'they',
+  'it',
+  'him',
+  'her',
+  'them',
+  'his',
+  'hers',
+  'theirs',
+  'its',
+  'himself',
+  'herself',
+  'themselves',
+  'myself',
+  'ourselves',
+  'i',
+  'me',
+  'my',
+  'mine',
+  'we',
+  'us',
+  'our',
+  'ours',
+  'who',
+  'whom',
+  'whose',
+  'which',
+  'what',
+  'this',
+  'that',
+  'these',
+  'those',
+  'one',
+  'oneself',
+  // Indefinite / generic pronouns & collective descriptors
+  'someone',
+  'somebody',
+  'anyone',
+  'anybody',
+  'everyone',
+  'everybody',
+  'all',
+  'nobody',
+  'no_one',
+  'noone',
+  'nothing',
+  'something',
+  'anything',
+  'everything',
+  'other',
+  'others',
+  'another',
+  'each',
+  'both',
+  'neither',
+  'either',
+  'few',
+  'many',
+  'several',
+  // Common narrative fragments / headings / non-character labels
+  'scene',
+  'note',
+  'chapter',
+  'prologue',
+  'epilogue',
+  'action',
+  'choices',
+  'options',
+  'context',
+  'stage_direction',
+  'meanwhile',
+  'suddenly',
+  'later',
+  'earlier',
+  'afterward',
+  'afterwards',
+  'before',
+  'after',
+  'then',
+  'there',
+  'here',
+  'however',
+  'nevertheless',
+  'nonetheless',
+  'instead',
+  'otherwise',
+  'finally',
+  'eventually',
+  'perhaps',
+  'maybe',
+  'actually',
+  'really',
+  'apparently',
+  'evidently',
+  'unfortunately',
+  'fortunately',
+  'inside',
+  'outside',
+  'above',
+  'below',
+  'beyond',
+  'crowd',
+  'whisper',
+  'whispers',
+  'echo',
+  'echoes',
+  'silence',
+  'wind',
+  'rain',
+  'thunder',
+  'shadow',
+  'shadows',
+  'silhouette',
+  'null',
+  'undefined',
+  'none',
+  'na',
+  'n_a',
 ]);
 
 const GENERIC_PLACEHOLDER_BG_IDS = new Set(['', 'default_bg', 'none', 'unknown', 'unknown_location']);
@@ -87,7 +214,37 @@ export function prettifyAssetName(slugOrName?: string | null): string {
 }
 
 /**
- * Determines whether a speaker name represents narration/player rather than an NPC character sprite.
+ * Returns true if a string is a pronoun, meta-label, or narrative sentence fragment
+ * rather than a character name or ID.
+ */
+export function isPronounOrNarrativeFragment(value?: string | null): boolean {
+  if (!value || typeof value !== 'string') return true;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (NON_SPRITE_SPEAKERS.has(lower)) return true;
+
+  const slug = normalizeAssetSlug(trimmed);
+  if (!slug || NON_SPRITE_SPEAKERS.has(slug)) return true;
+
+  // Multi-word sentence fragments / quoted snippets are prose, not character names
+  if (/[?!\n\r"“”]/.test(trimmed)) return true;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length > 6 || trimmed.length > 60) return true;
+
+  // Reject single/leading-pronoun fragments like "she said" or "he whispered"
+  if (
+    words.length >= 2 &&
+    /^(?:he|she|they|it|i|we|you|her|his|their|someone|anyone|everyone|nobody)$/i.test(words[0])
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Determines whether a speaker name represents narration/player/pronoun rather than an NPC character sprite.
  */
 export function isNonSpriteSpeaker(
   speaker?: string | null,
@@ -96,10 +253,9 @@ export function isNonSpriteSpeaker(
   if (!speaker || typeof speaker !== 'string') return true;
   const trimmed = speaker.trim().toLowerCase();
   if (!trimmed) return true;
-  if (NON_SPRITE_SPEAKERS.has(trimmed)) return true;
+  if (isPronounOrNarrativeFragment(speaker)) return true;
 
   const slug = normalizeAssetSlug(speaker);
-  if (NON_SPRITE_SPEAKERS.has(slug)) return true;
 
   if (playerCharacterName) {
     const pSlug = normalizeAssetSlug(playerCharacterName);
@@ -492,6 +648,32 @@ export function detectMissingAssetsForTurn(
     }
   }
 
+  // 1b. Also surface an automatically detected unmatched destination when the current
+  // background was safely preserved so the user can initialize/register artwork for it.
+  if (!missingScene && turn.authoritativeLocation?.unmatchedDestination) {
+    const unmatched = turn.authoritativeLocation.unmatchedDestination;
+    const matchedUnmatched = resolveBackgroundAsset(
+      unmatched.locationId,
+      unmatched.locationName,
+      accessibleBackgrounds
+    );
+    if (!matchedUnmatched) {
+      const displayName = unmatched.locationName || prettifyAssetName(unmatched.locationId);
+      const canonicalId = normalizeAssetSlug(unmatched.locationId || unmatched.locationName);
+      if (canonicalId) {
+        missingScene = {
+          id: canonicalId,
+          name: displayName,
+          aliases: buildDefaultAliases(displayName, canonicalId),
+          description:
+            unmatched.locationDescription ||
+            extractLocationContextFromStory(displayName, turn, story),
+          detectedAt: unmatched.detectedAt || now,
+        };
+      }
+    }
+  }
+
   // 2. Check Characters on stage + Speakers
   const missingCharsMap = new Map<string, PendingCharacterAsset>();
 
@@ -512,8 +694,11 @@ export function detectMissingAssetsForTurn(
       explicitName && explicitName.trim()
         ? explicitName.trim()
         : prettifyAssetName(charIdOrName);
+    if (isNonSpriteSpeaker(displayName, playerName)) return;
     const canonicalId = normalizeAssetSlug(charIdOrName || displayName);
-    if (!canonicalId || missingCharsMap.has(canonicalId)) return;
+    if (!canonicalId || isNonSpriteSpeaker(canonicalId, playerName) || missingCharsMap.has(canonicalId)) {
+      return;
+    }
 
     const extracted = extractCharacterContextFromStory(displayName, turn, story);
 
@@ -550,9 +735,105 @@ export function detectMissingAssetsForTurn(
   };
 }
 
+function buildPendingEntryKey(entry: { id?: string | null; name?: string | null }, fallbackPrefix: string, index: number): string {
+  const slug = normalizeAssetSlug(entry.id || entry.name);
+  if (slug) return slug;
+  const rawId = typeof entry.id === 'string' ? entry.id.trim() : '';
+  const rawName = typeof entry.name === 'string' ? entry.name.trim() : '';
+  return `__malformed_${fallbackPrefix}_${rawId}_${rawName}_${index}`;
+}
+
+function buildDismissalKeySet(ids?: string[]): Set<string> {
+  const set = new Set<string>();
+  for (const raw of ids || []) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed) set.add(trimmed.toLowerCase());
+    const slug = normalizeAssetSlug(trimmed);
+    if (slug) set.add(slug);
+  }
+  return set;
+}
+
+export function isSceneDismissedInPending(
+  registry: PendingAssetsRegistry | undefined | null,
+  sceneIdOrName?: string | null,
+  sceneName?: string | null
+): boolean {
+  const dismissed = buildDismissalKeySet(registry?.dismissedSceneIds);
+  if (dismissed.size === 0) return false;
+  for (const candidate of [sceneIdOrName, sceneName]) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim().toLowerCase();
+    const slug = normalizeAssetSlug(candidate);
+    if ((trimmed && dismissed.has(trimmed)) || (slug && dismissed.has(slug))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isCharacterDismissedInPending(
+  registry: PendingAssetsRegistry | undefined | null,
+  charIdOrName?: string | null,
+  charName?: string | null
+): boolean {
+  const dismissed = buildDismissalKeySet(registry?.dismissedCharacterIds);
+  if (dismissed.size === 0) return false;
+  for (const candidate of [charIdOrName, charName]) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim().toLowerCase();
+    const slug = normalizeAssetSlug(candidate);
+    if ((trimmed && dismissed.has(trimmed)) || (slug && dismissed.has(slug))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function matchesPendingEntry(
+  entry: { id?: string | null; name?: string | null },
+  targetIdOrName?: string | null,
+  targetName?: string | null
+): boolean {
+  const entryId = typeof entry.id === 'string' ? entry.id : '';
+  const entryName = typeof entry.name === 'string' ? entry.name : '';
+  const hasTargetId = typeof targetIdOrName === 'string';
+  const targetId = hasTargetId ? targetIdOrName : '';
+  const hasTargetName = typeof targetName === 'string' && targetName.trim().length > 0;
+  const cleanTargetName = hasTargetName ? targetName!.trim() : '';
+
+  // 1. Exact ID match (including malformed/empty IDs when matched against exact name)
+  if (hasTargetId && targetId.length > 0 && entryId === targetId) {
+    return true;
+  }
+  if (hasTargetId && targetId.length === 0 && entryId === '') {
+    if (!hasTargetName || entryName.trim() === cleanTargetName) {
+      return true;
+    }
+  }
+
+  // 2. Non-empty canonical slug match across ID or name
+  const targetSlug = normalizeAssetSlug(targetId || cleanTargetName);
+  if (targetSlug) {
+    const entryIdSlug = normalizeAssetSlug(entryId);
+    const entryNameSlug = normalizeAssetSlug(entryName);
+    if ((entryIdSlug && entryIdSlug === targetSlug) || (!entryIdSlug && entryNameSlug === targetSlug)) {
+      return true;
+    }
+  }
+
+  // 3. Exact name match fallback (helpful for malformed punctuation-only IDs like "???")
+  if (cleanTargetName && entryName.trim().toLowerCase() === cleanTargetName.toLowerCase()) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Merges newly detected missing assets into a book/story's pendingAssets registry,
- * deduplicating by canonical ID/aliases, preserving skipped status, and pruning already-initialized items.
+ * deduplicating by canonical ID/aliases, preserving skipped & dismissed status, and pruning already-initialized items.
  */
 export function syncPendingAssetsRegistry(
   current: PendingAssetsRegistry | undefined,
@@ -560,6 +841,9 @@ export function syncPendingAssetsRegistry(
   accessibleBackgrounds: BackgroundAsset[],
   accessibleCharacters: CharacterAsset[]
 ): PendingAssetsRegistry {
+  const dismissedSceneIds = Array.from(new Set((current?.dismissedSceneIds || []).filter(Boolean)));
+  const dismissedCharacterIds = Array.from(new Set((current?.dismissedCharacterIds || []).filter(Boolean)));
+
   // Prune any existing pending items that are now initialized in the accessible library
   const existingScenes = (current?.scenes || []).filter(
     (s) => !resolveBackgroundAsset(s.id, s.name, accessibleBackgrounds)
@@ -569,27 +853,34 @@ export function syncPendingAssetsRegistry(
   );
 
   const sceneMap = new Map<string, PendingSceneAsset>();
-  existingScenes.forEach((s) => sceneMap.set(normalizeAssetSlug(s.id || s.name), s));
+  existingScenes.forEach((s, idx) => sceneMap.set(buildPendingEntryKey(s, 'scene', idx), s));
 
-  if (detected.missingScene) {
+  if (
+    detected.missingScene &&
+    !isSceneDismissedInPending(current, detected.missingScene.id, detected.missingScene.name)
+  ) {
     const key = normalizeAssetSlug(detected.missingScene.id || detected.missingScene.name);
-    const prev = sceneMap.get(key);
-    if (prev) {
-      sceneMap.set(key, {
-        ...prev,
-        aliases: Array.from(new Set([...(prev.aliases || []), ...detected.missingScene.aliases])),
-        description: prev.description || detected.missingScene.description,
-      });
-    } else {
-      sceneMap.set(key, detected.missingScene);
+    if (key) {
+      const prev = sceneMap.get(key);
+      if (prev) {
+        sceneMap.set(key, {
+          ...prev,
+          aliases: Array.from(new Set([...(prev.aliases || []), ...detected.missingScene.aliases])),
+          description: prev.description || detected.missingScene.description,
+        });
+      } else {
+        sceneMap.set(key, detected.missingScene);
+      }
     }
   }
 
   const charMap = new Map<string, PendingCharacterAsset>();
-  existingChars.forEach((c) => charMap.set(normalizeAssetSlug(c.id || c.name), c));
+  existingChars.forEach((c, idx) => charMap.set(buildPendingEntryKey(c, 'char', idx), c));
 
   for (const mc of detected.missingCharacters) {
+    if (isCharacterDismissedInPending(current, mc.id, mc.name)) continue;
     const key = normalizeAssetSlug(mc.id || mc.name);
+    if (!key) continue;
     const prev = charMap.get(key);
     if (prev) {
       charMap.set(key, {
@@ -608,6 +899,8 @@ export function syncPendingAssetsRegistry(
   return {
     scenes: Array.from(sceneMap.values()),
     characters: Array.from(charMap.values()),
+    ...(dismissedSceneIds.length > 0 ? { dismissedSceneIds } : {}),
+    ...(dismissedCharacterIds.length > 0 ? { dismissedCharacterIds } : {}),
   };
 }
 
@@ -615,12 +908,15 @@ export function markPendingSceneSkipped(
   registry: PendingAssetsRegistry | undefined,
   sceneIdOrName: string
 ): PendingAssetsRegistry {
-  const key = normalizeAssetSlug(sceneIdOrName);
   return {
     scenes: (registry?.scenes || []).map((s) =>
-      normalizeAssetSlug(s.id || s.name) === key ? { ...s, skipped: true } : s
+      matchesPendingEntry(s, sceneIdOrName) ? { ...s, skipped: true } : s
     ),
     characters: [...(registry?.characters || [])],
+    ...(registry?.dismissedSceneIds?.length ? { dismissedSceneIds: [...registry.dismissedSceneIds] } : {}),
+    ...(registry?.dismissedCharacterIds?.length
+      ? { dismissedCharacterIds: [...registry.dismissedCharacterIds] }
+      : {}),
   };
 }
 
@@ -628,34 +924,105 @@ export function markPendingCharacterSkipped(
   registry: PendingAssetsRegistry | undefined,
   charIdOrName: string
 ): PendingAssetsRegistry {
-  const key = normalizeAssetSlug(charIdOrName);
   return {
     scenes: [...(registry?.scenes || [])],
     characters: (registry?.characters || []).map((c) =>
-      normalizeAssetSlug(c.id || c.name) === key ? { ...c, skipped: true } : c
+      matchesPendingEntry(c, charIdOrName) ? { ...c, skipped: true } : c
     ),
+    ...(registry?.dismissedSceneIds?.length ? { dismissedSceneIds: [...registry.dismissedSceneIds] } : {}),
+    ...(registry?.dismissedCharacterIds?.length
+      ? { dismissedCharacterIds: [...registry.dismissedCharacterIds] }
+      : {}),
   };
 }
 
 export function removeInitializedSceneFromPending(
   registry: PendingAssetsRegistry | undefined,
-  sceneIdOrName: string
+  sceneIdOrName: string,
+  sceneName?: string | null
 ): PendingAssetsRegistry {
-  const key = normalizeAssetSlug(sceneIdOrName);
+  const key = normalizeAssetSlug(sceneIdOrName || sceneName);
+  const rawLower = typeof sceneIdOrName === 'string' ? sceneIdOrName.trim().toLowerCase() : '';
+  const nextDismissedScenes = (registry?.dismissedSceneIds || []).filter((id) => {
+    const s = normalizeAssetSlug(id);
+    return (!key || s !== key) && (!rawLower || id.trim().toLowerCase() !== rawLower);
+  });
   return {
-    scenes: (registry?.scenes || []).filter((s) => normalizeAssetSlug(s.id || s.name) !== key),
+    scenes: (registry?.scenes || []).filter((s) => !matchesPendingEntry(s, sceneIdOrName, sceneName)),
     characters: [...(registry?.characters || [])],
+    ...(nextDismissedScenes.length > 0 ? { dismissedSceneIds: nextDismissedScenes } : {}),
+    ...(registry?.dismissedCharacterIds?.length
+      ? { dismissedCharacterIds: [...registry.dismissedCharacterIds] }
+      : {}),
   };
 }
 
 export function removeInitializedCharacterFromPending(
   registry: PendingAssetsRegistry | undefined,
-  charIdOrName: string
+  charIdOrName: string,
+  charName?: string | null
 ): PendingAssetsRegistry {
-  const key = normalizeAssetSlug(charIdOrName);
+  const key = normalizeAssetSlug(charIdOrName || charName);
+  const rawLower = typeof charIdOrName === 'string' ? charIdOrName.trim().toLowerCase() : '';
+  const nextDismissedChars = (registry?.dismissedCharacterIds || []).filter((id) => {
+    const s = normalizeAssetSlug(id);
+    return (!key || s !== key) && (!rawLower || id.trim().toLowerCase() !== rawLower);
+  });
   return {
     scenes: [...(registry?.scenes || [])],
-    characters: (registry?.characters || []).filter((c) => normalizeAssetSlug(c.id || c.name) !== key),
+    characters: (registry?.characters || []).filter(
+      (c) => !matchesPendingEntry(c, charIdOrName, charName)
+    ),
+    ...(registry?.dismissedSceneIds?.length ? { dismissedSceneIds: [...registry.dismissedSceneIds] } : {}),
+    ...(nextDismissedChars.length > 0 ? { dismissedCharacterIds: nextDismissedChars } : {}),
+  };
+}
+
+export function dismissPendingSceneFromRegistry(
+  registry: PendingAssetsRegistry | undefined,
+  sceneIdOrName: string,
+  sceneName?: string | null
+): PendingAssetsRegistry {
+  const dismissedSet = new Set<string>(registry?.dismissedSceneIds || []);
+  for (const cand of [sceneIdOrName, sceneName]) {
+    if (typeof cand !== 'string') continue;
+    const trimmed = cand.trim();
+    if (trimmed) dismissedSet.add(trimmed);
+    const slug = normalizeAssetSlug(trimmed);
+    if (slug) dismissedSet.add(slug);
+  }
+  const dismissedSceneIds = Array.from(dismissedSet);
+  return {
+    scenes: (registry?.scenes || []).filter((s) => !matchesPendingEntry(s, sceneIdOrName, sceneName)),
+    characters: [...(registry?.characters || [])],
+    ...(dismissedSceneIds.length > 0 ? { dismissedSceneIds } : {}),
+    ...(registry?.dismissedCharacterIds?.length
+      ? { dismissedCharacterIds: [...registry.dismissedCharacterIds] }
+      : {}),
+  };
+}
+
+export function dismissPendingCharacterFromRegistry(
+  registry: PendingAssetsRegistry | undefined,
+  charIdOrName: string,
+  charName?: string | null
+): PendingAssetsRegistry {
+  const dismissedSet = new Set<string>(registry?.dismissedCharacterIds || []);
+  for (const cand of [charIdOrName, charName]) {
+    if (typeof cand !== 'string') continue;
+    const trimmed = cand.trim();
+    if (trimmed) dismissedSet.add(trimmed);
+    const slug = normalizeAssetSlug(trimmed);
+    if (slug) dismissedSet.add(slug);
+  }
+  const dismissedCharacterIds = Array.from(dismissedSet);
+  return {
+    scenes: [...(registry?.scenes || [])],
+    characters: (registry?.characters || []).filter(
+      (c) => !matchesPendingEntry(c, charIdOrName, charName)
+    ),
+    ...(registry?.dismissedSceneIds?.length ? { dismissedSceneIds: [...registry.dismissedSceneIds] } : {}),
+    ...(dismissedCharacterIds.length > 0 ? { dismissedCharacterIds } : {}),
   };
 }
 

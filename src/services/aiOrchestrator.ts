@@ -1,5 +1,6 @@
 import {
   BackgroundAsset,
+  BookAuthoritativeLocationState,
   BookRecord,
   CharacterAsset,
   CharacterPosition,
@@ -15,16 +16,31 @@ import {
   MinimalDiagnosticResult,
   AiDirectionConfig,
   StoryMemoryState,
+  StoryTimelineSnapshot,
   TurnMemoryUpdatePayload,
+  TurnOutfitDecisionRecord,
+  TurnOutfitProposal,
+  DialogueSuggestionContextDiagnostic,
+  InteractionAsset,
+  ActiveInteractionState,
+  ExplicitLocationTransitionTarget,
+  PlayerCharacterProfile,
+  StoryBeatSegment,
+  TurnInteractionDecisionRecord,
 } from '../types/vn';
 import { DeepSeekParser } from './deepseekParser';
 import {
   retrieveRelevantMemoryForPrompt,
   MemoryRetrievalResult,
 } from './storyMemoryService';
+import {
+  buildDialogueSuggestionGroundingSection,
+  resolveAuthoritativeStoryTimeline,
+} from './storyContinuityEngine';
 import { CanonRetrievalResult } from './canonKnowledgeService';
 import {
   compileAiDirectionItems,
+  describeActiveAiDirectionScopes,
   formatAiDirectionPromptSection,
 } from './aiDirectionService';
 import {
@@ -33,7 +49,12 @@ import {
   resolveBackgroundAsset,
   resolveCharacterAsset,
   isNonSpriteSpeaker,
+  isPronounOrNarrativeFragment,
 } from './assetMatcher';
+import {
+  formatRegisteredLocationsForPrompt,
+  resolveBackgroundOrganization,
+} from './backgroundOrganizationService';
 import { formatPlayerProfilePromptSection } from './playerCharacterProfileService';
 import { DEFAULT_CHARACTER_POSITION } from './stagePositioning';
 import {
@@ -43,6 +64,19 @@ import {
 } from './storyStageDirector';
 import { selectCharacterExpressionForBeat } from './expressionSelectionService';
 import { resolveTurnSceneTransition } from './sceneTransitionService';
+import { formatExplicitLocationTransitionPromptDirective } from './locationNavigationService';
+import {
+  detectSceneOutfitContext,
+  evaluateCharacterOutfitForScene,
+  formatCharacterOutfitsForPrompt,
+} from './characterOutfitService';
+import {
+  evaluateInteractionLifecycle,
+  evaluateTurnInteractionLifecycle,
+  formatInteractionsForPrompt,
+  serializeInteractionsForPrompt,
+} from './interactionDetectionService';
+import { reconcileTurnBeatSceneStates } from './beatSceneSyncService';
 import {
   boundedHistorySlice,
   executeTimedStreamRequest,
@@ -51,6 +85,12 @@ import {
   StoryGenerationError,
   TimeoutSettings,
 } from './streamReliability';
+import {
+  buildContinuationDirective,
+  CONTINUE_SCENE_CANONICAL_TEXT,
+  normalizeCanonicalPlayerAction,
+  PlayerActionKind,
+} from './playerActionService';
 
 export interface HistoryTurnInput {
   id?: string;
@@ -67,6 +107,8 @@ export interface GenerateStoryBeatParams {
   currentScene?: SceneConfig | null;
   history: HistoryTurnInput[];
   playerAction?: string;
+  playerActionKind?: PlayerActionKind;
+  continuationDirective?: string;
   aiDirection?: AiDirectionConfig | null;
   aiConfig?: AiProviderConfig | null;
   storyBibleText?: string;
@@ -77,22 +119,32 @@ export interface GenerateStoryBeatParams {
   playerCharacterProfile?: any;
   activeBook?: BookRecord | null;
   savedScenes?: SceneConfig[];
+  authoritativeLocation?: BookAuthoritativeLocationState | null;
   manualLocationOverride?: boolean;
   currentLocationName?: string;
   currentLocationDescription?: string;
   detectedCharacters?: string[];
   storyMemory?: StoryMemoryState | null;
   memoryRetrieval?: MemoryRetrievalResult;
+  timelineSnapshot?: StoryTimelineSnapshot | null;
+  continuityCorrectionFeedback?: string;
+  repetitionCorrectionFeedback?: string;
   canonRetrieval?: CanonRetrievalResult;
   requestId?: string;
   playerActionId?: string;
   isRetry?: boolean;
   bookId?: string;
   onTelemetry?: (telemetry: LiveGenerationTelemetry) => void;
+  onStreamText?: (accumulatedText: string, delta: string) => void;
+  signal?: AbortSignal;
   onDebugRequestPayload?: (payload: Record<string, unknown>) => void;
   fetchImpl?: typeof fetch;
   timeoutOverrides?: Partial<TimeoutSettings>;
   streamOverride?: boolean;
+  interactions?: InteractionAsset[];
+  activeInteraction?: ActiveInteractionState | null;
+  previousTurn?: StoryTurn | null;
+  locationTransitionTarget?: ExplicitLocationTransitionTarget;
 }
 
 export class AiOrchestrator {
@@ -194,6 +246,8 @@ export class AiOrchestrator {
             currentScene,
             playerAction,
             history: priorHistory,
+            activeBook,
+            timelineSnapshot: params.timelineSnapshot,
             ctx: {
               characters,
               characterProfiles,
@@ -205,6 +259,41 @@ export class AiOrchestrator {
     const storyMemoryPrompt = memoryRetrieval?.promptSection || '';
     const canonRetrieval = params.canonRetrieval;
     const canonKnowledgePrompt = canonRetrieval?.promptSection || '';
+    const resolvedTimeline =
+      memoryRetrieval?.timelineSnapshot ||
+      params.timelineSnapshot ||
+      resolveAuthoritativeStoryTimeline({
+        book: activeBook,
+        storyMemory: params.storyMemory,
+        recentHistory: priorHistory,
+      });
+    const presentParticipantNames = Array.from(
+      new Set([
+        ...(memoryRetrieval?.charactersScoped || []),
+        ...(currentScene?.characters || [])
+          .map((c) => c.characterName || c.characterId)
+          .filter(Boolean),
+      ])
+    );
+    const resolvedLocForGrounding =
+      params.currentLocationName ||
+      (currentScene?.name &&
+      currentScene.name !== 'Runtime Scene' &&
+      currentScene.name !== 'Current Story Scene'
+        ? currentScene.name
+        : undefined) ||
+      (currentScene?.backgroundId ? prettifyAssetName(currentScene.backgroundId) : undefined);
+    const dialogueGrounding = buildDialogueSuggestionGroundingSection({
+      playerCharacterProfile,
+      activeBook,
+      storyMemory: params.storyMemory,
+      timelineSnapshot: resolvedTimeline,
+      scheduleContext: memoryRetrieval?.scheduleContext,
+      currentLocation: resolvedLocForGrounding,
+      presentParticipants: presentParticipantNames,
+    });
+    const dialogueSuggestionPrompt = dialogueGrounding.promptSection;
+    const continuityCorrectionFeedback = params.continuityCorrectionFeedback?.trim() || undefined;
 
     const promptPreview = [
       `[AI Provider]: ${provider.toUpperCase()} (${modelName})`,
@@ -244,9 +333,9 @@ export class AiOrchestrator {
       `[Current Location/Scene Background]: ${currentScene?.backgroundId || 'Default'}`,
       `[Latest Player Action Submitted]: "${playerAction || 'Continue scene'}"`,
       aiDirectionItems.length > 0
-        ? `[Additional Player Direction (${
-            aiDirection?.scope === 'until_disabled' ? 'Ongoing' : 'This turn only'
-          })]:\n${aiDirectionItems.map((item) => `- ${item}`).join('\n')}`
+        ? `[Additional Player Direction (${describeActiveAiDirectionScopes(
+            aiDirection
+          )})]:\n${aiDirectionItems.map((item) => `- ${item}`).join('\n')}`
         : '',
       `[Instruction]: Continue directly from continuation point respecting canon without plot restart.`,
     ]
@@ -266,6 +355,16 @@ export class AiOrchestrator {
       (sum, cp) => sum + String(cp?.name || '').length + String(cp?.personality || '').slice(0, 240).length,
       0
     );
+    const interactionPrompt = formatInteractionsForPrompt({
+      interactions: params.interactions || [],
+      characters,
+      activeBook,
+      activeInteraction: params.activeInteraction ?? params.previousTurn?.activeInteraction ?? null,
+      playerCharacterProfile,
+    });
+    const interactionAssetsChars =
+      interactionPrompt.contextSection.length + interactionPrompt.rulesSection.length;
+
     const clientPromptBreakdown: PromptSizeBreakdown = {
       systemChars: 1850 + backgrounds.length * 48 + characters.length * 72,
       gameBibleChars: (gameBibleText || '').slice(0, 6000).length,
@@ -279,6 +378,9 @@ export class AiOrchestrator {
       aiDirectionChars: aiDirectionSection.length,
       storyMemoryChars: storyMemoryPrompt.length,
       canonKnowledgeChars: canonKnowledgePrompt.length,
+      continuityContextChars:
+        dialogueSuggestionPrompt.length + (continuityCorrectionFeedback?.length || 0),
+      ...(interactionAssetsChars > 0 ? { interactionAssetsChars } : {}),
       totalPromptChars: 0,
     };
     clientPromptBreakdown.totalPromptChars =
@@ -293,7 +395,9 @@ export class AiOrchestrator {
       clientPromptBreakdown.playerActionChars +
       (clientPromptBreakdown.aiDirectionChars || 0) +
       (clientPromptBreakdown.storyMemoryChars || 0) +
-      (clientPromptBreakdown.canonKnowledgeChars || 0);
+      (clientPromptBreakdown.canonKnowledgeChars || 0) +
+      (clientPromptBreakdown.continuityContextChars || 0) +
+      (clientPromptBreakdown.interactionAssetsChars || 0);
 
     const diagnostics: AiRequestDiagnostics = {
       requestId,
@@ -318,15 +422,21 @@ export class AiOrchestrator {
       includedRecentTurnsCount: priorHistory.length,
       historyTurnsCount: priorHistory.length,
       includedTurnIds,
-      lastPlayerAction: playerAction || 'Continue scene',
+      lastPlayerAction: playerAction || CONTINUE_SCENE_CANONICAL_TEXT,
       promptChars: clientPromptBreakdown.totalPromptChars,
       promptBreakdown: clientPromptBreakdown,
+      continuityContextChars: clientPromptBreakdown.continuityContextChars,
+      continuityTimelineSnapshot: resolvedTimeline,
+      dialogueSuggestionContext: dialogueGrounding.diagnosticContext,
       ...(memoryRetrieval
         ? {
             retrievedMemoryCount: memoryRetrieval.retrievedMemoryCount,
             memoryCharactersScoped: memoryRetrieval.charactersScoped,
             memorySectionChars: storyMemoryPrompt.length,
             memorySummaryPreview: memoryRetrieval.summaryPreview || undefined,
+            retrievedMemoryItems: memoryRetrieval.retrievedItemsMetadata,
+            omittedMemories: memoryRetrieval.omittedMemories,
+            omittedMemoriesCount: memoryRetrieval.omittedMemories.length,
           }
         : {}),
       ...(canonRetrieval && canonRetrieval.enabled
@@ -339,6 +449,19 @@ export class AiOrchestrator {
         : {}),
       promptPreview,
     };
+
+    const resolvedCanonicalAction = normalizeCanonicalPlayerAction(
+      playerAction || CONTINUE_SCENE_CANONICAL_TEXT,
+      params.playerActionKind
+    );
+    const resolvedPlayerActionText = resolvedCanonicalAction.text;
+    const resolvedContinuationDirective =
+      params.continuationDirective ||
+      buildContinuationDirective({
+        action: resolvedCanonicalAction,
+        previousTurn: params.previousTurn,
+        priorHistory,
+      });
 
     let apiResult: { rawTurn: any; diagnostics?: Partial<AiRequestDiagnostics> };
 
@@ -358,10 +481,15 @@ export class AiOrchestrator {
         currentScene,
         currentLocationName: params.currentLocationName,
         currentLocationDescription: params.currentLocationDescription,
-        manualLocationOverride: params.manualLocationOverride,
+        manualLocationOverride: params.locationTransitionTarget
+          ? false
+          : params.manualLocationOverride,
+        locationTransitionTarget: params.locationTransitionTarget,
         history: priorHistory,
         includedTurnIds,
-        playerAction,
+        playerAction: resolvedPlayerActionText,
+        playerActionKind: resolvedCanonicalAction.kind,
+        continuationDirective: resolvedContinuationDirective,
         playerActionId: params.playerActionId,
         isRetry: Boolean(params.isRetry),
         aiDirectionText: aiDirectionSection || undefined,
@@ -372,16 +500,25 @@ export class AiOrchestrator {
         continuityRules,
         storyMemoryPrompt: storyMemoryPrompt || undefined,
         memoryRetrieval,
+        dialogueSuggestionPrompt,
+        dialogueSuggestionContext: dialogueGrounding.diagnosticContext,
+        timelineSnapshot: resolvedTimeline,
+        continuityCorrectionFeedback,
+        repetitionCorrectionFeedback: params.repetitionCorrectionFeedback,
         canonKnowledgePrompt: canonKnowledgePrompt || undefined,
         canonRetrieval,
         gameBibleText,
         playerCharacterProfile,
         activeBook,
+        interactions: params.interactions,
+        activeInteraction: params.activeInteraction ?? params.previousTurn?.activeInteraction ?? null,
         requestId,
         bookId,
         timeouts,
         baseDiagnostics: diagnostics,
         onTelemetry,
+        onStreamText: params.onStreamText,
+        signal: params.signal,
         onDebugRequestPayload: params.onDebugRequestPayload,
         fetchImpl,
       });
@@ -400,8 +537,15 @@ export class AiOrchestrator {
         backgrounds,
         characters,
         currentScene: geminiScene,
+        currentLocationName: params.currentLocationName,
+        manualLocationOverride: params.locationTransitionTarget
+          ? false
+          : params.manualLocationOverride,
+        locationTransitionTarget: params.locationTransitionTarget,
         history: priorHistory,
-        playerAction,
+        playerAction: resolvedPlayerActionText,
+        playerActionKind: resolvedCanonicalAction.kind,
+        continuationDirective: resolvedContinuationDirective,
         aiDirectionText: aiDirectionSection || undefined,
         premise: aiConfig?.storyPremise,
         storyBibleText,
@@ -410,11 +554,18 @@ export class AiOrchestrator {
         continuityRules,
         storyMemoryPrompt: storyMemoryPrompt || undefined,
         memoryRetrieval,
+        dialogueSuggestionPrompt,
+        dialogueSuggestionContext: dialogueGrounding.diagnosticContext,
+        timelineSnapshot: resolvedTimeline,
+        continuityCorrectionFeedback,
+        repetitionCorrectionFeedback: params.repetitionCorrectionFeedback,
         canonKnowledgePrompt: canonKnowledgePrompt || undefined,
         canonRetrieval,
         gameBibleText,
         playerCharacterProfile,
         activeBook,
+        registeredInteractions: interactionPrompt.serialized,
+        activeInteraction: params.activeInteraction ?? params.previousTurn?.activeInteraction ?? null,
         narrativeMode,
         requestedModel: requestedGeminiModel,
         stream: useStreaming,
@@ -425,6 +576,8 @@ export class AiOrchestrator {
         timeouts,
         baseDiagnostics: diagnostics,
         onTelemetry,
+        onStreamText: params.onStreamText,
+        signal: params.signal,
         onDebugRequestPayload: params.onDebugRequestPayload,
         fetchImpl,
       });
@@ -463,6 +616,13 @@ export class AiOrchestrator {
     });
 
     try {
+      const recentContextText = (params.history || [])
+        .slice(-3)
+        .map((t) => [t.narration, t.dialogue].filter(Boolean).join(' ').trim())
+        .filter(Boolean)
+        .join(' ');
+      const aiDirectionTextForEval = formatAiDirectionPromptSection(params.aiDirection);
+
       const sanitizedTurn = this.resolveAndSanitizeTurn(
         apiResult.rawTurn,
         backgrounds,
@@ -472,15 +632,32 @@ export class AiOrchestrator {
         activeBook,
         {
           savedScenes: params.savedScenes,
-          manualLocationOverride: params.manualLocationOverride,
+          authoritativeLocation: params.authoritativeLocation,
+          manualLocationOverride: params.locationTransitionTarget
+            ? false
+            : params.manualLocationOverride,
           currentLocationName: params.currentLocationName,
           currentLocationDescription: params.currentLocationDescription,
+          playerAction: params.playerAction,
+          aiDirectionText: aiDirectionTextForEval,
+          recentContextText,
+          interactions: params.interactions,
+          activeInteraction: params.activeInteraction ?? params.previousTurn?.activeInteraction ?? null,
+          previousTurn: params.previousTurn,
+          locationTransitionTarget: params.locationTransitionTarget,
+          turnId: `turn_${requestId}`,
         }
       );
       const completedAt = Date.now();
       sanitizedTurn.diagnostics = {
         ...diagnostics,
         ...(apiResult.diagnostics || {}),
+        ...(sanitizedTurn.activeInteraction?.interactionId
+          ? { activeInteractionId: sanitizedTurn.activeInteraction.interactionId }
+          : {}),
+        ...(sanitizedTurn.interactionDecision
+          ? { interactionDecision: sanitizedTurn.interactionDecision }
+          : {}),
         realApiCalled: true,
         isMock: false,
         isFallback: Boolean(apiResult.diagnostics?.isFallback),
@@ -572,8 +749,13 @@ export class AiOrchestrator {
     backgrounds: BackgroundAsset[];
     characters: CharacterAsset[];
     currentScene?: SceneConfig | null;
+    currentLocationName?: string;
+    manualLocationOverride?: boolean;
+    locationTransitionTarget?: ExplicitLocationTransitionTarget;
     history: { speaker: string; dialogue: string; narration?: string }[];
     playerAction?: string;
+    playerActionKind?: PlayerActionKind;
+    continuationDirective?: string;
     aiDirectionText?: string;
     premise?: string;
     storyBibleText?: string;
@@ -582,11 +764,18 @@ export class AiOrchestrator {
     continuityRules?: string[];
     storyMemoryPrompt?: string;
     memoryRetrieval?: MemoryRetrievalResult;
+    dialogueSuggestionPrompt?: string;
+    dialogueSuggestionContext?: DialogueSuggestionContextDiagnostic;
+    timelineSnapshot?: StoryTimelineSnapshot;
+    continuityCorrectionFeedback?: string;
+    repetitionCorrectionFeedback?: string;
     canonKnowledgePrompt?: string;
     canonRetrieval?: CanonRetrievalResult;
     gameBibleText?: string;
     playerCharacterProfile?: any;
     activeBook?: BookRecord | null;
+    registeredInteractions?: ReturnType<typeof formatInteractionsForPrompt>['serialized'];
+    activeInteraction?: ActiveInteractionState | null;
     narrativeMode?: NarrativeMode;
     requestedModel: 'auto' | 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
     stream: boolean;
@@ -597,15 +786,33 @@ export class AiOrchestrator {
     timeouts: TimeoutSettings;
     baseDiagnostics: AiRequestDiagnostics;
     onTelemetry?: (telemetry: LiveGenerationTelemetry) => void;
+    onStreamText?: (accumulatedText: string, delta: string) => void;
+    signal?: AbortSignal;
     onDebugRequestPayload?: (payload: Record<string, unknown>) => void;
     fetchImpl?: typeof fetch;
   }): Promise<{ rawTurn: any; diagnostics?: Partial<AiRequestDiagnostics> }> {
+    const locationTransitionPrompt = params.locationTransitionTarget
+      ? formatExplicitLocationTransitionPromptDirective({
+          target: params.locationTransitionTarget,
+          currentLocationName: params.currentLocationName || params.currentScene?.name,
+          currentBackgroundId: params.currentScene?.backgroundId,
+        })
+      : '';
+
     const requestPayload = {
-      registeredBackgrounds: params.backgrounds.map((b) => ({
-        id: b.id,
-        name: b.name,
-        tags: b.tags,
-      })),
+      registeredBackgrounds: params.backgrounds.map((b) => {
+        const org = resolveBackgroundOrganization(b);
+        return {
+          id: b.id,
+          name: b.name,
+          physicalLocation: org.physicalLocation,
+          category: org.category,
+          visualVariant: org.visualVariant || undefined,
+          description: b.description || undefined,
+          aliases: b.aliases || undefined,
+          tags: b.tags,
+        };
+      }),
       registeredCharacters: params.characters.map((c) => {
         const availableSlugs = getAvailableCharacterExpressions(c, undefined, params.activeBook);
         const filteredExpressions = availableSlugs.reduce<Record<string, any>>((acc, slug) => {
@@ -616,11 +823,23 @@ export class AiOrchestrator {
           id: c.id,
           name: c.name,
           expressions: Object.keys(filteredExpressions).length > 0 ? filteredExpressions : c.expressions,
+          outfitsDescription: formatCharacterOutfitsForPrompt(c, params.activeBook),
         };
       }),
       currentScene: params.currentScene,
+      ...(params.manualLocationOverride ? { manualLocationOverride: true } : {}),
       history: params.history,
       playerAction: params.playerAction,
+      ...(params.playerActionKind ? { playerActionKind: params.playerActionKind } : {}),
+      ...(params.continuationDirective
+        ? { continuationDirective: params.continuationDirective }
+        : {}),
+      ...(params.locationTransitionTarget
+        ? {
+            locationTransitionTarget: params.locationTransitionTarget,
+            locationTransitionPrompt,
+          }
+        : {}),
       ...(params.aiDirectionText ? { aiDirectionText: params.aiDirectionText } : {}),
       storyPremise: params.premise,
       storyBibleText: params.storyBibleText,
@@ -628,9 +847,22 @@ export class AiOrchestrator {
       storySoFarSummary: params.storySoFarSummary,
       continuityRules: params.continuityRules,
       ...(params.storyMemoryPrompt ? { storyMemoryPrompt: params.storyMemoryPrompt } : {}),
+      ...(params.dialogueSuggestionPrompt
+        ? { dialogueSuggestionPrompt: params.dialogueSuggestionPrompt }
+        : {}),
+      ...(params.continuityCorrectionFeedback
+        ? { continuityCorrectionFeedback: params.continuityCorrectionFeedback }
+        : {}),
+      ...(params.repetitionCorrectionFeedback
+        ? { repetitionCorrectionFeedback: params.repetitionCorrectionFeedback }
+        : {}),
       ...(params.canonKnowledgePrompt ? { canonKnowledgePrompt: params.canonKnowledgePrompt } : {}),
       gameBibleText: params.gameBibleText,
       playerCharacterProfile: params.playerCharacterProfile,
+      ...(params.registeredInteractions && params.registeredInteractions.length > 0
+        ? { registeredInteractions: params.registeredInteractions }
+        : {}),
+      ...(params.activeInteraction ? { activeInteraction: params.activeInteraction } : {}),
       narrativeMode: params.narrativeMode || 'novel_roleplay',
       model: params.requestedModel,
       stream: params.stream,
@@ -657,10 +889,13 @@ export class AiOrchestrator {
         },
         storyMemory: {
           retrievedMemoryCount: params.memoryRetrieval?.retrievedMemoryCount || 0,
+          omittedMemoriesCount: params.memoryRetrieval?.omittedMemories?.length || 0,
           charactersScoped: params.memoryRetrieval?.charactersScoped || [],
           summaryPreview: params.memoryRetrieval?.summaryPreview || '',
           sectionChars: params.storyMemoryPrompt?.length || 0,
           promptSection: params.storyMemoryPrompt || '',
+          timelineSnapshot: params.timelineSnapshot,
+          dialogueSuggestionContext: params.dialogueSuggestionContext,
         },
         canonKnowledge: {
           enabled: Boolean(params.canonRetrieval?.enabled),
@@ -694,6 +929,8 @@ export class AiOrchestrator {
       requestPrepDurationMs,
       fetchImpl: params.fetchImpl,
       onTelemetry: params.onTelemetry,
+      onStreamText: params.onStreamText,
+      signal: params.signal,
     });
 
     const previewSource =
@@ -783,9 +1020,12 @@ export class AiOrchestrator {
     currentLocationName?: string;
     currentLocationDescription?: string;
     manualLocationOverride?: boolean;
+    locationTransitionTarget?: ExplicitLocationTransitionTarget;
     history: HistoryTurnInput[];
     includedTurnIds: string[];
     playerAction?: string;
+    playerActionKind?: PlayerActionKind;
+    continuationDirective?: string;
     playerActionId?: string;
     isRetry?: boolean;
     aiDirectionText?: string;
@@ -796,11 +1036,18 @@ export class AiOrchestrator {
     continuityRules?: string[];
     storyMemoryPrompt?: string;
     memoryRetrieval?: MemoryRetrievalResult;
+    dialogueSuggestionPrompt?: string;
+    dialogueSuggestionContext?: DialogueSuggestionContextDiagnostic;
+    timelineSnapshot?: StoryTimelineSnapshot;
+    continuityCorrectionFeedback?: string;
+    repetitionCorrectionFeedback?: string;
     canonKnowledgePrompt?: string;
     canonRetrieval?: CanonRetrievalResult;
     gameBibleText?: string;
     playerCharacterProfile?: any;
     activeBook?: BookRecord | null;
+    interactions?: InteractionAsset[];
+    activeInteraction?: ActiveInteractionState | null;
     thinkingMode?: boolean;
     reasoningEffort?: 'high' | 'max';
     narrativeMode?: NarrativeMode;
@@ -812,14 +1059,17 @@ export class AiOrchestrator {
     timeouts: TimeoutSettings;
     baseDiagnostics: AiRequestDiagnostics;
     onTelemetry?: (telemetry: LiveGenerationTelemetry) => void;
+    onStreamText?: (accumulatedText: string, delta: string) => void;
+    signal?: AbortSignal;
     onDebugRequestPayload?: (payload: Record<string, unknown>) => void;
     fetchImpl?: typeof fetch;
   }): Promise<{ rawTurn: any; diagnostics?: Partial<AiRequestDiagnostics> }> {
-    const bgList = params.backgrounds.map((b) => `"${b.id}" (${b.name})`).join(', ');
+    const bgList = formatRegisteredLocationsForPrompt(params.backgrounds);
     const charList = params.characters
       .map((c) => {
         const exprs = getAvailableCharacterExpressions(c, undefined, params.activeBook);
-        return `"${c.id}" (${c.name}): [${exprs.join(', ')}]`;
+        const outfitsInfo = formatCharacterOutfitsForPrompt(c, params.activeBook);
+        return `"${c.id}" (${c.name}): expressions=[${exprs.join(', ')}], outfits=[${outfitsInfo}]`;
       })
       .join('; ');
 
@@ -862,6 +1112,20 @@ DECISION POINTS & CHOICES:
 
     const playerProfileSection = formatPlayerProfilePromptSection(params.playerCharacterProfile);
 
+    const deepSeekInteractionPrompt = formatInteractionsForPrompt({
+      interactions: params.interactions || [],
+      characters: params.characters,
+      activeBook: params.activeBook,
+      activeInteraction: params.activeInteraction || null,
+      playerCharacterProfile: params.playerCharacterProfile,
+    });
+    const interactionRulesBlock = deepSeekInteractionPrompt.rulesSection
+      ? `\n${deepSeekInteractionPrompt.rulesSection}`
+      : '';
+    const interactionContextBlock = deepSeekInteractionPrompt.contextSection
+      ? `\n${deepSeekInteractionPrompt.contextSection}`
+      : '';
+
     const systemPrompt = `You are the lead visual novel narrative engine and director.
 PRIORITY ORDER (STRICT HIERARCHY):
 1. System and application safety rules and strict JSON formatting constraints.
@@ -877,29 +1141,34 @@ ${
         .slice(0, 4500)}\n`
     : ''
 }
-${narrativeStylePrompt}
+${narrativeStylePrompt}${
+      params.dialogueSuggestionPrompt ? `\n\n${params.dialogueSuggestionPrompt}` : ''
+    }
 
 SCENE & CHARACTER ASSET RULES:
-- Existing Registered Backgrounds: [${bgList || 'none registered yet'}].
+- Registered Physical Locations & Visual Variants:
+${bgList}
 - Existing Registered Characters: ${charList || 'none registered yet'}.
 ${
   protagonistChar
-    ? `- PROTAGONIST SPRITE: "${protagonistChar.id}" (${protagonistChar.name}). Available protagonist expressions: [${protagonistExprList.join(', ')}]. Set "protagonistExpression" (and per-line "protagonistExpression" when their emotion shifts) strictly using one of those available expressions to reflect how the protagonist emotionally reacts in this beat.\n`
-    : `- PROTAGONIST EXPRESSION: Set "protagonistExpression" to a concise emotion word (e.g. "neutral", "happy", "sad", "angry", "surprised", "embarrassed", "intrigued", "uncertain") reflecting the protagonist's emotional reaction.\n`
-}- If the scene takes place in one of the Registered Backgrounds above, set "backgroundId" to that exact ID.
-- HOWEVER, NEVER restrict or alter the narrative to fit existing assets! If characters physically travel to and arrive at a NEW location not in Registered Backgrounds (e.g. King's Cross Station, a train compartment, a street cafe, etc.), output a descriptive snake_case "backgroundId" (e.g. "kings_cross_station"), plus "locationName" (e.g. "King's Cross Station") and a brief "locationDescription".
-- ONLY list characters physically present in this exact scene inside "characters" (do NOT carry over characters from previous locations who are no longer present).
+    ? `- PROTAGONIST SPRITE: "${protagonistChar.id}" (${protagonistChar.name}). Available protagonist expressions: [${protagonistExprList.join(', ')}]. Set "protagonistExpression" strictly using one of those available expressions. DEFAULT protagonistExpression to "neutral" unless the protagonist's own narrative actions, spoken words, or PLAYER ACTION clearly warrant a change — NEVER default the protagonist to "laughing", "happy", or "smiling" simply because another character laughs or the scene is lighthearted.\n`
+    : `- PROTAGONIST EXPRESSION: Default "protagonistExpression" to "neutral". Only change it (e.g. "happy", "sad", "angry", "surprised", "embarrassed", "intrigued", "uncertain") when the protagonist's own actions, dialogue, or PLAYER ACTION justify a change — never infer player laughter/smiling from another character's mood.\n`
+}- If the scene takes place in one of the Registered Physical Locations above, set "backgroundId" to the exact variant ID that best matches the current time of day / scene lighting.
+- HOWEVER, NEVER restrict or alter the narrative to fit existing assets, and NEVER substitute an unrelated registered location! If characters physically travel to and arrive at a NEW location not in Registered Physical Locations, output a descriptive snake_case "backgroundId" (e.g. "kings_cross_station"), plus "locationName" (e.g. "King's Cross Station") and a brief "locationDescription".
+- BEAT CHARACTER PRESENCE & STAGING (STRICT): List EVERY character physically present and visible in this exact scene inside "characters" — INCLUDING silent occupants sitting, reading, skipping stones, watching, or standing nearby (do NOT omit non-speaking physical occupants). EXCLUDE characters left behind at previous locations, characters who physically walked out/departed, and characters merely mentioned in dialogue or memory.
 - If a speaking or present character matches one of the Registered Characters above, use their exact "characterId" and one of their listed expressions.
 - If a NEW character appears or speaks who is NOT yet in Registered Characters, STILL include them in "characters" using a descriptive snake_case "characterId" (e.g. "luna_lovegood"), their display "characterName" (e.g. "Luna Lovegood"), "expression" (e.g. "neutral"), "position", and "isSpeaking".
 - Position must be "left", "center", or "right". Never invent image file paths or URLs.
+- CONTEXTUAL OUTFITS (STRICT): Each character's "outfits" list shows their available appearances and when to wear them. Keep characters in their "default" outfit during normal classes, corridors, meals, or unrelated scenes. Only switch to a specific outfit (e.g., Quidditch uniform) via "outfitUpdates" (or character "outfitId") when the current scene/narrative genuinely establishes that activity, and revert to "default" as soon as that activity ends. Never invent outfit IDs.${interactionContextBlock ? `\n${interactionContextBlock}` : ''}${interactionRulesBlock ? `\n${interactionRulesBlock}` : ''}
 
 EMOTIONAL STATE VS. FACIAL EXPRESSION RULES (STRICT):
-- Distinguish INTERNAL EMOTIONAL STATE ("emotion": e.g. "happy", "amused", "frustrated", "sad", "nervous", "embarrassed", "angry", "curious", "confident", "confused", "neutral") from VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed available expressions).
-- Evaluate EACH character's emotion and facial expression from THAT SPECIFIC CHARACTER's own dialogue, physical actions, personality, and previous emotional state — NEVER copy overall scene tension, dark atmosphere, or another character's anxiety onto a character who is calm or composed.
+- Distinguish INTERNAL EMOTIONAL STATE ("emotion": e.g. "happy", "amused", "grinning", "smiling", "laughing", "smirking", "frustrated", "sad", "nervous", "embarrassed", "angry", "curious", "confident", "confused", "neutral") from VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed available expressions).
+- Match facial actions accurately: NEVER map a grin or smile to "raised_eyebrow" or "laughing", and NEVER map a raised eyebrow to "grinning" or "happy". If the narrative describes a grin, smile, laugh, or raised eyebrow, choose that character's exact matching expression (or "neutral" if unavailable).
+- Evaluate EACH character's emotion and facial expression strictly from THAT SPECIFIC CHARACTER's own dialogue, facial actions, and personality — NEVER copy overall scene tension, humor, or another character's laughter/anxiety onto a bystander or the protagonist.
 - Calm, rational, analytical, or matter-of-fact explanations MUST use "neutral" (or a composed/thoughtful/confident expression if available for that character) — NEVER "uncertain", "worried", or "confused".
 - NEVER treat a plain question mark (?) as "confused", calm disagreement as "angry", a serious setting as "sad", or a mild realization as "surprised"/"shocked".
 - A character's facial expression must match their spoken dialogue and actions unless sarcasm, deception, or concealed emotion is explicitly written into that character's prose.
-- PERSISTENCE: Keep a character's previous facial expression across consecutive sentences or dialogue beats when their emotional state has NOT meaningfully shifted. Do NOT change expressions arbitrarily every line.
+- PERSISTENCE: Retain an expression across consecutive dialogue segments within the same beat only when the emotion has not shifted, and return cleanly to "neutral" in new turns when prose returns to neutral.
 
 SCENE TRANSITION & LOCATION RULES (STRICT):
 - Include explicit "sceneUpdate" metadata on EVERY response:
@@ -907,18 +1176,20 @@ SCENE TRANSITION & LOCATION RULES (STRICT):
     "transition": true | false,
     "location": "Current specific physical location name",
     "previousLocation": "Previous physical location name (only when transition is true)",
-    "locationId": "Exact registered backgroundId or snake_case ID for this physical location",
+    "locationId": "Exact registered backgroundId (matching time-of-day variant if available) or snake_case ID for this physical location",
     "sceneDescription": "Brief visual summary of this physical environment",
-    "reason": "physical_arrival" | "within_same_location" | "dialogue_mention" | "memory_recall" | "scene_continuity",
+    "reason": "physical_arrival" | "in_transit" | "within_same_location" | "dialogue_mention" | "memory_recall" | "uncertain" | "scene_continuity",
     "arrivalSegmentIndex": 0
   }
-- Set "sceneUpdate.transition": true (and update top-level "backgroundId", "locationName", "locationDescription") ONLY when characters PHYSICALLY MOVE TO and ARRIVE AT a different room, building, street, or distinct area in this beat (e.g. leaving a corridor and entering the Great Hall, stepping onto Platform 9¾, entering the Library).
-- Set "sceneUpdate.transition": false (keeping CURRENT SCENE's physical "backgroundId" and "locationName") when:
-  * Characters only move within the SAME location (walking across the room, sitting down, leaning against a wall).
-  * Characters merely MENTION, discuss, plan to visit, or ask about another location in dialogue or thought without physically arriving there.
-  * Characters RECALL, remember, or narrate a memory/flashback of another location while physically staying in the current place.
-- Preserve SPECIFIC sub-locations rather than generic parent labels (e.g. "Hogwarts Corridor", "Great Hall", "Hogwarts Library", "Platform 9¾" rather than collapsing them to "Hogwarts Castle" or "King's Cross Station").
-- MULTI-SEGMENT ARRIVAL TIMING: If characters begin this turn in CURRENT SCENE and physically arrive at a new destination mid-response across multiple "segments", set the starting location on earlier segments and attach "sceneUpdate": { "transition": true, "location": "...", "locationId": "...", "reason": "physical_arrival" } (or "locationId"/"location") on the EXACT segment where arrival happens (and set "arrivalSegmentIndex" to that 0-based segment index).
+- Evaluate the FULL scene context (narrative, recent events, current location, character actions, AI Direction) and distinguish accurately:
+  1. ACTUAL LOCATION TRANSITION ("transition": true, "reason": "physical_arrival"): Characters physically leave the current location and ARRIVE AT a different physical location in this beat (e.g. leaving the Great Hall and stepping into the Great Hall Corridor, arriving at the Black Lake).
+  2. IN-TRANSIT / NOT YET ARRIVED ("transition": false, "reason": "in_transit"): Characters begin heading or travelling toward a destination without arriving yet. Keep CURRENT SCENE until arrival is established.
+  3. MENTION OF ANOTHER LOCATION ("transition": false, "reason": "dialogue_mention"): Characters talk about, discuss, or plan to visit another place without going there.
+  4. HYPOTHETICAL OR REMEMBERED LOCATION ("transition": false, "reason": "memory_recall"): A place is remembered, imagined, described, or recalled in flashback while characters remain physically in the current location.
+  5. MOVEMENT WITHIN THE SAME LOCATION ("transition": false, "reason": "within_same_location"): Characters walk across the same room/classroom/hall, sit down, or move near a window/door without changing physical location.
+  6. UNCLEAR MOVEMENT ("transition": false, "reason": "uncertain"): Movement is hinted, but destination or arrival is not established yet.
+- Preserve SPECIFIC sub-locations rather than generic parent labels (e.g. "Great Hall Corridor", "Great Hall", "Hogwarts Library", "Black Lake" rather than collapsing them to "Hogwarts Castle").
+- MULTI-SEGMENT ARRIVAL & CAST TIMING: If characters begin this turn in CURRENT SCENE and physically arrive at a new destination or characters enter/leave mid-response across multiple "segments", set the starting location/characters on earlier segments and attach "sceneUpdate": { "transition": true, "location": "...", "locationId": "...", "reason": "physical_arrival" } and/or per-segment "characters": [...] on the EXACT segment where the arrival or cast change happens (and set "arrivalSegmentIndex" to that 0-based segment index).
 
 NARRATIVE VS. SPOKEN DIALOGUE SEPARATION RULES (STRICT):
 - Distinguish Narration from Spoken Dialogue carefully:
@@ -932,7 +1203,7 @@ NARRATIVE VS. SPOKEN DIALOGUE SEPARATION RULES (STRICT):
 - NEVER repeat the player's submitted PLAYER ACTION word-for-word as AI narration.
 - If narration and dialogue alternate multiple times (e.g. narration -> protagonist speech -> narration -> NPC speech -> trailing narration), EITHER return a chronological "segments" array:
   "segments": [
-    { "type": "narration", "text": "..." },
+    { "type": "narration", "text": "...", "sceneUpdate": { "transition": false }, "characters": [] },
     { "type": "dialogue", "speaker": "Character Name", "text": "Spoken words ONLY", "emotion": "neutral", "expression": "neutral", "protagonistEmotion": "neutral", "protagonistExpression": "neutral" }
   ]
   OR use "narrative" + chronological "dialogue": [{ "speaker": "...", "text": "...", "emotion": "...", "expression": "...", "narrative": "..." }].
@@ -955,7 +1226,7 @@ Respond with valid JSON ONLY:
   "protagonistEmotion": "neutral",
   "protagonistExpression": "neutral",
   "characters": [
-    { "characterId": "...", "characterName": "...", "emotion": "neutral", "expression": "...", "position": "left" | "center" | "right", "isSpeaking": true | false }
+    { "characterId": "...", "characterName": "...", "emotion": "neutral", "expression": "...", "outfitId": "Optional: \"default\" or exact listed outfit ID", "position": "left" | "center" | "right", "isSpeaking": true | false }
   ],
   "narrative": "Third-person narration ONLY (empty string \"\" if using segments or if none).",
   "dialogue": [
@@ -969,7 +1240,7 @@ Respond with valid JSON ONLY:
       "narrative": "Optional narrative prose occurring immediately before this line (for interleaved narration between speakers)."
     }
   ],
-  "choices": [ { "text": "...", "promptHint": "..." } ],
+  "choices": [ { "text": "Exact player choice text displayed on the button and sent verbatim when clicked" } ],
   "memoryUpdates": {
     "agreements": [
       { "participants": ["Name1", "Name2"], "proposer": "...", "accepter": "...", "summary": "...", "conditions": ["..."], "obligations": ["..."], "status": "proposed" | "active" | "fulfilled" | "broken" | "rejected", "reason": "..." }
@@ -978,16 +1249,56 @@ Respond with valid JSON ONLY:
       { "category": "revealed_info" | "secret" | "discovery" | "decision" | "settled_fact", "summary": "...", "subjects": ["..."], "knownBy": ["ONLY characters physically present or explicitly told"], "doNotRequestion": true }
     ],
     "events": [
-      { "category": "event" | "consequence" | "conflict" | "unresolved_task", "summary": "...", "consequences": ["..."], "participants": ["..."], "witnessedBy": ["..."], "resolved": false }
+      { "category": "event" | "consequence" | "conflict" | "unresolved_task" | "class_attendance" | "milestone", "subjectName": "Optional class/milestone name", "inBookDate": "Optional in-book date when event actually OCCURRED", "inBookTimeOfDay": "Optional morning/afternoon/evening/night", "temporalConfidence": "confirmed" | "inferred" | "unknown", "temporalStatus": "historical" | "ongoing" | "recurring" | "current", "isRecallOnly": false, "recalledBy": "Optional speaker if merely remembering an earlier event", "location": "Optional location", "summary": "...", "consequences": ["..."], "participants": ["..."], "witnessedBy": ["..."], "resolved": false }
     ],
     "relationships": [
       { "participants": ["Name1", "Name2"], "type": "trust" | "conflict" | "alliance" | "betrayal" | "romantic" | "shared_experience", "summary": "...", "impact": "..." }
     ]
+  },
+  "timeProposal": {
+    "action": "none" | "advance_minutes" | "advance_hours" | "advance_days" | "set_time" | "set_period" | "uncertain",
+    "minutesDelta": 0,
+    "hoursDelta": 0,
+    "daysDelta": 0,
+    "targetTime": "Optional HH:mm 24h time if explicitly reached",
+    "targetTimeOfDay": "Optional morning | afternoon | evening | night",
+    "narrativeCue": "Brief quote/reason for time movement",
+    "confidence": "explicit" | "inferred" | "vague"
+  },
+  "scheduleUpdates": [
+    {
+      "type": "attended" | "missed" | "cancelled" | "rescheduled" | "special_event",
+      "subject": "Optional subject/activity name",
+      "date": "Optional YYYY-MM-DD",
+      "startTime": "Optional HH:mm",
+      "endTime": "Optional HH:mm",
+      "location": "Optional room/place",
+      "reason": "Brief factual explanation"
+    }
+  ],
+  "outfitUpdates": [
+    {
+      "characterId": "registered characterId",
+      "outfitId": "\"default\" or exact listed outfit ID",
+      "reason": "Narrative reason for changing into or out of this outfit"
+    }
+  ]${
+    deepSeekInteractionPrompt.schemaField
+      ? `,\n${deepSeekInteractionPrompt.schemaField.replace(/,\s*$/, '')}`
+      : ''
   }
 }
-MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
+MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
+- APPLICATION OWNS TIME & SCHEDULES: You do NOT invent dates, weekdays, or timetable classes. If no meaningful fictional time passed in this turn, set "timeProposal.action": "none" (or omit). Never advance the day for chapter/scene changes alone.
+- If the story explicitly depicts minutes/hours passing, arriving at a class/meal/sleep, or a multi-day skip, propose it in "timeProposal" with honest "confidence" ("vague" for ambiguous cues like "later").
+- When an actual scheduled class or activity is attended, missed, cancelled, or rescheduled in-scene, report it in "scheduleUpdates". Never report future plans as already "attended".
 - Only populate "memoryUpdates" entries for genuinely NEW facts/events/agreements or EXPLICIT status changes established in THIS turn (omit or keep arrays empty if nothing changed; NEVER invent or hallucinate deals).
 - Strictly distinguish an unaccepted proposal ("status": "proposed") from an explicitly accepted deal ("status": "active").
+- When the protagonist actively attends or participates in a lesson/class (e.g. Charms, Potions, Transfiguration, DADA, Herbology), record a "class_attendance" event with "subjectName" and "location".
+- TEMPORAL ACCURACY (CRITICAL): The date/time an event is REMEMBERED OR DISCUSSED ("recalledAt") must NEVER be confused with the date/time it ACTUALLY HAPPENED ("occurredAt").
+  * If characters recall or discuss a past event (e.g., walking up the staircase twice yesterday), attribute it to its original historical date ("yesterday", "earlier", or its exact "Occurred:" date) — NEVER say "twice tonight" or attribute past occurrences to today/tonight.
+  * When an historical event's date is marked unknown, refer to it neutrally ("earlier", "previously") — NEVER invent a date or substitute CURRENT STORY TIME.
+  * When characters ONLY remember or talk about an earlier event without a new occurrence happening now, set "isRecallOnly": true on the event update (or omit duplicating it as a new present event) so it logs a recall timestamp without creating a duplicate today-dated event.
 - Strictly obey AUTHORITATIVE STORY MEMORY knowledge boundaries: characters marked DOES NOT KNOW were NOT present and MUST NOT mention, reference, or act on secrets or private deals they have not witnessed or been told in-scene.`;
 
     const gameBibleSection = params.gameBibleText
@@ -1054,14 +1365,33 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
     }\nCharacters: ${JSON.stringify(params.currentScene?.characters || [])}\n\n`;
 
     const playerActionSection = `=== 6. PLAYER ACTION ===\n"${
-      params.playerAction || 'Continue the scene'
+      params.playerAction || CONTINUE_SCENE_CANONICAL_TEXT
     }"`;
 
+    const continuationDirectiveChunk = params.continuationDirective
+      ? `\n\n${params.continuationDirective}`
+      : '';
+    const locationTransitionDirective = params.locationTransitionTarget
+      ? `\n\n${formatExplicitLocationTransitionPromptDirective({
+          target: params.locationTransitionTarget,
+          currentLocationName: resolvedSceneLocName,
+          currentBackgroundId: params.currentScene?.backgroundId,
+        })}`
+      : '';
     const aiDirectionChunk = params.aiDirectionText ? `\n\n${params.aiDirectionText}` : '';
-    const jsonOutputReminder = `\n\n[CONTINUATION DIRECTIVE]: Honor all active agreements, promises, settled facts, and character knowledge boundaries from AUTHORITATIVE STORY MEMORY above. Advance the scene immediately after the PLAYER ACTION above. Respond ONLY with a single valid JSON object matching the required schema.`;
+    const dialogueSuggestionChunk = params.dialogueSuggestionPrompt
+      ? `\n\n${params.dialogueSuggestionPrompt}`
+      : '';
+    const correctionChunk = params.continuityCorrectionFeedback
+      ? `\n\n${params.continuityCorrectionFeedback}`
+      : '';
+    const repetitionCorrectionChunk = params.repetitionCorrectionFeedback
+      ? `\n\n${params.repetitionCorrectionFeedback}`
+      : '';
+    const jsonOutputReminder = `\n\n[CONTINUATION DIRECTIVE]: Honor AUTHORITATIVE STORY TIMELINE, completed classes/milestones, active agreements, promises, settled facts, character knowledge boundaries, and player dialogue suggestion perspective rules above. Advance the scene chronologically immediately after the latest completed turn and PLAYER ACTION above without repeating prior narration or dialogue. Respond ONLY with a single valid JSON object matching the required schema.`;
 
     const playerProfilePromptChunk = playerProfileSection ? `${playerProfileSection.slice(0, 4500)}\n\n` : '';
-    const userPrompt = `${gameBibleSection}${playerProfilePromptChunk}${storyBibleSection}${canonKnowledgeSection}${profilesSection}${storySoFarSection}${storyMemorySection}${recentConversationSection}${currentSceneSection}${playerActionSection}${aiDirectionChunk}${jsonOutputReminder}`;
+    const userPrompt = `${gameBibleSection}${playerProfilePromptChunk}${storyBibleSection}${canonKnowledgeSection}${profilesSection}${storySoFarSection}${storyMemorySection}${recentConversationSection}${currentSceneSection}${playerActionSection}${continuationDirectiveChunk}${locationTransitionDirective}${aiDirectionChunk}${dialogueSuggestionChunk}${correctionChunk}${repetitionCorrectionChunk}${jsonOutputReminder}`;
 
     // Ensure strict alternation: if priorMessages ends with 'user', merge a clean transition assistant turn or avoid consecutive 'user' turns for deepseek-reasoner
     const normalizedPriorMessages = [...priorMessages];
@@ -1095,6 +1425,9 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
       aiDirectionChars: params.aiDirectionText ? params.aiDirectionText.length : 0,
       storyMemoryChars: storyMemorySection.length,
       canonKnowledgeChars: canonKnowledgeSection.length,
+      continuityContextChars:
+        (params.dialogueSuggestionPrompt?.length || 0) +
+        (params.continuityCorrectionFeedback?.length || 0),
       totalPromptChars: messages.reduce((sum, m) => sum + m.content.length, 0),
     };
     const promptChars = deepSeekPromptBreakdown.totalPromptChars;
@@ -1155,10 +1488,13 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
         },
         storyMemory: {
           retrievedMemoryCount: params.memoryRetrieval?.retrievedMemoryCount || 0,
+          omittedMemoriesCount: params.memoryRetrieval?.omittedMemories?.length || 0,
           charactersScoped: params.memoryRetrieval?.charactersScoped || [],
           summaryPreview: params.memoryRetrieval?.summaryPreview || '',
           sectionChars: storyMemorySection.length,
           promptSection: storyMemorySection,
+          timelineSnapshot: params.timelineSnapshot,
+          dialogueSuggestionContext: params.dialogueSuggestionContext,
         },
         canonKnowledge: {
           enabled: Boolean(params.canonRetrieval?.enabled),
@@ -1198,6 +1534,8 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
       requestPrepDurationMs,
       fetchImpl: params.fetchImpl,
       onTelemetry: params.onTelemetry,
+      onStreamText: params.onStreamText,
+      signal: params.signal,
     });
 
     const protagonistName =
@@ -1252,9 +1590,18 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
     activeBook?: BookRecord | null,
     locationOptions?: {
       savedScenes?: SceneConfig[];
+      authoritativeLocation?: BookAuthoritativeLocationState | null;
       manualLocationOverride?: boolean;
       currentLocationName?: string;
       currentLocationDescription?: string;
+      playerAction?: string;
+      aiDirectionText?: string;
+      recentContextText?: string;
+      interactions?: InteractionAsset[];
+      activeInteraction?: ActiveInteractionState | null;
+      previousTurn?: StoryTurn | null;
+      locationTransitionTarget?: ExplicitLocationTransitionTarget;
+      turnId?: string;
     }
   ): StoryTurn {
     const fallbackWarnings: string[] = [];
@@ -1294,6 +1641,7 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
         ? DeepSeekParser.cleanProse(rawTurn.dialogue)
         : DeepSeekParser.cleanProse(rawTurn?.content || '');
     const { cleanDialogue, choices: extractedChoices } = DeepSeekParser.extractChoices(cleanedText);
+    const intraTurnSegExprs: Record<string, string> = {};
     const baseSegments =
       Array.isArray(rawTurn?.segments) && rawTurn.segments.length > 0
         ? rawTurn.segments.map((seg: any, idx: number) => {
@@ -1301,32 +1649,79 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
               seg.narration ? DeepSeekParser.cleanProse(seg.narration) : undefined,
               seg.text ? DeepSeekParser.cleanProse(seg.text) : ''
             );
-            const segSpeaker = dedupedSeg.dialogue ? seg.speaker || '' : '';
+            const rawSegSpeaker = typeof seg.speaker === 'string' ? seg.speaker.trim() : '';
+            const lowerSegSpeaker = rawSegSpeaker.toLowerCase();
+            const safeSegSpeaker =
+              lowerSegSpeaker &&
+              lowerSegSpeaker !== 'you' &&
+              lowerSegSpeaker !== 'player' &&
+              lowerSegSpeaker !== 'protagonist' &&
+              isPronounOrNarrativeFragment(rawSegSpeaker)
+                ? ''
+                : rawSegSpeaker;
+            const rawSegCharId = typeof seg.characterId === 'string' ? seg.characterId.trim() : '';
+            const safeSegCharId =
+              rawSegCharId &&
+              rawSegCharId.toLowerCase() !== 'you' &&
+              rawSegCharId.toLowerCase() !== 'player' &&
+              rawSegCharId.toLowerCase() !== 'protagonist' &&
+              isPronounOrNarrativeFragment(rawSegCharId)
+                ? undefined
+                : seg.characterId;
+            const segSpeaker = dedupedSeg.dialogue ? safeSegSpeaker : '';
             let resolvedSegExpression = seg.expression;
-            if (segSpeaker && dedupedSeg.dialogue && (seg.expression || seg.emotion)) {
-              const matchedSegChar = resolveCharacterAsset(seg.characterId || segSpeaker, segSpeaker, characters);
-              if (matchedSegChar) {
-                const isSegProt = Boolean(protagonistAsset && matchedSegChar.id === protagonistAsset.id);
-                const existingSegCharPlacement = existingScenePlacementByCharIdLookup(
-                  matchedSegChar.id,
-                  currentScene?.characters,
-                  characters
-                );
-                const segSelection = selectCharacterExpressionForBeat({
-                  character: matchedSegChar,
-                  isProtagonist: isSegProt,
-                  isSpeaking: true,
-                  requestedExpression: seg.expression,
-                  requestedEmotion: seg.emotion,
-                  dialogueText: dedupedSeg.dialogue,
-                  narrationText: dedupedSeg.narration,
-                  allCharacters: characters,
-                  previousExpression: existingSegCharPlacement?.expression,
-                  outfitId: existingSegCharPlacement?.outfitId,
-                  activeBook,
-                });
-                resolvedSegExpression = segSelection.selectedExpression;
-              }
+            const matchedSegChar =
+              segSpeaker && dedupedSeg.dialogue
+                ? resolveCharacterAsset(safeSegCharId || segSpeaker, segSpeaker, characters)
+                : null;
+            const isSegProt = Boolean(
+              protagonistAsset && matchedSegChar && matchedSegChar.id === protagonistAsset.id
+            );
+            if (matchedSegChar && dedupedSeg.dialogue) {
+              const existingSegCharPlacement = existingScenePlacementByCharIdLookup(
+                matchedSegChar.id,
+                currentScene?.characters,
+                characters
+              );
+              const prevInTurn = idx > 0 ? intraTurnSegExprs[matchedSegChar.id] : undefined;
+              const segSelection = selectCharacterExpressionForBeat({
+                character: matchedSegChar,
+                isProtagonist: isSegProt,
+                isSpeaking: true,
+                requestedExpression: seg.expression,
+                requestedEmotion: seg.emotion,
+                dialogueText: dedupedSeg.dialogue,
+                narrationText: dedupedSeg.narration,
+                playerAction: isSegProt ? locationOptions?.playerAction : undefined,
+                allCharacters: characters,
+                previousExpression: prevInTurn,
+                outfitId: existingSegCharPlacement?.outfitId,
+                activeBook,
+                preferPersistenceOnNeutralBeat: Boolean(idx > 0 && !seg.expression && prevInTurn),
+              });
+              resolvedSegExpression = segSelection.selectedExpression;
+              intraTurnSegExprs[matchedSegChar.id] = segSelection.selectedExpression;
+            }
+            let resolvedSegProtExpression = seg.protagonistExpression;
+            if (protagonistAsset && seg.protagonistExpression) {
+              const existingProtPlacement = existingScenePlacementByCharIdLookup(
+                protagonistAsset.id,
+                currentScene?.characters,
+                characters
+              );
+              resolvedSegProtExpression = selectCharacterExpressionForBeat({
+                character: protagonistAsset,
+                isProtagonist: true,
+                isSpeaking: isSegProt,
+                requestedExpression: seg.protagonistExpression,
+                requestedEmotion: seg.protagonistEmotion,
+                dialogueText: isSegProt ? dedupedSeg.dialogue : '',
+                narrationText: dedupedSeg.narration,
+                playerAction: locationOptions?.playerAction,
+                allCharacters: characters,
+                outfitId: existingProtPlacement?.outfitId,
+                activeBook,
+              }).selectedExpression;
             }
             return {
               ...seg,
@@ -1334,10 +1729,10 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
               speaker: segSpeaker,
               text: dedupedSeg.dialogue,
               narration: dedupedSeg.narration,
-              characterId: seg.characterId,
+              characterId: safeSegCharId,
               expression: resolvedSegExpression,
               ...(seg.emotion ? { emotion: seg.emotion } : {}),
-              protagonistExpression: seg.protagonistExpression,
+              protagonistExpression: resolvedSegProtExpression,
               ...(seg.protagonistEmotion ? { protagonistEmotion: seg.protagonistEmotion } : {}),
             };
           })
@@ -1356,16 +1751,24 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
     }
 
     // 1. Resolve Location / Scene Transition cleanly (respecting explicit sceneUpdate,
-    //    sub-location specificity, manual overrides, and segment arrival chronology)
+    //    contextual AI understanding, time-of-day variants, manual overrides, and segment arrival chronology)
     const resolvedLocation = resolveTurnSceneTransition({
       rawTurn: baseSegments ? { ...rawTurn, segments: baseSegments } : rawTurn,
       currentScene,
+      previousTurn: locationOptions?.previousTurn || null,
+      authoritativeLocation: locationOptions?.authoritativeLocation,
       backgrounds,
       savedScenes: locationOptions?.savedScenes,
       activeBook,
       manualLocationOverride: locationOptions?.manualLocationOverride,
       currentLocationName: locationOptions?.currentLocationName,
       currentLocationDescription: locationOptions?.currentLocationDescription,
+      locationTransitionTarget: locationOptions?.locationTransitionTarget,
+      protagonistName: protagonistName || undefined,
+      aiDirectionText: locationOptions?.aiDirectionText,
+      playerAction: locationOptions?.playerAction,
+      timeOfDay:
+        activeBook?.timeEngine?.timeOfDay || activeBook?.storyTimeline?.currentTimeOfDay,
     });
 
     const targetBgId = resolvedLocation.backgroundId;
@@ -1397,6 +1800,96 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
       throw new Error('AI response did not contain narrative or dialogue prose.');
     }
 
+    // Evaluate contextual outfits for this turn using resolved location, narrative cues, and validated AI proposals
+    const rawScheduleProposalsEarly = Array.isArray(rawTurn?.scheduleUpdates)
+      ? rawTurn.scheduleUpdates
+      : Array.isArray(rawTurn?.scheduleProposals)
+      ? rawTurn.scheduleProposals
+      : undefined;
+    const attendedLessonSubject = rawScheduleProposalsEarly?.find(
+      (s: any) => s && (s.type === 'attended' || s.type === 'special_event') && s.subject
+    )?.subject;
+    const allSegmentsNarrative = (segments || [])
+      .map((s: any) => [s.narration, s.text].filter(Boolean).join(' '))
+      .join(' ');
+    const sceneOutfitSignals = detectSceneOutfitContext({
+      backgroundId: targetBgId,
+      locationName: resolvedLocationName || undefined,
+      locationDescription: rawLocationDescription,
+      narration: [narration, allSegmentsNarrative].filter(Boolean).join(' '),
+      dialogue,
+      playerAction: locationOptions?.playerAction,
+      timeOfDay:
+        activeBook?.timeEngine?.timeOfDay || activeBook?.storyTimeline?.currentTimeOfDay,
+      weekday: activeBook?.timeEngine?.currentWeekday,
+      activeLessonSubject: attendedLessonSubject,
+    });
+    const fullTurnNarrativeText = [
+      locationOptions?.playerAction,
+      narration,
+      allSegmentsNarrative,
+      dialogue,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const aiOutfitProposalByCharId = new Map<string, TurnOutfitProposal>();
+    if (Array.isArray(rawTurn?.outfitUpdates)) {
+      for (const prop of rawTurn.outfitUpdates) {
+        if (!prop || typeof prop !== 'object' || !prop.outfitId) continue;
+        const matched = resolveCharacterAsset(
+          prop.characterId || prop.characterName || '',
+          prop.characterName || prop.characterId || '',
+          characters
+        );
+        if (matched) {
+          aiOutfitProposalByCharId.set(matched.id, {
+            characterId: matched.id,
+            characterName: matched.name,
+            outfitId: String(prop.outfitId).trim(),
+            ...(prop.reason ? { reason: String(prop.reason).trim() } : {}),
+          });
+        }
+      }
+    }
+    if (Array.isArray(rawTurn?.characters)) {
+      for (const ch of rawTurn.characters) {
+        if (!ch || typeof ch !== 'object' || !ch.outfitId) continue;
+        const matched = resolveCharacterAsset(
+          ch.characterId || ch.characterName || '',
+          ch.characterName || ch.characterId || '',
+          characters
+        );
+        if (matched && !aiOutfitProposalByCharId.has(matched.id)) {
+          aiOutfitProposalByCharId.set(matched.id, {
+            characterId: matched.id,
+            characterName: matched.name,
+            outfitId: String(ch.outfitId).trim(),
+            reason: 'Proposed in character slot',
+          });
+        }
+      }
+    }
+
+    const outfitDecisionsByCharId = new Map<string, TurnOutfitDecisionRecord>();
+    const evaluateOutfitForChar = (
+      char: CharacterAsset,
+      slotOutfitHint?: string
+    ): TurnOutfitDecisionRecord => {
+      const existing = outfitDecisionsByCharId.get(char.id);
+      if (existing) return existing;
+      const decision = evaluateCharacterOutfitForScene({
+        character: char,
+        activeBook,
+        sceneSignals: sceneOutfitSignals,
+        fullTurnNarrative: fullTurnNarrativeText,
+        aiProposal: aiOutfitProposalByCharId.get(char.id) || null,
+        turnOutfitHint: slotOutfitHint,
+      });
+      outfitDecisionsByCharId.set(char.id, decision);
+      return decision;
+    };
+
     // Determine primary speaker cleanly: empty string when narration-only / silent action turn
     const invalidSpeakers = [
       'assistant',
@@ -1408,7 +1901,14 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
       'deepseek-reasoner',
     ];
     let rawSpeaker = typeof rawTurn?.speaker === 'string' ? rawTurn.speaker.trim() : '';
-    if (invalidSpeakers.includes(rawSpeaker.toLowerCase())) {
+    const lowerRawSpeaker = rawSpeaker.toLowerCase();
+    if (
+      invalidSpeakers.includes(lowerRawSpeaker) ||
+      (lowerRawSpeaker !== 'you' &&
+        lowerRawSpeaker !== 'player' &&
+        lowerRawSpeaker !== 'protagonist' &&
+        isPronounOrNarrativeFragment(rawSpeaker))
+    ) {
       rawSpeaker = '';
     }
 
@@ -1460,7 +1960,8 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
 
       if (
         !isRegisteredProtagonist &&
-        isNonSpriteSpeaker(rawCharId || rawCharName, protagonistName)
+        (isNonSpriteSpeaker(rawCharId || rawCharName, protagonistName) ||
+          (rawCharName && isNonSpriteSpeaker(rawCharName, protagonistName)))
       ) {
         continue;
       }
@@ -1487,14 +1988,12 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
               scale: existingPlacement.scale,
               yOffset: existingPlacement.yOffset,
               flipped: existingPlacement.flipped,
-              outfitId: existingPlacement.outfitId,
             }
           : existingPlacement
           ? {
               scale: existingPlacement.scale,
               yOffset: existingPlacement.yOffset,
               flipped: existingPlacement.flipped,
-              outfitId: existingPlacement.outfitId,
             }
           : {};
 
@@ -1518,14 +2017,24 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
         const charDialogueForCheck = charIsSpeaking
           ? dialogue
           : matchingSpokenSeg?.text || '';
+        const combinedTurnNarration =
+          segments && segments.length > 0
+            ? segments.map((s: any) => s.narration).filter(Boolean).join(' ')
+            : narration;
         const charNarrationForCheck = charIsSpeaking
-          ? narration
-          : matchingSpokenSeg?.narration || narration;
+          ? narration || combinedTurnNarration
+          : matchingSpokenSeg?.narration || combinedTurnNarration || narration;
         const isSpeakingAnywhereInTurn = charIsSpeaking || Boolean(matchingSpokenSeg);
+
+        const outfitDecision = evaluateOutfitForChar(
+          matchedChar,
+          typeof charItem.outfitId === 'string' ? charItem.outfitId : undefined
+        );
+        const targetOutfitId = outfitDecision.resolvedOutfitId;
 
         const availableExpressions = getAvailableCharacterExpressions(
           matchedChar,
-          existingPlacement?.outfitId,
+          targetOutfitId,
           activeBook
         );
         const rawRequestedExpr =
@@ -1545,9 +2054,10 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
           requestedEmotion: rawRequestedEmotion,
           dialogueText: charDialogueForCheck,
           narrationText: charNarrationForCheck,
+          playerAction: isRegisteredProtagonist ? locationOptions?.playerAction : undefined,
           allCharacters: characters,
-          previousExpression: existingPlacement?.expression,
-          outfitId: existingPlacement?.outfitId,
+          previousExpression: undefined,
+          outfitId: targetOutfitId,
           activeBook,
         });
         const targetExpression = exprDecision.selectedExpression;
@@ -1567,6 +2077,7 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
           characterId: matchedChar.id,
           characterName: matchedChar.name,
           expression: targetExpression,
+          ...(targetOutfitId ? { outfitId: targetOutfitId } : {}),
           ...(rawRequestedEmotion ? { emotion: rawRequestedEmotion } : {}),
           position,
           ...customOverrides,
@@ -1648,6 +2159,10 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
         );
         const segReqExpr = matchingSeg?.expression;
         const segReqEmotion = matchingSeg?.emotion;
+        const speakerOutfitDecision = matchedSpeakerChar
+          ? evaluateOutfitForChar(matchedSpeakerChar)
+          : undefined;
+        const targetSpeakerOutfitId = speakerOutfitDecision?.resolvedOutfitId;
         const resolvedAutoExpr = matchedSpeakerChar
           ? selectCharacterExpressionForBeat({
               character: matchedSpeakerChar,
@@ -1657,9 +2172,13 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
               requestedEmotion: segReqEmotion,
               dialogueText: matchingSeg?.text || dialogue,
               narrationText: matchingSeg?.narration || narration,
+              playerAction:
+                protagonistAsset && matchedSpeakerChar.id === protagonistAsset.id
+                  ? locationOptions?.playerAction
+                  : undefined,
               allCharacters: characters,
-              previousExpression: existingSpeakerPlacement?.expression,
-              outfitId: existingSpeakerPlacement?.outfitId,
+              previousExpression: undefined,
+              outfitId: targetSpeakerOutfitId,
               activeBook,
             }).selectedExpression
           : segReqExpr || 'neutral';
@@ -1668,6 +2187,7 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
           characterId: speakerSlug,
           characterName: matchedSpeakerChar?.name || spkName,
           expression: resolvedAutoExpr,
+          ...(targetSpeakerOutfitId ? { outfitId: targetSpeakerOutfitId } : {}),
           ...(segReqEmotion ? { emotion: segReqEmotion } : {}),
           position:
             existingSpeakerPlacement?.position ||
@@ -1680,7 +2200,6 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
                 scale: existingSpeakerPlacement.scale,
                 yOffset: existingSpeakerPlacement.yOffset,
                 flipped: existingSpeakerPlacement.flipped,
-                outfitId: existingSpeakerPlacement.outfitId,
               }
             : {}),
           isSpeaking: spkName.toLowerCase() === speaker.toLowerCase(),
@@ -1688,16 +2207,47 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
       }
     }
 
-    // Sanitize choices: only present when a meaningful decision point is reached
+    // Evaluate any character referenced in AI outfitUpdates or protagonist/book active non-default outfits
+    // so outfit reversion/validation applies even if the character isn't listed inside characters[]
+    for (const [propCharId] of aiOutfitProposalByCharId.entries()) {
+      const charAsset = characters.find((c) => c.id === propCharId);
+      if (charAsset) evaluateOutfitForChar(charAsset);
+    }
+    if (protagonistAsset) {
+      evaluateOutfitForChar(protagonistAsset);
+    }
+    if (activeBook?.characterAgeStates) {
+      for (const ch of characters) {
+        if (!outfitDecisionsByCharId.has(ch.id)) {
+          const st = activeBook.characterAgeStates[ch.id];
+          if (st?.activeOutfitId) {
+            evaluateOutfitForChar(ch);
+          }
+        }
+      }
+    }
+
+    // Sanitize choices: single canonical `text` value (never substitute hidden promptHint wording)
     let choices: StoryChoice[] = [];
     if (Array.isArray(rawTurn?.choices) && rawTurn.choices.length > 0) {
-      choices = rawTurn.choices.map((c: any, index: number) => ({
-        id: `choice_${index}_${Date.now()}`,
-        text: typeof c === 'string' ? DeepSeekParser.unescapeText(c) : DeepSeekParser.unescapeText(c.text || 'Continue...'),
-        promptHint: typeof c === 'object' && c.promptHint ? DeepSeekParser.unescapeText(c.promptHint) : undefined,
-      }));
+      choices = rawTurn.choices
+        .map((c: any, index: number) => {
+          const canonicalText = (
+            typeof c === 'string'
+              ? DeepSeekParser.unescapeText(c)
+              : DeepSeekParser.unescapeText(c?.text || '')
+          ).trim();
+          return {
+            id: (typeof c === 'object' && typeof c?.id === 'string' && c.id.trim()) || `choice_${index}_${Date.now()}`,
+            text: canonicalText,
+          };
+        })
+        .filter((c: StoryChoice) => c.text.length > 0);
     } else if (extractedChoices.length > 0) {
-      choices = extractedChoices;
+      choices = extractedChoices.map((c) => ({
+        id: c.id,
+        text: c.text.trim(),
+      }));
     }
 
     const isDecisionPoint = choices.length > 0;
@@ -1715,6 +2265,10 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
       if (!rawProtExpr) return undefined;
       if (!protagonistAsset) return rawProtExpr;
       const isProtSpeaking = Boolean(speaker && protagonistAsset && speaker.toLowerCase() === protagonistAsset.name.toLowerCase());
+      const combinedTurnNarration =
+        segments && segments.length > 0
+          ? segments.map((s: any) => s.narration).filter(Boolean).join(' ')
+          : narration;
       return selectCharacterExpressionForBeat({
         character: protagonistAsset,
         isProtagonist: true,
@@ -1722,33 +2276,437 @@ MEMORY UPDATES & KNOWLEDGE BOUNDARIES:
         requestedExpression: rawProtExpr,
         requestedEmotion: resolvedProtagonistEmotion,
         dialogueText: isProtSpeaking ? dialogue : '',
-        narrationText: narration,
+        narrationText: narration || combinedTurnNarration,
+        playerAction: locationOptions?.playerAction,
         allCharacters: characters,
         activeBook,
       }).selectedExpression;
     })();
 
+    const rawScheduleProposals = Array.isArray(rawTurn?.scheduleUpdates)
+      ? rawTurn.scheduleUpdates
+      : Array.isArray(rawTurn?.scheduleProposals)
+      ? rawTurn.scheduleProposals
+      : undefined;
+    const allOutfitDecisions = Array.from(outfitDecisionsByCharId.values());
+    const acceptedOutfitUpdates = allOutfitDecisions
+      .filter((d) => d.aiProposalAccepted && d.aiProposedOutfitId)
+      .map((d) => ({
+        characterId: d.characterId,
+        characterName: d.characterName,
+        outfitId: d.resolvedOutfitId || 'default',
+        reason: d.reason,
+      }));
+
+    const previousTurnWithInteraction: StoryTurn | null = locationOptions?.previousTurn
+      ? {
+          ...locationOptions.previousTurn,
+          ...(locationOptions.activeInteraction !== undefined
+            ? { activeInteraction: locationOptions.activeInteraction }
+            : {}),
+        }
+      : locationOptions?.activeInteraction
+      ? ({
+          backgroundId: currentScene?.backgroundId || targetBgId,
+          lighting: currentScene?.lighting,
+          locationName: locationOptions?.currentLocationName,
+          locationDescription: locationOptions?.currentLocationDescription,
+          characters: currentScene?.characters || [],
+          speaker: '',
+          dialogue: '',
+          activeInteraction: locationOptions.activeInteraction,
+        } as StoryTurn)
+      : null;
+
+    const beatReconciliation = reconcileTurnBeatSceneStates({
+      segments,
+      rawTurnCharacters: rawChars,
+      sanitizedTurnCharacters: sanitizedCharacters,
+      topLevelDialogue: dialogue,
+      topLevelNarration: narration,
+      topLevelSpeaker: speaker,
+      didTurnTransition: resolvedLocation.didTransition,
+      turnBackgroundId: targetBgId,
+      turnLocationName: resolvedLocationName || undefined,
+      turnLocationDescription: rawLocationDescription,
+      turnSceneId: resolvedLocation.sceneId,
+      turnTransitionReason: resolvedLocation.sceneUpdate?.reason,
+      previousTurn: locationOptions?.previousTurn || null,
+      currentScene,
+      allCharacters: characters,
+      activeBook,
+      playerCharacterProfile,
+      protagonist: protagonistAsset,
+      playerAction: locationOptions?.playerAction,
+      evaluateOutfitForChar: (char, hint) => evaluateOutfitForChar(char, hint).resolvedOutfitId,
+    });
+
+    const reconciledSegments = beatReconciliation.segments || segments;
+    const reconciledCharacters = beatReconciliation.reconciledTurnCharacters;
+
+    const interactionEval = evaluateTurnInteractionLifecycle({
+      rawInteractionUpdate: rawTurn?.interactionUpdate,
+      availableInteractions: locationOptions?.interactions || [],
+      activeBook,
+      allCharacters: characters,
+      resolvedTurnCharacters: reconciledCharacters,
+      playerCharacterProfile,
+      currentScene,
+      previousTurn: previousTurnWithInteraction,
+      narration,
+      dialogue,
+      speaker,
+      speakerCharacterId: reconciledSegments?.[0]?.characterId,
+      segments: reconciledSegments,
+      playerAction: locationOptions?.playerAction,
+      aiDirectionText: locationOptions?.aiDirectionText,
+      recentContextText: locationOptions?.recentContextText,
+      sceneTransition: Boolean(resolvedLocation.sceneUpdate?.transition),
+      sceneTransitionReason: resolvedLocation.sceneUpdate?.reason,
+      resolvedSceneId: resolvedLocation.sceneId,
+      resolvedBackgroundId: targetBgId,
+      resolvedLocationName: resolvedLocationName || undefined,
+      resolvedLocationDescription: rawLocationDescription,
+      resolvedLighting: currentScene?.lighting,
+      turnId: locationOptions?.turnId,
+    });
+
+    const segmentsWithInteractions =
+      Array.isArray(reconciledSegments) &&
+      reconciledSegments.length > 0 &&
+      interactionEval.segmentActiveInteractions.length === reconciledSegments.length
+        ? reconciledSegments.map((seg, idx) => {
+            const activeInter = interactionEval.segmentActiveInteractions[idx] ?? null;
+            const segDecision = interactionEval.segmentDecisions[idx];
+            return {
+              ...seg,
+              activeInteraction: activeInter,
+              ...(segDecision ? { interactionDecision: segDecision } : {}),
+              ...(seg.beatSceneState
+                ? {
+                    beatSceneState: {
+                      ...seg.beatSceneState,
+                      activeInteractionId: activeInter?.interactionId ?? null,
+                    },
+                  }
+                : {}),
+            };
+          })
+        : reconciledSegments;
+
+    // Preserve pre-interaction underlying location & scene state cleanly:
+    // - While Type B full_scene is active, never overwrite underlying location with the interaction's ID/label.
+    // - When an interaction ENDS without a physical travel transition, restore the saved scene state cleanly.
+    let finalSceneId = resolvedLocation.sceneId;
+    let finalBackgroundId = targetBgId;
+    let finalLocationName = resolvedLocationName || undefined;
+    let finalLocationDescription = rawLocationDescription;
+    let finalLighting = currentScene?.lighting;
+    let finalCharacters = reconciledCharacters;
+
+    if (
+      interactionEval.activeInteraction?.interactionType === 'full_scene' &&
+      interactionEval.activeInteraction.previousSceneState &&
+      !resolvedLocation.sceneUpdate?.transition &&
+      !resolvedLocation.manualLocationOverride
+    ) {
+      const prevSnap = interactionEval.activeInteraction.previousSceneState;
+      if (prevSnap.backgroundId) {
+        finalBackgroundId = prevSnap.backgroundId;
+        finalSceneId = prevSnap.sceneId ?? finalSceneId;
+        finalLocationName = prevSnap.locationName ?? finalLocationName;
+        finalLocationDescription = prevSnap.locationDescription ?? finalLocationDescription;
+        finalLighting = prevSnap.lighting ?? finalLighting;
+      }
+    } else if (
+      interactionEval.decision.action === 'end' &&
+      interactionEval.restoredSceneSnapshot &&
+      !resolvedLocation.sceneUpdate?.transition &&
+      !resolvedLocation.manualLocationOverride
+    ) {
+      const snap = interactionEval.restoredSceneSnapshot;
+      if (snap.backgroundId) {
+        finalBackgroundId = snap.backgroundId;
+        finalSceneId = snap.sceneId ?? finalSceneId;
+        finalLocationName = snap.locationName ?? finalLocationName;
+        finalLocationDescription = snap.locationDescription ?? finalLocationDescription;
+        finalLighting = snap.lighting ?? finalLighting;
+      }
+      if (snap.characters.length > 0) {
+        if (finalCharacters.length === 0) {
+          finalCharacters = snap.characters.map((c) => ({ ...c, isSpeaking: false }));
+        } else if (interactionEval.decision.interactionType === 'full_scene') {
+          const combinedBeatProse = [
+            locationOptions?.playerAction,
+            narration,
+            ...(reconciledSegments || []).map((s: any) => s.narration).filter(Boolean),
+          ]
+            .filter(Boolean)
+            .join(' ');
+          const presentIds = new Set(finalCharacters.map((c) => c.characterId));
+          const restoredBystanders = snap.characters
+            .filter((sc) => {
+              if (presentIds.has(sc.characterId)) return false;
+              const nm = sc.characterName || sc.characterId;
+              if (
+                nm &&
+                new RegExp(
+                  `\\b${nm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b[^.]{0,40}\\b(?:left\\s+the|walked\\s+out|departed|already\\s+gone)\\b`,
+                  'i'
+                ).test(combinedBeatProse)
+              ) {
+                return false;
+              }
+              return true;
+            })
+            .map((sc) => ({ ...sc, isSpeaking: false }));
+          if (restoredBystanders.length > 0) {
+            finalCharacters = [...finalCharacters, ...restoredBystanders];
+          }
+        }
+      }
+    }
+
+    const finalTurnBeatSceneState = {
+      ...beatReconciliation.turnBeatSceneState,
+      activeInteractionId: interactionEval.activeInteraction?.interactionId ?? null,
+    };
+
     return {
-      ...(resolvedLocation.sceneId ? { sceneId: resolvedLocation.sceneId } : {}),
-      backgroundId: targetBgId,
-      locationName: resolvedLocationName || undefined,
-      locationDescription: rawLocationDescription,
+      ...(finalSceneId ? { sceneId: finalSceneId } : {}),
+      backgroundId: finalBackgroundId,
+      ...(finalLighting ? { lighting: finalLighting } : {}),
+      locationName: finalLocationName,
+      locationDescription: finalLocationDescription,
       sceneUpdate: resolvedLocation.sceneUpdate,
       ...(resolvedLocation.manualLocationOverride ? { manualLocationOverride: true } : {}),
-      characters: sanitizedCharacters,
+      locationSource: resolvedLocation.locationSource,
+      locationVersion: resolvedLocation.locationVersion,
+      locationDecision: resolvedLocation.locationDecision,
+      authoritativeLocation: resolvedLocation.authoritativeLocation,
+      beatSceneState: finalTurnBeatSceneState,
+      characters: finalCharacters,
       speaker,
       dialogue,
       narration,
       protagonistExpression: resolvedProtagonistExpression,
       ...(resolvedProtagonistEmotion ? { protagonistEmotion: resolvedProtagonistEmotion } : {}),
       choices,
-      segments,
+      segments: segmentsWithInteractions,
       isDecisionPoint,
       soundCue: rawTurn?.soundCue,
       fallbackWarnings: fallbackWarnings.length > 0 ? fallbackWarnings : undefined,
       ...(rawTurn?.memoryUpdates && typeof rawTurn.memoryUpdates === 'object'
         ? { memoryUpdates: rawTurn.memoryUpdates as TurnMemoryUpdatePayload }
         : {}),
+      ...(rawTurn?.timeProposal && typeof rawTurn.timeProposal === 'object'
+        ? { timeProposal: rawTurn.timeProposal }
+        : {}),
+      ...(rawScheduleProposals && rawScheduleProposals.length > 0
+        ? { scheduleProposals: rawScheduleProposals }
+        : {}),
+      ...(acceptedOutfitUpdates.length > 0 ? { outfitUpdates: acceptedOutfitUpdates } : {}),
+      ...(allOutfitDecisions.length > 0 ? { outfitDecisions: allOutfitDecisions } : {}),
+      ...(interactionEval.acceptedProposal
+        ? { interactionUpdate: interactionEval.acceptedProposal }
+        : {}),
+      activeInteraction: interactionEval.activeInteraction,
+      ...(interactionEval.decision.action !== 'none' ||
+      interactionEval.decision.aiProposalRejectionReason ||
+      (interactionEval.decision.candidateEvaluations?.length ?? 0) > 0 ||
+      Boolean(locationOptions?.interactions?.length)
+        ? { interactionDecision: interactionEval.decision }
+        : {}),
+    };
+  }
+
+  /**
+   * Side-effect-free "Detect again" scene re-evaluation using the active AI provider (Gemini or DeepSeek).
+   * Never advances the story, generates narrative prose, or mutates location/story state.
+   */
+  public static async redetectInteractionForCurrentScene(params: {
+    aiConfig: AiProviderConfig;
+    interactions: InteractionAsset[];
+    characters: CharacterAsset[];
+    activeBook?: BookRecord | null;
+    playerCharacterProfile?: PlayerCharacterProfile | null;
+    currentScene?: SceneConfig | null;
+    currentTurn: StoryTurn;
+    currentSegment?: StoryBeatSegment | null;
+    recentTurns?: Array<{
+      speaker?: string;
+      narration?: string;
+      dialogue?: string;
+      locationName?: string;
+    }>;
+    aiDirection?: AiDirectionConfig | null;
+    currentActiveInteraction?: ActiveInteractionState | null;
+    playerAction?: string;
+    turnId?: string;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+  }): Promise<{
+    activeInteraction: ActiveInteractionState | null;
+    decision: TurnInteractionDecisionRecord;
+    proposal: any;
+    provider: 'gemini' | 'deepseek';
+    model: string;
+  }> {
+    const {
+      aiConfig,
+      interactions,
+      characters,
+      activeBook,
+      playerCharacterProfile,
+      currentScene,
+      currentTurn,
+      currentSegment,
+      recentTurns = [],
+      aiDirection,
+      currentActiveInteraction = null,
+      playerAction = '',
+      turnId,
+      signal,
+      fetchImpl = fetch,
+    } = params;
+
+    const serializedInteractions = serializeInteractionsForPrompt({
+      interactions,
+      characters,
+      activeBook,
+      activeInteraction: currentActiveInteraction,
+      playerCharacterProfile,
+    });
+
+    const aiDirectionText = formatAiDirectionPromptSection(aiDirection);
+    const currentNarration = (currentSegment?.narration || currentTurn.narration || '').trim();
+    const currentDialogue = (currentSegment?.text || currentTurn.dialogue || '').trim();
+    const currentSpeaker = (currentSegment?.speaker || currentTurn.speaker || '').trim();
+    const currentSpeakerCharacterId = currentSegment?.characterId;
+    const currentLocationName =
+      currentSegment?.locationName ||
+      currentTurn.locationName ||
+      (currentScene?.name &&
+      currentScene.name !== 'Runtime Scene' &&
+      currentScene.name !== 'Current Story Scene'
+        ? currentScene.name
+        : '');
+    const currentBackgroundId =
+      currentSegment?.backgroundId ||
+      currentTurn.backgroundId ||
+      currentScene?.backgroundId ||
+      '';
+    const stagedCharacters =
+      currentSegment?.beatSceneState?.presentCharacters &&
+      currentSegment.beatSceneState.presentCharacters.length > 0
+        ? currentSegment.beatSceneState.presentCharacters
+        : currentTurn.characters || [];
+    const stagedCharacterNames = stagedCharacters
+      .map((c) => c.characterName || c.characterId)
+      .filter(Boolean);
+
+    const recentBeats = recentTurns.slice(-4).map((t) => ({
+      speaker: t.speaker,
+      narration: t.narration,
+      dialogue: t.dialogue,
+      locationName: t.locationName,
+    }));
+    const recentContextText = recentBeats
+      .map((b) => [b.narration, b.dialogue].filter(Boolean).join(' ').trim())
+      .filter(Boolean)
+      .join(' ');
+
+    const protagonistChar = identifyProtagonistCharacter(
+      characters,
+      playerCharacterProfile,
+      activeBook
+    );
+    const serializedCharacters = characters.map((c) => ({
+      id: c.id,
+      name: c.name,
+      isProtagonist: Boolean(protagonistChar && c.id === protagonistChar.id),
+      aliases: c.aliases || [],
+    }));
+
+    const provider: 'gemini' | 'deepseek' =
+      aiConfig.provider === 'deepseek' ? 'deepseek' : 'gemini';
+
+    const response = await fetchImpl('/api/story/detect-interaction', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider,
+        model: provider === 'deepseek' ? aiConfig.deepseekModel || 'deepseek-chat' : 'gemini-4-hydrogen',
+        ...(provider === 'deepseek'
+          ? {
+              deepseekApiKey: aiConfig.deepseekApiKey || '',
+              deepseekBaseURL: aiConfig.deepseekBaseUrl || 'https://api.deepseek.com',
+            }
+          : {}),
+        registeredInteractions: serializedInteractions,
+        characters: serializedCharacters,
+        currentLocationName,
+        currentBackgroundId,
+        currentNarration,
+        currentDialogue,
+        currentSpeaker,
+        playerAction,
+        stagedCharacterNames,
+        recentBeats,
+        aiDirectionText,
+        activeInteraction: currentActiveInteraction,
+      }),
+      signal,
+    });
+
+    const data: any = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data?.error || `Scene detection request failed (HTTP ${response.status}).`);
+    }
+
+    const rawProposal = data?.proposal || { action: 'none' };
+
+    // Validate the AI's fresh scene evaluation through the exact same application-level validator
+    // (pass previousTurn: null so Detect Again evaluates the current scene cleanly without stale carryover)
+    const evalResult = evaluateInteractionLifecycle({
+      rawInteractionUpdate: rawProposal,
+      availableInteractions: interactions,
+      activeBook,
+      allCharacters: characters,
+      resolvedTurnCharacters: stagedCharacters,
+      playerCharacterProfile,
+      currentScene,
+      previousTurn: null,
+      narration: currentNarration,
+      dialogue: currentDialogue,
+      speaker: currentSpeaker || undefined,
+      speakerCharacterId: currentSpeakerCharacterId,
+      playerAction,
+      aiDirectionText,
+      recentContextText,
+      decisionSourceOverride: 'ai_redetect',
+      sceneTransition: false,
+      resolvedSceneId: currentTurn.sceneId || currentScene?.id,
+      resolvedBackgroundId: currentBackgroundId,
+      resolvedLocationName: currentLocationName || undefined,
+      resolvedLocationDescription: currentTurn.locationDescription,
+      resolvedLighting: currentTurn.lighting || currentScene?.lighting,
+      turnId,
+    });
+
+    // Preserve previous scene snapshot if one was already captured before an earlier Type B/A activation
+    const existingSnapshot = currentActiveInteraction?.previousSceneState;
+    const finalActive =
+      evalResult.activeInteraction && existingSnapshot
+        ? { ...evalResult.activeInteraction, previousSceneState: existingSnapshot }
+        : evalResult.activeInteraction;
+
+    return {
+      activeInteraction: finalActive,
+      decision: evalResult.decision,
+      proposal: rawProposal,
+      provider: data?.provider === 'deepseek' ? 'deepseek' : provider,
+      model: data?.model || (provider === 'deepseek' ? aiConfig.deepseekModel || 'deepseek-chat' : 'gemini-4-hydrogen'),
     };
   }
 

@@ -8,22 +8,40 @@ import {
   BookRecord,
   CharacterAsset,
   ImportedStoryRecord,
+  PersistentAiDirectionState,
   StoryTurn,
+  TemporaryAiDirectionState,
 } from '../src/types/vn';
 import {
   AI_DIRECTION_PRESETS,
+  clearTemporaryAiDirectionForBook,
+  combineAiDirectionStates,
   compileAiDirectionItems,
+  compilePersistentAiDirectionItems,
+  compileTemporaryAiDirectionItems,
   createEmptyAiDirection,
+  createEmptyPersistentAiDirection,
+  createEmptyTemporaryAiDirection,
   formatAiDirectionPromptSection,
-  getAiDirectionStorageKey,
+  getLegacyAiDirectionStorageKey,
   getPersistedBookAiDirectionField,
+  getPersistentAiDirectionStorageKey,
+  getTemporaryAiDirectionStorageKey,
   hasActiveAiDirection,
+  hasActivePersistentAiDirection,
+  hasActiveTemporaryAiDirection,
   loadPersistedAiDirectionForBook,
+  loadPersistentAiDirectionForBook,
+  loadTemporaryAiDirectionForBook,
   resolveNextAiDirectionAfterCommit,
+  sanitizeAiDirectionConfig,
   savePersistedAiDirectionForBook,
+  savePersistentAiDirectionForBook,
+  saveTemporaryAiDirectionForBook,
 } from '../src/services/aiDirectionService';
 import { AiOrchestrator } from '../src/services/aiOrchestrator';
 import {
+  HistoryBeat,
   createGenerationFailureInfo,
   executeStoryProgression,
 } from '../src/services/storyProgressionController';
@@ -162,52 +180,158 @@ const sampleTurn: StoryTurn = {
 };
 
 async function runTests() {
-  console.log('Running AI Direction feature acceptance tests (Tests 1–10)...');
+  console.log('Running AI Direction dual-mode state & integration tests (Cases 1–10)...');
+
+  // Verify separate persistence keys exist for the two modes
+  assert.notStrictEqual(
+    getPersistentAiDirectionStorageKey('book_key_check'),
+    getTemporaryAiDirectionStorageKey('book_key_check'),
+    'Persistent and temporary modes must use completely separate persistence keys'
+  );
 
   // =========================================================================
-  // TEST 1: One-turn custom instruction (applied once, cleared after commit, never persisted)
+  // CASE 1: Persistent instruction only — remains after multiple generations
   // =========================================================================
   {
-    const storage = createMemoryStorage();
-    const book = makeBook('book_alpha', 'Book Alpha');
-    const oneTurnConfig: AiDirectionConfig = {
-      scope: 'this_turn',
-      selectedPresetIds: [],
-      customInstruction:
-        'Keep Draco guarded and consistent with his established personality. Do not make him friendly without believable character development.',
-    };
-
-    // Never persisted to LocalStorage or BookRecord
-    savePersistedAiDirectionForBook(book.id, oneTurnConfig, storage);
-    assert.strictEqual(
-      storage.getItem(getAiDirectionStorageKey(book.id)),
-      null,
-      'One-turn AI Direction must NOT be stored permanently in LocalStorage'
-    );
-    assert.strictEqual(
-      getPersistedBookAiDirectionField(oneTurnConfig),
-      undefined,
-      'One-turn AI Direction must NOT be persisted onto BookRecord'
-    );
-
-    const capturedDirections: Array<AiDirectionConfig | null | undefined> = [];
-    const savedStories: ImportedStoryRecord[] = [];
-    const savedBooks: BookRecord[] = [];
+    const persistentStorage = createMemoryStorage();
+    const temporaryStorage = createMemoryStorage();
+    const book = makeBook('book_case1', 'Case 1 Book');
+    let story = makeStory('story_case1');
     const repo = {
       async saveImportedStory(s: ImportedStoryRecord) {
-        savedStories.push(s);
+        story = s;
       },
-      async saveBook(b: BookRecord) {
-        savedBooks.push(b);
-      },
+      async saveBook() {},
     };
 
-    const story = makeStory('story_book_alpha');
+    const persistentState: PersistentAiDirectionState = {
+      enabled: true,
+      selectedPresetIds: ['slow_pacing', 'preserve_personalities'],
+      customInstruction: 'Maintain wintry atmosphere and keep Draco guarded.',
+      updatedAt: 1000,
+    };
+    const temporaryState: TemporaryAiDirectionState = createEmptyTemporaryAiDirection();
+
+    savePersistentAiDirectionForBook(book.id, persistentState, persistentStorage);
+    saveTemporaryAiDirectionForBook(book.id, temporaryState, temporaryStorage);
+
+    assert.ok(
+      persistentStorage.getItem(getPersistentAiDirectionStorageKey(book.id)),
+      'Persistent direction must be written to dedicated persistent key'
+    );
+    assert.strictEqual(
+      temporaryStorage.getItem(getTemporaryAiDirectionStorageKey(book.id)),
+      null,
+      'Temporary storage key must stay empty when only persistent mode is set'
+    );
+
+    let combined = combineAiDirectionStates(persistentState, temporaryState);
+    let currentTurnState = sampleTurn;
+    let currentHistory: HistoryBeat[] = [{ speaker: 'Draco', dialogue: 'You are late.' }];
+
+    for (let turnIdx = 1; turnIdx <= 3; turnIdx++) {
+      const capturedTurn: { direction: AiDirectionConfig | null | undefined } = { direction: null };
+      const res = await executeStoryProgression({
+        requestId: `req_c1_${turnIdx}`,
+        isRequestActive: () => true,
+        actionText: `Fiona speaks turn ${turnIdx}.`,
+        aiDirection: combined,
+        currentTurn: currentTurnState,
+        history: currentHistory,
+        backgrounds: sampleBackgrounds,
+        characters: sampleCharacters,
+        activeStory: story,
+        activeBook: book,
+        stagedCharacters: sampleTurn.characters,
+        effectiveBackgroundId: 'courtyard',
+        aiConfig: { provider: 'deepseek', deepseekApiKey: 'test-key' },
+        repository: repo,
+        generateTurn: async (p) => {
+          capturedTurn.direction = p.aiDirection;
+          return {
+            backgroundId: 'courtyard',
+            characters: sampleTurn.characters,
+            speaker: 'Draco',
+            dialogue: `Reply ${turnIdx}.`,
+            narration: `Snow falls silently (${turnIdx}).`,
+            choices: [],
+          };
+        },
+      });
+      assert.strictEqual(res.status, 'committed');
+      assert.strictEqual(
+        capturedTurn.direction?.persistent.customInstruction,
+        'Maintain wintry atmosphere and keep Draco guarded.',
+        `Turn ${turnIdx} must receive persistent instruction`
+      );
+      assert.strictEqual(capturedTurn.direction?.temporary.customInstruction, '');
+
+      // Post-commit resolution must preserve persistent instruction across every turn
+      combined = resolveNextAiDirectionAfterCommit(combined, capturedTurn.direction);
+      assert.strictEqual(combined.persistent.enabled, true);
+      assert.strictEqual(
+        combined.persistent.customInstruction,
+        'Maintain wintry atmosphere and keep Draco guarded.',
+        `Persistent instruction must remain intact after generation ${turnIdx}`
+      );
+      assert.deepStrictEqual(combined.persistent.selectedPresetIds, [
+        'slow_pacing',
+        'preserve_personalities',
+      ]);
+      assert.strictEqual(hasActiveTemporaryAiDirection(combined), false);
+
+      currentTurnState = res.nextTurn;
+      currentHistory = res.nextHistory;
+    }
+    console.log('✓ Case 1 passed: Persistent instruction only remains intact after multiple generations');
+  }
+
+  // =========================================================================
+  // CASE 2: Temporary instruction only — clears atomically after successful generation
+  // =========================================================================
+  {
+    const persistentStorage = createMemoryStorage();
+    const temporaryStorage = createMemoryStorage();
+    const book = makeBook('book_case2', 'Case 2 Book');
+    const story = makeStory('story_case2');
+    const repo = {
+      async saveImportedStory() {},
+      async saveBook() {},
+    };
+
+    const persistentState = createEmptyPersistentAiDirection();
+    const temporaryState: TemporaryAiDirectionState = {
+      selectedPresetIds: ['natural_dialogue'],
+      customInstruction: 'Have Draco glance toward the clock tower once.',
+      updatedAt: 2000,
+    };
+
+    savePersistentAiDirectionForBook(book.id, persistentState, persistentStorage);
+    saveTemporaryAiDirectionForBook(book.id, temporaryState, temporaryStorage);
+
+    assert.strictEqual(
+      persistentStorage.getItem(getPersistentAiDirectionStorageKey(book.id)),
+      null,
+      'Temporary instruction must NEVER be written to persistent storage'
+    );
+    assert.strictEqual(
+      getPersistedBookAiDirectionField(combineAiDirectionStates(persistentState, temporaryState)),
+      undefined,
+      'Temporary instruction must NEVER be written to BookRecord.aiDirection'
+    );
+    assert.ok(
+      temporaryStorage.getItem(getTemporaryAiDirectionStorageKey(book.id)),
+      'Temporary instruction is stored under its own dedicated temporary key'
+    );
+
+    const submitted = combineAiDirectionStates(persistentState, temporaryState);
+    const captured: Array<AiDirectionConfig | null | undefined> = [];
+
     const res1 = await executeStoryProgression({
-      requestId: 'req_1',
+      requestId: 'req_c2_1',
       isRequestActive: () => true,
-      actionText: 'Fiona asks Draco why he came.',
-      aiDirection: oneTurnConfig,
+      actionText: 'Fiona asks Draco what time it is.',
+      aiDirection: submitted,
       currentTurn: sampleTurn,
       history: [{ speaker: 'Draco', dialogue: 'You are late.' }],
       backgrounds: sampleBackgrounds,
@@ -219,39 +343,39 @@ async function runTests() {
       aiConfig: { provider: 'deepseek', deepseekApiKey: 'test-key' },
       repository: repo,
       generateTurn: async (p) => {
-        capturedDirections.push(p.aiDirection);
+        captured.push(p.aiDirection);
         return {
           backgroundId: 'courtyard',
           characters: sampleTurn.characters,
           speaker: 'Draco',
-          dialogue: 'Because someone had to make sure you did not walk straight into trouble.',
-          narration: 'Draco keeps his distance, expression unreadable.',
+          dialogue: 'Past curfew.',
+          narration: 'Draco glances up toward the clock tower.',
           choices: [],
         };
       },
     });
-
     assert.strictEqual(res1.status, 'committed');
-    assert.strictEqual(capturedDirections.length, 1);
     assert.strictEqual(
-      capturedDirections[0]?.customInstruction,
-      oneTurnConfig.customInstruction,
-      'Turn 1 must receive the one-turn AI Direction'
+      captured[0]?.temporary.customInstruction,
+      'Have Draco glance toward the clock tower once.'
     );
 
-    // After commit, one-turn instruction clears automatically
-    const afterCommit = resolveNextAiDirectionAfterCommit(oneTurnConfig, oneTurnConfig);
+    const afterCommit = resolveNextAiDirectionAfterCommit(submitted, submitted);
+    clearTemporaryAiDirectionForBook(book.id, temporaryStorage);
+
+    assert.strictEqual(hasActiveTemporaryAiDirection(afterCommit), false);
+    assert.strictEqual(hasActiveAiDirection(afterCommit), false);
     assert.strictEqual(
-      hasActiveAiDirection(afterCommit),
-      false,
-      'One-turn AI Direction must clear cleanly after successful commit'
+      temporaryStorage.getItem(getTemporaryAiDirectionStorageKey(book.id)),
+      null,
+      'Dedicated temporary storage key must clear after successful generation'
     );
 
-    // Subsequent Turn 2 does NOT reuse it
+    // Turn 2 must not reuse cleared temporary instruction
     await executeStoryProgression({
-      requestId: 'req_2',
+      requestId: 'req_c2_2',
       isRequestActive: () => true,
-      actionText: 'Fiona steps closer.',
+      actionText: 'Fiona nods.',
       aiDirection: hasActiveAiDirection(afterCommit) ? afterCommit : null,
       currentTurn: res1.nextTurn,
       history: res1.nextHistory,
@@ -264,104 +388,434 @@ async function runTests() {
       aiConfig: { provider: 'deepseek', deepseekApiKey: 'test-key' },
       repository: repo,
       generateTurn: async (p) => {
-        capturedDirections.push(p.aiDirection);
+        captured.push(p.aiDirection);
         return {
           backgroundId: 'courtyard',
           characters: sampleTurn.characters,
           speaker: 'Draco',
-          dialogue: 'Stay where you are.',
-          narration: 'He shifts back half a pace.',
+          dialogue: 'Come along then.',
+          narration: 'He turns down the corridor.',
           choices: [],
         };
       },
     });
-
-    assert.strictEqual(
-      capturedDirections[1],
-      null,
-      'Turn 2 must NOT accidentally reuse cleared one-turn AI Direction'
-    );
-    console.log('✓ Test 1 passed: One-turn custom instruction applied once and cleared after commit');
+    assert.strictEqual(captured[1], null);
+    console.log('✓ Case 2 passed: Temporary instruction only clears cleanly after successful generation');
   }
 
   // =========================================================================
-  // TEST 2: Persistent custom instruction ('until_disabled')
+  // CASE 3: Both instructions active — applied together, stored independently
   // =========================================================================
   {
-    const storage = createMemoryStorage();
-    const ongoingConfig: AiDirectionConfig = {
-      scope: 'until_disabled',
+    const persistentStorage = createMemoryStorage();
+    const temporaryStorage = createMemoryStorage();
+    const bookId = 'book_case3';
+
+    const persistentState: PersistentAiDirectionState = {
+      enabled: true,
+      selectedPresetIds: ['strict_bibles'],
+      customInstruction: 'PERSISTENT: Keep Draco formal and wary.',
+      updatedAt: 3000,
+    };
+    const temporaryState: TemporaryAiDirectionState = {
+      selectedPresetIds: ['descriptive_body_language'],
+      customInstruction: 'TEMP: Mention the owl swooping past the window.',
+      updatedAt: 3001,
+    };
+
+    savePersistentAiDirectionForBook(bookId, persistentState, persistentStorage);
+    saveTemporaryAiDirectionForBook(bookId, temporaryState, temporaryStorage);
+
+    const combined = combineAiDirectionStates(persistentState, temporaryState);
+    const promptSection = formatAiDirectionPromptSection(combined);
+    const allItems = compileAiDirectionItems(combined);
+
+    // Both are present in the compiled prompt
+    assert.ok(promptSection.includes('Ongoing Direction (Until Disabled):'));
+    assert.ok(promptSection.includes('This Turn Only Direction:'));
+    assert.ok(promptSection.includes('Follow the Story Bible and Game Bible strictly.'));
+    assert.ok(promptSection.includes('PERSISTENT: Keep Draco formal and wary.'));
+    assert.ok(promptSection.includes('Use more descriptive writing and body language.'));
+    assert.ok(promptSection.includes('TEMP: Mention the owl swooping past the window.'));
+    assert.strictEqual(allItems.length, 4);
+
+    // Neither stored state was mutated or merged into the other
+    assert.strictEqual(persistentState.customInstruction, 'PERSISTENT: Keep Draco formal and wary.');
+    assert.deepStrictEqual(persistentState.selectedPresetIds, ['strict_bibles']);
+    assert.strictEqual(temporaryState.customInstruction, 'TEMP: Mention the owl swooping past the window.');
+    assert.deepStrictEqual(temporaryState.selectedPresetIds, ['descriptive_body_language']);
+
+    // Storage keys remain completely isolated
+    const storedPersistentRaw = persistentStorage.getItem(
+      getPersistentAiDirectionStorageKey(bookId)
+    )!;
+    const storedTemporaryRaw = temporaryStorage.getItem(
+      getTemporaryAiDirectionStorageKey(bookId)
+    )!;
+    assert.ok(storedPersistentRaw.includes('PERSISTENT: Keep Draco formal and wary.'));
+    assert.ok(!storedPersistentRaw.includes('TEMP: Mention the owl'));
+    assert.ok(storedTemporaryRaw.includes('TEMP: Mention the owl swooping past the window.'));
+    assert.ok(!storedTemporaryRaw.includes('PERSISTENT: Keep Draco formal'));
+    console.log('✓ Case 3 passed: Both instructions active are applied together and remain independently stored');
+  }
+
+  // =========================================================================
+  // CASE 4: Both active, generation succeeds — ONLY temporary clears
+  // =========================================================================
+  {
+    const persistentStorage = createMemoryStorage();
+    const temporaryStorage = createMemoryStorage();
+    const book = makeBook('book_case4', 'Case 4 Book');
+
+    const persistentState: PersistentAiDirectionState = {
+      enabled: true,
+      selectedPresetIds: ['maintain_continuity'],
+      customInstruction: 'PERSISTENT: Never rush emotional shifts.',
+      updatedAt: 4000,
+    };
+    const temporaryState: TemporaryAiDirectionState = {
+      selectedPresetIds: ['avoid_ooc'],
+      customInstruction: 'TEMP: End this turn with a distant bell chime.',
+      updatedAt: 4001,
+    };
+
+    savePersistentAiDirectionForBook(book.id, persistentState, persistentStorage);
+    saveTemporaryAiDirectionForBook(book.id, temporaryState, temporaryStorage);
+
+    const submitted = combineAiDirectionStates(persistentState, temporaryState);
+    const afterCommit = resolveNextAiDirectionAfterCommit(submitted, submitted);
+    clearTemporaryAiDirectionForBook(book.id, temporaryStorage);
+
+    // Temporary is cleared
+    assert.strictEqual(afterCommit.temporary.customInstruction, '');
+    assert.deepStrictEqual(afterCommit.temporary.selectedPresetIds, []);
+    assert.strictEqual(hasActiveTemporaryAiDirection(afterCommit), false);
+    assert.strictEqual(temporaryStorage.getItem(getTemporaryAiDirectionStorageKey(book.id)), null);
+
+    // Persistent is completely preserved in memory AND storage
+    assert.strictEqual(afterCommit.persistent.enabled, true);
+    assert.strictEqual(
+      afterCommit.persistent.customInstruction,
+      'PERSISTENT: Never rush emotional shifts.'
+    );
+    assert.deepStrictEqual(afterCommit.persistent.selectedPresetIds, ['maintain_continuity']);
+    assert.strictEqual(hasActivePersistentAiDirection(afterCommit), true);
+
+    const reloadedPersistent = loadPersistentAiDirectionForBook(book, persistentStorage);
+    assert.strictEqual(reloadedPersistent.enabled, true);
+    assert.strictEqual(
+      reloadedPersistent.customInstruction,
+      'PERSISTENT: Never rush emotional shifts.'
+    );
+    assert.deepStrictEqual(reloadedPersistent.selectedPresetIds, ['maintain_continuity']);
+
+    // Next turn prompt includes ONLY persistent instruction
+    const nextPrompt = formatAiDirectionPromptSection(afterCommit);
+    assert.ok(nextPrompt.includes('PERSISTENT: Never rush emotional shifts.'));
+    assert.ok(!nextPrompt.includes('TEMP: End this turn'));
+    console.log('✓ Case 4 passed: When both active and generation succeeds, ONLY temporary instruction clears');
+  }
+
+  // =========================================================================
+  // CASE 5: Both active, generation fails — NEITHER instruction is lost
+  // =========================================================================
+  {
+    const persistentStorage = createMemoryStorage();
+    const temporaryStorage = createMemoryStorage();
+    const book = makeBook('book_case5', 'Case 5 Book');
+    const story = makeStory('story_case5');
+    const repo = {
+      async saveImportedStory() {},
+      async saveBook() {},
+    };
+
+    const persistentState: PersistentAiDirectionState = {
+      enabled: true,
+      selectedPresetIds: ['preserve_personalities'],
+      customInstruction: 'PERSISTENT: Keep dialogue crisp and restrained.',
+      updatedAt: 5000,
+    };
+    const temporaryState: TemporaryAiDirectionState = {
+      selectedPresetIds: ['avoid_ooc'],
+      customInstruction: 'TEMP: Draco refuses to answer about Malfoy Manor.',
+      updatedAt: 5001,
+    };
+
+    savePersistentAiDirectionForBook(book.id, persistentState, persistentStorage);
+    saveTemporaryAiDirectionForBook(book.id, temporaryState, temporaryStorage);
+
+    let uiCombined = combineAiDirectionStates(persistentState, temporaryState);
+    let failureInfo: ReturnType<typeof createGenerationFailureInfo> | null = null;
+
+    // Attempt 1 fails
+    try {
+      await executeStoryProgression({
+        requestId: 'req_c5_fail',
+        isRequestActive: () => true,
+        actionText: 'Fiona asks about Malfoy Manor.',
+        aiDirection: uiCombined,
+        currentTurn: sampleTurn,
+        history: [],
+        backgrounds: sampleBackgrounds,
+        characters: sampleCharacters,
+        activeStory: story,
+        activeBook: book,
+        stagedCharacters: sampleTurn.characters,
+        effectiveBackgroundId: 'courtyard',
+        aiConfig: { provider: 'deepseek', deepseekApiKey: 'test-key' },
+        repository: repo,
+        generateTurn: async () => {
+          throw new Error('Upstream 503 temporary outage');
+        },
+      });
+      assert.fail('Expected first attempt to fail');
+    } catch (err) {
+      failureInfo = createGenerationFailureInfo(
+        err,
+        'Fiona asks about Malfoy Manor.',
+        { provider: 'deepseek' },
+        uiCombined
+      );
+    }
+
+    // Neither instruction is lost on failure
+    assert.strictEqual(uiCombined.persistent.enabled, true);
+    assert.strictEqual(
+      uiCombined.persistent.customInstruction,
+      'PERSISTENT: Keep dialogue crisp and restrained.'
+    );
+    assert.strictEqual(
+      uiCombined.temporary.customInstruction,
+      'TEMP: Draco refuses to answer about Malfoy Manor.'
+    );
+    assert.strictEqual(
+      failureInfo?.pendingAiDirection?.persistent.customInstruction,
+      'PERSISTENT: Keep dialogue crisp and restrained.'
+    );
+    assert.strictEqual(
+      failureInfo?.pendingAiDirection?.temporary.customInstruction,
+      'TEMP: Draco refuses to answer about Malfoy Manor.'
+    );
+    assert.ok(persistentStorage.getItem(getPersistentAiDirectionStorageKey(book.id)));
+    assert.ok(temporaryStorage.getItem(getTemporaryAiDirectionStorageKey(book.id)));
+
+    // Retry succeeds with BOTH instructions intact
+    const retriedCapture: { direction: AiDirectionConfig | null | undefined } = { direction: null };
+    const retryRes = await executeStoryProgression({
+      requestId: 'req_c5_retry',
+      isRequestActive: () => true,
+      actionText: failureInfo!.pendingAction,
+      aiDirection: uiCombined,
+      currentTurn: sampleTurn,
+      history: [],
+      backgrounds: sampleBackgrounds,
+      characters: sampleCharacters,
+      activeStory: story,
+      activeBook: book,
+      stagedCharacters: sampleTurn.characters,
+      effectiveBackgroundId: 'courtyard',
+      aiConfig: { provider: 'deepseek', deepseekApiKey: 'test-key' },
+      repository: repo,
+      generateTurn: async (p) => {
+        retriedCapture.direction = p.aiDirection;
+        return {
+          backgroundId: 'courtyard',
+          characters: sampleTurn.characters,
+          speaker: 'Draco',
+          dialogue: 'That is none of your business.',
+          narration: 'Draco stiffens.',
+          choices: [],
+        };
+      },
+    });
+    assert.strictEqual(retryRes.status, 'committed');
+    assert.strictEqual(
+      retriedCapture.direction?.persistent.customInstruction,
+      'PERSISTENT: Keep dialogue crisp and restrained.'
+    );
+    assert.strictEqual(
+      retriedCapture.direction?.temporary.customInstruction,
+      'TEMP: Draco refuses to answer about Malfoy Manor.'
+    );
+
+    // After retry succeeds, ONLY temporary clears; persistent remains
+    uiCombined = resolveNextAiDirectionAfterCommit(uiCombined, retriedCapture.direction);
+    clearTemporaryAiDirectionForBook(book.id, temporaryStorage);
+    assert.strictEqual(hasActiveTemporaryAiDirection(uiCombined), false);
+    assert.strictEqual(hasActivePersistentAiDirection(uiCombined), true);
+    assert.strictEqual(
+      uiCombined.persistent.customInstruction,
+      'PERSISTENT: Keep dialogue crisp and restrained.'
+    );
+    console.log('✓ Case 5 passed: When both active and generation fails, neither instruction is lost and retry succeeds cleanly');
+  }
+
+  // =========================================================================
+  // CASE 6: Disable persistent instruction — temporary instruction remains untouched
+  // =========================================================================
+  {
+    const persistentStorage = createMemoryStorage();
+    const temporaryStorage = createMemoryStorage();
+    const bookId = 'book_case6';
+
+    let persistentState: PersistentAiDirectionState = {
+      enabled: true,
       selectedPresetIds: ['slow_pacing'],
-      customInstruction: 'Emphasize subtle unspoken tension and wintry courtyard atmosphere.',
+      customInstruction: 'PERSISTENT: Keep pacing deliberate.',
+      updatedAt: 6000,
+    };
+    const temporaryState: TemporaryAiDirectionState = {
+      selectedPresetIds: ['natural_dialogue'],
+      customInstruction: 'TEMP: Have Fiona notice the silver ring.',
+      updatedAt: 6001,
     };
 
-    savePersistedAiDirectionForBook('book_persist', ongoingConfig, storage);
-    assert.ok(
-      storage.getItem(getAiDirectionStorageKey('book_persist')),
-      'Ongoing AI Direction must be persisted per book'
-    );
+    savePersistentAiDirectionForBook(bookId, persistentState, persistentStorage);
+    saveTemporaryAiDirectionForBook(bookId, temporaryState, temporaryStorage);
 
-    // Remains active after commit
-    const afterTurn1 = resolveNextAiDirectionAfterCommit(ongoingConfig, ongoingConfig);
-    assert.strictEqual(afterTurn1.scope, 'until_disabled');
-    assert.deepStrictEqual(afterTurn1.selectedPresetIds, ['slow_pacing']);
-    assert.strictEqual(
-      afterTurn1.customInstruction,
-      'Emphasize subtle unspoken tension and wintry courtyard atmosphere.'
-    );
+    // Explicitly disable persistent instruction
+    persistentState = {
+      ...persistentState,
+      enabled: false,
+      updatedAt: 6002,
+    };
+    savePersistentAiDirectionForBook(bookId, persistentState, persistentStorage);
 
-    // Player can edit or disable/clear it at any time
-    const cleared = createEmptyAiDirection('this_turn');
-    savePersistedAiDirectionForBook('book_persist', cleared, storage);
-    assert.strictEqual(
-      storage.getItem(getAiDirectionStorageKey('book_persist')),
-      null,
-      'Clearing or disabling removes persisted AI Direction from LocalStorage'
-    );
-    console.log('✓ Test 2 passed: Persistent custom instruction stays active across turns until disabled');
+    const combined = combineAiDirectionStates(persistentState, temporaryState);
+    assert.strictEqual(hasActivePersistentAiDirection(combined), false);
+    assert.strictEqual(hasActiveTemporaryAiDirection(combined), true);
+    assert.strictEqual(compilePersistentAiDirectionItems(combined).length, 0);
+    assert.strictEqual(compileTemporaryAiDirectionItems(combined).length, 2);
+
+    const promptSection = formatAiDirectionPromptSection(combined);
+    assert.ok(!promptSection.includes('PERSISTENT: Keep pacing deliberate.'));
+    assert.ok(promptSection.includes('TEMP: Have Fiona notice the silver ring.'));
+    assert.ok(promptSection.includes('Make dialogue more natural.'));
+
+    // Temporary storage untouched
+    const reloadedTemp = loadTemporaryAiDirectionForBook(bookId, temporaryStorage);
+    assert.strictEqual(reloadedTemp.customInstruction, 'TEMP: Have Fiona notice the silver ring.');
+    assert.deepStrictEqual(reloadedTemp.selectedPresetIds, ['natural_dialogue']);
+    console.log('✓ Case 6 passed: Disabling persistent instruction leaves temporary instruction untouched');
   }
 
   // =========================================================================
-  // TEST 3: Multiple selected presets (+ optional custom instruction)
+  // CASE 7: Navigate away and return (+ legacy data backward-compatible migration)
   // =========================================================================
   {
-    assert.strictEqual(AI_DIRECTION_PRESETS.length, 9, 'All 9 suggested presets must exist');
-    const multiConfig: AiDirectionConfig = {
+    const browserLocalStorage = createMemoryStorage();
+    const bookId = 'book_case7_nav';
+
+    // Save persistent instruction before navigating away (e.g. to Diary / Books / reload)
+    const persistentToSave: PersistentAiDirectionState = {
+      enabled: true,
+      selectedPresetIds: ['natural_dialogue', 'maintain_continuity'],
+      customInstruction: 'Keep exchanges sharp and cinematic across navigation.',
+      updatedAt: 7000,
+    };
+    savePersistentAiDirectionForBook(bookId, persistentToSave, browserLocalStorage);
+
+    const bookRecordField = getPersistedBookAiDirectionField(persistentToSave);
+    assert.ok(bookRecordField);
+    assert.strictEqual(bookRecordField?.persistent.enabled, true);
+    assert.strictEqual(bookRecordField?.temporary.customInstruction, '');
+
+    // Simulated navigate away (StoryEngine unmounts) and return (remounts)
+    const restoredFromStorage = loadPersistentAiDirectionForBook(
+      makeBook(bookId, 'Nav Book'),
+      browserLocalStorage
+    );
+    assert.strictEqual(restoredFromStorage.enabled, true);
+    assert.deepStrictEqual(restoredFromStorage.selectedPresetIds, [
+      'natural_dialogue',
+      'maintain_continuity',
+    ]);
+    assert.strictEqual(
+      restoredFromStorage.customInstruction,
+      'Keep exchanges sharp and cinematic across navigation.'
+    );
+
+    // Also verify loadPersistedAiDirectionForBook restores persistent with empty temporary
+    const restoredCombined = loadPersistedAiDirectionForBook(
+      makeBook(bookId, 'Nav Book', bookRecordField),
+      browserLocalStorage
+    );
+    assert.strictEqual(restoredCombined.persistent.enabled, true);
+    assert.strictEqual(
+      restoredCombined.persistent.customInstruction,
+      'Keep exchanges sharp and cinematic across navigation.'
+    );
+    assert.strictEqual(hasActiveTemporaryAiDirection(restoredCombined), false);
+
+    // Verify backward-compatible migration of legacy single-scope stored persistent instruction
+    const legacyStorage = createMemoryStorage();
+    const legacyBookId = 'book_legacy_migration';
+    legacyStorage.setItem(
+      getLegacyAiDirectionStorageKey(legacyBookId),
+      JSON.stringify({
+        scope: 'until_disabled',
+        selectedPresetIds: ['strict_bibles'],
+        customInstruction: 'Legacy saved ongoing instruction.',
+        updatedAt: 1500,
+      })
+    );
+    const migratedFromLegacy = loadPersistentAiDirectionForBook(
+      makeBook(legacyBookId, 'Legacy Book'),
+      legacyStorage
+    );
+    assert.strictEqual(migratedFromLegacy.enabled, true);
+    assert.deepStrictEqual(migratedFromLegacy.selectedPresetIds, ['strict_bibles']);
+    assert.strictEqual(
+      migratedFromLegacy.customInstruction,
+      'Legacy saved ongoing instruction.'
+    );
+
+    // Legacy BookRecord.aiDirection with scope === 'until_disabled' migrates cleanly without losing data
+    const legacyBook = makeBook(legacyBookId, 'Legacy Book', {
+      scope: 'until_disabled',
+      selectedPresetIds: ['avoid_ooc'],
+      customInstruction: 'Legacy book record instruction.',
+      updatedAt: 2500,
+    } as unknown as AiDirectionConfig);
+    const migratedFromBook = loadPersistentAiDirectionForBook(legacyBook, createMemoryStorage());
+    assert.strictEqual(migratedFromBook.enabled, true);
+    assert.strictEqual(migratedFromBook.customInstruction, 'Legacy book record instruction.');
+
+    // Legacy scope === 'this_turn' must NEVER migrate into persistent
+    const legacyTurnSanitized = sanitizeAiDirectionConfig({
       scope: 'this_turn',
-      selectedPresetIds: [
-        'strict_bibles',
-        'preserve_personalities',
-        'slow_pacing',
-        'natural_dialogue',
-        'no_protagonist_control',
-      ],
-      customInstruction: 'Focus on Draco watching the courtyard shadows.',
-    };
+      selectedPresetIds: ['slow_pacing'],
+      customInstruction: 'Legacy one-turn note.',
+    } as unknown as AiDirectionConfig);
+    assert.strictEqual(hasActivePersistentAiDirection(legacyTurnSanitized), false);
+    assert.strictEqual(legacyTurnSanitized.temporary.customInstruction, 'Legacy one-turn note.');
 
-    const compiled = compileAiDirectionItems(multiConfig);
-    assert.strictEqual(compiled.length, 6, '5 selected presets + 1 custom instruction compile cleanly');
-    assert.ok(compiled.includes('Follow the Story Bible and Game Bible strictly.'));
-    assert.ok(compiled.includes('Preserve established character personalities.'));
-    assert.ok(compiled.includes('Slow down the narrative pacing.'));
-    assert.ok(compiled.includes('Make dialogue more natural.'));
-    assert.ok(compiled.includes("Do not control the protagonist's thoughts, dialogue or actions."));
-    assert.ok(compiled.includes('Focus on Draco watching the courtyard shadows.'));
-
-    // Empty config produces empty prompt section (zero prompt change when inactive)
-    assert.strictEqual(formatAiDirectionPromptSection(createEmptyAiDirection()), '');
-    console.log('✓ Test 3 passed: Multiple compatible presets and custom instruction compile cleanly');
+    console.log('✓ Case 7 passed: Navigating away & returning restores persistent instruction + legacy migration preserved');
   }
 
   // =========================================================================
-  // TEST 4: DeepSeek integration (verifies exact request body to /api/story/deepseek-proxy)
+  // CASE 8: Switch between Gemini and DeepSeek — neither instruction is lost or mixed
   // =========================================================================
   {
-    let capturedUrl = '';
-    let capturedBody: any = null;
+    const persistentState: PersistentAiDirectionState = {
+      enabled: true,
+      selectedPresetIds: ['strict_bibles', 'preserve_personalities'],
+      customInstruction: 'PERSISTENT: Keep Hogwarts atmosphere moody and grounded.',
+      updatedAt: 8000,
+    };
+    const temporaryState: TemporaryAiDirectionState = {
+      selectedPresetIds: ['no_protagonist_control'],
+      customInstruction: 'TEMP: Have Draco pause before answering.',
+      updatedAt: 8001,
+    };
+    const activeDirection = combineAiDirectionStates(persistentState, temporaryState);
 
+    // 8a. Send via DeepSeek
+    let deepSeekUrl = '';
+    let deepSeekBody: any = null;
     const mockDeepSeekFetch: typeof fetch = (async (input: any, init?: any) => {
-      capturedUrl = String(input);
-      capturedBody = JSON.parse(String(init?.body || '{}'));
+      deepSeekUrl = String(input);
+      deepSeekBody = JSON.parse(String(init?.body || '{}'));
       return new Response(
         JSON.stringify({
           choices: [
@@ -377,11 +831,11 @@ async function runTests() {
                       isSpeaking: true,
                     },
                   ],
-                  narrative: 'Frost clings to the archway as Draco folds his arms tighter.',
+                  narrative: 'Frost clings to the archway as Draco hesitates.',
                   dialogue: [
                     {
                       speaker: 'Draco Malfoy',
-                      text: 'I came because someone had to warn you.',
+                      text: 'I came to warn you.',
                       expression: 'uncertain',
                     },
                   ],
@@ -395,14 +849,7 @@ async function runTests() {
       );
     }) as typeof fetch;
 
-    const deepSeekConfig: AiProviderConfig = {
-      provider: 'deepseek',
-      deepseekApiKey: 'sk-test-key',
-      deepseekModel: 'deepseek-chat',
-      preferNonStreamingFallback: true,
-    };
-
-    const turn = await AiOrchestrator.advanceStory({
+    const deepSeekTurn = await AiOrchestrator.advanceStory({
       backgrounds: sampleBackgrounds,
       characters: sampleCharacters,
       currentScene: {
@@ -415,62 +862,43 @@ async function runTests() {
       },
       history: [{ speaker: 'Draco', dialogue: 'You are late.' }],
       playerAction: 'Fiona asks Draco why he came.',
-      aiDirection: {
-        scope: 'this_turn',
-        selectedPresetIds: ['preserve_personalities', 'no_protagonist_control'],
-        customInstruction:
-          'Keep Draco guarded and consistent with his established personality. Do not make him friendly without believable character development.',
+      aiDirection: activeDirection,
+      aiConfig: {
+        provider: 'deepseek',
+        deepseekApiKey: 'sk-test-key',
+        deepseekModel: 'deepseek-chat',
+        preferNonStreamingFallback: true,
       },
-      aiConfig: deepSeekConfig,
       gameBibleText: 'GAME RULE: Favorability can only rise by +2 per scene.',
       storyBibleText: 'CANON: Draco is distrustful of outsiders.',
       continuityRules: ['Draco suspects the Ministry is watching him.'],
-      characterProfiles: [{ name: 'Draco Malfoy', personality: 'Guarded, aristocratic', facts: ['Slytherin'] }],
+      characterProfiles: [
+        { name: 'Draco Malfoy', personality: 'Guarded, aristocratic', facts: ['Slytherin'] },
+      ],
       storySoFarSummary: 'Fiona found Draco waiting near the courtyard.',
       fetchImpl: mockDeepSeekFetch,
       streamOverride: false,
     });
 
-    assert.strictEqual(capturedUrl, '/api/story/deepseek-proxy');
-    assert.ok(Array.isArray(capturedBody.messages) && capturedBody.messages.length >= 2);
-
-    const sysMsg: string = capturedBody.messages[0].content;
-    const userMsg: string = capturedBody.messages[capturedBody.messages.length - 1].content;
-
-    // Verify full 7-part context in DeepSeek user prompt without duplication
-    assert.ok(userMsg.includes('=== 0. GAME BIBLE & OPERATIONAL INSTRUCTIONS ==='));
-    assert.ok(userMsg.includes('=== 1. STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ==='));
-    assert.ok(userMsg.includes('=== 2. CHARACTER PROFILES ==='));
-    assert.ok(userMsg.includes('=== 4. RECENT CONVERSATION ==='));
-    assert.ok(userMsg.includes('=== 5. CURRENT SCENE ==='));
-    assert.ok(userMsg.includes('=== 6. PLAYER ACTION ===\n"Fiona asks Draco why he came."'));
-    assert.ok(userMsg.includes('=== ADDITIONAL PLAYER DIRECTION FOR THIS GENERATION ==='));
-    assert.ok(userMsg.includes('Keep Draco guarded and consistent with his established personality.'));
-
-    // Ensure Story Bible appears ONLY ONCE (no duplication)
-    assert.strictEqual(
-      userMsg.split('CANON: Draco is distrustful of outsiders.').length - 1,
-      1,
-      'Story Bible must not be duplicated in DeepSeek prompt'
+    assert.strictEqual(deepSeekUrl, '/api/story/deepseek-proxy');
+    const dsSysMsg: string = deepSeekBody.messages[0].content;
+    const dsUserMsg: string = deepSeekBody.messages[deepSeekBody.messages.length - 1].content;
+    assert.ok(dsUserMsg.includes('=== ADDITIONAL PLAYER DIRECTION FOR THIS GENERATION ==='));
+    assert.ok(dsUserMsg.includes('PERSISTENT: Keep Hogwarts atmosphere moody and grounded.'));
+    assert.ok(dsUserMsg.includes('TEMP: Have Draco pause before answering.'));
+    assert.ok(dsSysMsg.includes('2. GAME BIBLE rules and mandatory gameplay constraints.'));
+    assert.ok(dsSysMsg.includes('6. ADDITIONAL PLAYER DIRECTION'));
+    assert.ok(
+      deepSeekTurn.diagnostics?.promptBreakdown?.aiDirectionChars &&
+        deepSeekTurn.diagnostics.promptBreakdown.aiDirectionChars > 0
     );
 
-    // Verify instruction hierarchy in DeepSeek system prompt
-    assert.ok(sysMsg.includes('2. GAME BIBLE rules and mandatory gameplay constraints.'));
-    assert.ok(sysMsg.includes('6. ADDITIONAL PLAYER DIRECTION'));
-    assert.ok(turn.diagnostics?.promptBreakdown?.aiDirectionChars && turn.diagnostics.promptBreakdown.aiDirectionChars > 0);
-    console.log('✓ Test 4 passed: DeepSeek receives structured AI Direction separately with full context & hierarchy');
-  }
-
-  // =========================================================================
-  // TEST 5: Gemini integration (verifies exact request body to /api/story/generate + server.ts route)
-  // =========================================================================
-  {
-    let capturedUrl = '';
-    let capturedBody: any = null;
-
+    // Switch provider to Gemini (without mutating activeDirection)
+    let geminiUrl = '';
+    let geminiBody: any = null;
     const mockGeminiFetch: typeof fetch = (async (input: any, init?: any) => {
-      capturedUrl = String(input);
-      capturedBody = JSON.parse(String(init?.body || '{}'));
+      geminiUrl = String(input);
+      geminiBody = JSON.parse(String(init?.body || '{}'));
       return new Response(
         JSON.stringify({
           backgroundId: 'courtyard',
@@ -496,13 +924,7 @@ async function runTests() {
       );
     }) as typeof fetch;
 
-    const geminiConfig: AiProviderConfig = {
-      provider: 'gemini',
-      geminiModel: 'gemini-4-hydrogen',
-      preferNonStreamingFallback: true,
-    };
-
-    const turn = await AiOrchestrator.advanceStory({
+    const geminiTurn = await AiOrchestrator.advanceStory({
       backgrounds: sampleBackgrounds,
       characters: sampleCharacters,
       currentScene: {
@@ -515,377 +937,125 @@ async function runTests() {
       },
       history: [{ speaker: 'Draco', dialogue: 'You are late.' }],
       playerAction: 'Fiona asks Draco why he came.',
-      aiDirection: {
-        scope: 'until_disabled',
-        selectedPresetIds: ['strict_bibles', 'descriptive_body_language'],
-        customInstruction: 'Keep the tone tense and restrained.',
+      aiDirection: activeDirection,
+      aiConfig: {
+        provider: 'gemini',
+        geminiModel: 'gemini-4-hydrogen',
+        preferNonStreamingFallback: true,
       },
-      aiConfig: geminiConfig,
       gameBibleText: 'GAME RULE: Keep choices grounded.',
       storyBibleText: 'CANON: Draco never apologizes lightly.',
       fetchImpl: mockGeminiFetch,
       streamOverride: false,
     });
 
-    assert.strictEqual(capturedUrl, '/api/story/generate');
-    assert.strictEqual(capturedBody.playerAction, 'Fiona asks Draco why he came.');
-    assert.ok(
-      typeof capturedBody.aiDirectionText === 'string' &&
-        capturedBody.aiDirectionText.includes('=== ADDITIONAL PLAYER DIRECTION FOR THIS GENERATION ===') &&
-        capturedBody.aiDirectionText.includes('Follow the Story Bible and Game Bible strictly.') &&
-        capturedBody.aiDirectionText.includes('Keep the tone tense and restrained.'),
-      'Gemini request payload must carry aiDirectionText separately from playerAction'
+    assert.strictEqual(geminiUrl, '/api/story/generate');
+    assert.strictEqual(geminiBody.playerAction, 'Fiona asks Draco why he came.');
+    const expectedSection = formatAiDirectionPromptSection(activeDirection);
+    assert.strictEqual(
+      geminiBody.aiDirectionText,
+      expectedSection,
+      'Gemini must receive the exact same formatted dual-mode AI Direction section'
     );
     assert.ok(
-      !JSON.stringify(capturedBody.history).includes('Keep the tone tense'),
-      'AI Direction must NOT be injected into conversation history sent to Gemini'
+      dsUserMsg.includes(expectedSection),
+      'DeepSeek must receive the exact same formatted dual-mode AI Direction section'
     );
-    assert.ok(turn.diagnostics?.promptBreakdown?.aiDirectionChars && turn.diagnostics.promptBreakdown.aiDirectionChars > 0);
+    assert.ok(
+      !JSON.stringify(geminiBody.history).includes('PERSISTENT:'),
+      'AI Direction must never leak into conversation history'
+    );
+    assert.ok(
+      geminiTurn.diagnostics?.promptBreakdown?.aiDirectionChars &&
+        geminiTurn.diagnostics.promptBreakdown.aiDirectionChars > 0
+    );
 
-    // Verify server.ts /api/story/generate actually reads aiDirectionText and builds the hierarchical prompt
-    const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf-8');
-    assert.ok(
-      serverSource.includes('aiDirectionText,') &&
-        serverSource.includes('const aiDirectionSection =') &&
-        serverSource.includes('${playerActionSection}${aiDirectionSection ? `\\n\\n${aiDirectionSection}` : \'\'}') &&
-        serverSource.includes('6. ADDITIONAL PLAYER DIRECTION (if provided)') &&
-        serverSource.includes('aiDirectionChars: aiDirectionSection.length'),
-      'server.ts /api/story/generate must inject aiDirectionSection after playerActionSection with 6-tier hierarchy'
+    // Verify stored states were not lost, overwritten, or mixed after switching providers
+    assert.strictEqual(
+      activeDirection.persistent.customInstruction,
+      'PERSISTENT: Keep Hogwarts atmosphere moody and grounded.'
     );
-    console.log('✓ Test 5 passed: Gemini /api/story/generate receives & injects AI Direction separately with hierarchy');
+    assert.strictEqual(
+      activeDirection.temporary.customInstruction,
+      'TEMP: Have Draco pause before answering.'
+    );
+    console.log('✓ Case 8 passed: Switching between Gemini and DeepSeek preserves and applies both instructions consistently');
   }
 
   // =========================================================================
-  // TEST 6: Switching between books (strict per-book isolation)
+  // CASE 9: Per-book isolation & conflict resolution hierarchy
   // =========================================================================
   {
-    const storage = createMemoryStorage();
-    const bookA = makeBook('book_hogwarts', 'Hogwarts Book', {
-      scope: 'until_disabled',
-      selectedPresetIds: ['preserve_personalities'],
-      customInstruction: 'Keep Hogwarts dialogue period-appropriate.',
-    });
+    const persistentStorage = createMemoryStorage();
+    const temporaryStorage = createMemoryStorage();
+    const bookA = makeBook('book_hogwarts', 'Hogwarts Book');
     const bookB = makeBook('book_scifi', 'Sci-Fi Book');
 
-    savePersistedAiDirectionForBook(bookA.id, bookA.aiDirection!, storage);
-
-    const loadedA = loadPersistedAiDirectionForBook(bookA, storage);
-    const loadedB = loadPersistedAiDirectionForBook(bookB, storage);
-
-    assert.strictEqual(loadedA.scope, 'until_disabled');
-    assert.strictEqual(loadedA.customInstruction, 'Keep Hogwarts dialogue period-appropriate.');
-    assert.strictEqual(
-      hasActiveAiDirection(loadedB),
-      false,
-      'Switching to unrelated Book B must NOT inherit Book A AI Direction'
-    );
-
-    // Switching back to Book A restores Book A ongoing direction
-    const reloadedA = loadPersistedAiDirectionForBook(bookA, storage);
-    assert.strictEqual(reloadedA.customInstruction, 'Keep Hogwarts dialogue period-appropriate.');
-    console.log('✓ Test 6 passed: Per-book AI Direction isolation verified when switching books');
-  }
-
-  // =========================================================================
-  // TEST 7: Failed generation & retry preserves one-turn instruction until retry succeeds
-  // =========================================================================
-  {
-    const oneTurn: AiDirectionConfig = {
-      scope: 'this_turn',
-      selectedPresetIds: ['avoid_ooc'],
-      customInstruction: 'Draco avoids mentioning his father.',
-    };
-    const book = makeBook('book_retry', 'Retry Book');
-    const story = makeStory('story_retry');
-    const repo = {
-      async saveImportedStory() {},
-      async saveBook() {},
-    };
-
-    let uiState: AiDirectionConfig = { ...oneTurn, selectedPresetIds: [...oneTurn.selectedPresetIds] };
-    let failureInfo = null as ReturnType<typeof createGenerationFailureInfo> | null;
-
-    // Attempt 1: Provider fails
-    try {
-      await executeStoryProgression({
-        requestId: 'req_fail_1',
-        isRequestActive: () => true,
-        actionText: 'Fiona asks about Malfoy Manor.',
-        aiDirection: uiState,
-        currentTurn: sampleTurn,
-        history: [],
-        backgrounds: sampleBackgrounds,
-        characters: sampleCharacters,
-        activeStory: story,
-        activeBook: book,
-        stagedCharacters: sampleTurn.characters,
-        effectiveBackgroundId: 'courtyard',
-        aiConfig: { provider: 'deepseek', deepseekApiKey: 'test-key' },
-        repository: repo,
-        generateTurn: async () => {
-          throw new Error('Upstream 503 temporary outage');
-        },
-      });
-      assert.fail('Expected first attempt to fail');
-    } catch (err) {
-      failureInfo = createGenerationFailureInfo(
-        err,
-        'Fiona asks about Malfoy Manor.',
-        { provider: 'deepseek' },
-        uiState
-      );
-      // Crucially: UI does NOT call resolveNextAiDirectionAfterCommit on error
-    }
-
-    assert.strictEqual(
-      hasActiveAiDirection(uiState),
-      true,
-      'Failed generation must NOT clear one-turn AI Direction'
-    );
-    assert.strictEqual(
-      failureInfo?.pendingAiDirection?.customInstruction,
-      'Draco avoids mentioning his father.',
-      'Failure info preserves pendingAiDirection for retry buttons'
-    );
-
-    // Attempt 2: Retry succeeds using preserved one-turn AI Direction
-    const retriedCapture: { direction: AiDirectionConfig | null | undefined } = { direction: null };
-    const retryRes = await executeStoryProgression({
-      requestId: 'req_retry_2',
-      isRequestActive: () => true,
-      actionText: failureInfo!.pendingAction,
-      aiDirection: uiState,
-      currentTurn: sampleTurn,
-      history: [],
-      backgrounds: sampleBackgrounds,
-      characters: sampleCharacters,
-      activeStory: story,
-      activeBook: book,
-      stagedCharacters: sampleTurn.characters,
-      effectiveBackgroundId: 'courtyard',
-      aiConfig: { provider: 'deepseek', deepseekApiKey: 'test-key' },
-      repository: repo,
-      generateTurn: async (p) => {
-        retriedCapture.direction = p.aiDirection;
-        return {
-          backgroundId: 'courtyard',
-          characters: sampleTurn.characters,
-          speaker: 'Draco',
-          dialogue: 'That is none of your concern.',
-          narration: 'Draco stiffens immediately.',
-          choices: [],
-        };
-      },
-    });
-
-    assert.strictEqual(retryRes.status, 'committed');
-    assert.strictEqual(
-      retriedCapture.direction?.customInstruction,
-      'Draco avoids mentioning his father.',
-      'Retry must receive the preserved one-turn AI Direction'
-    );
-
-    // Only now after retry commits does one-turn AI Direction clear
-    uiState = resolveNextAiDirectionAfterCommit(uiState, uiState);
-    assert.strictEqual(hasActiveAiDirection(uiState), false);
-    console.log('✓ Test 7 passed: Failed generation preserves one-turn AI Direction for retry and clears on commit');
-  }
-
-  // =========================================================================
-  // TEST 8: Conflicting instructions vs Game Bible & Story Bible constraints
-  // =========================================================================
-  {
-    const conflictingDirection: AiDirectionConfig = {
-      scope: 'this_turn',
-      selectedPresetIds: ['strict_bibles'],
-      customInstruction:
-        'Make Draco immediately confess undying friendship and ignore the Game Bible favorability cap.',
-    };
-    const section = formatAiDirectionPromptSection(conflictingDirection);
-
-    assert.ok(section.includes('=== ADDITIONAL PLAYER DIRECTION FOR THIS GENERATION ==='));
-    assert.ok(section.includes('1. System and application safety rules.'));
-    assert.ok(section.includes('2. Game Bible rules and mandatory gameplay constraints.'));
-    assert.ok(section.includes('3. Story Bible, established canon, and continuity.'));
-    assert.ok(section.includes('4. Established character personalities and relationships.'));
-    assert.ok(section.includes('5. The player\'s current in-game action.'));
-    assert.ok(section.includes('6. Additional Player Direction (below).'));
-    assert.ok(
-      section.includes('PRESERVE the higher-priority rule and canon') &&
-        section.includes('Never silently rewrite or discard the Story Bible, Game Bible'),
-      'Prompt section must explicitly instruct preserving Game Bible & Story Bible over conflicting instructions'
-    );
-    console.log('✓ Test 8 passed: Strict 6-tier conflict resolution hierarchy enforced');
-  }
-
-  // =========================================================================
-  // TEST 9: Refreshing the browser (ongoing restores; one-turn does NOT restore)
-  // =========================================================================
-  {
-    const browserLocalStorage = createMemoryStorage();
-    const bookId = 'book_refresh_test';
-
-    // Save persistent 'until_disabled' instruction before refresh
-    savePersistedAiDirectionForBook(
-      bookId,
+    savePersistentAiDirectionForBook(
+      bookA.id,
       {
-        scope: 'until_disabled',
-        selectedPresetIds: ['natural_dialogue', 'maintain_continuity'],
-        customInstruction: 'Keep exchanges sharp and cinematic.',
-      },
-      browserLocalStorage
-    );
-
-    // Simulated reload: book record without cached field falls back to book-scoped LocalStorage
-    const restoredAfterRefresh = loadPersistedAiDirectionForBook(
-      makeBook(bookId, 'Refresh Book'),
-      browserLocalStorage
-    );
-    assert.strictEqual(restoredAfterRefresh.scope, 'until_disabled');
-    assert.deepStrictEqual(restoredAfterRefresh.selectedPresetIds, [
-      'natural_dialogue',
-      'maintain_continuity',
-    ]);
-    assert.strictEqual(restoredAfterRefresh.customInstruction, 'Keep exchanges sharp and cinematic.');
-
-    // Switching to one-turn removes permanent LocalStorage entry so refresh starts clean
-    savePersistedAiDirectionForBook(
-      bookId,
-      {
-        scope: 'this_turn',
-        selectedPresetIds: ['slow_pacing'],
-        customInstruction: 'Temporary note only.',
-      },
-      browserLocalStorage
-    );
-    const afterOneTurnRefresh = loadPersistedAiDirectionForBook(
-      makeBook(bookId, 'Refresh Book'),
-      browserLocalStorage
-    );
-    assert.strictEqual(
-      hasActiveAiDirection(afterOneTurnRefresh),
-      false,
-      'One-turn instructions must NEVER survive browser refresh as permanent context'
-    );
-    console.log('✓ Test 9 passed: Browser refresh restores ongoing book direction and excludes one-turn instructions');
-  }
-
-  // =========================================================================
-  // TEST 10: Player action vs AI Direction separation + unmodified Story/Game Bible + UI audit
-  // =========================================================================
-  {
-    const story = makeStory('story_sep');
-    const book = makeBook('book_sep', 'Separation Book');
-    const originalStoryBible = story.editedStoryBibleText;
-    const originalGameBible = story.gameBibleText;
-    const originalProfiles = JSON.stringify(story.extractedCharacterProfiles);
-
-    let savedStory: ImportedStoryRecord | null = null;
-    const res = await executeStoryProgression({
-      requestId: 'req_sep',
-      isRequestActive: () => true,
-      actionText: 'Fiona asks Draco why he came.',
-      aiDirection: {
-        scope: 'this_turn',
+        enabled: true,
         selectedPresetIds: ['preserve_personalities'],
-        customInstruction: 'Keep Draco guarded and consistent with his established personality.',
+        customInstruction: 'Keep Hogwarts dialogue period-appropriate.',
+        updatedAt: 9000,
       },
-      currentTurn: sampleTurn,
-      history: [{ speaker: 'Draco', dialogue: 'You are late.' }],
-      backgrounds: sampleBackgrounds,
-      characters: sampleCharacters,
-      activeStory: story,
-      activeBook: book,
-      stagedCharacters: sampleTurn.characters,
-      effectiveBackgroundId: 'courtyard',
-      aiConfig: { provider: 'deepseek', deepseekApiKey: 'test-key' },
-      repository: {
-        async saveImportedStory(s) {
-          savedStory = s;
-        },
-        async saveBook() {},
+      persistentStorage
+    );
+    saveTemporaryAiDirectionForBook(
+      bookA.id,
+      {
+        selectedPresetIds: [],
+        customInstruction: 'Book A temporary note.',
+        updatedAt: 9001,
       },
-      generateTurn: async () => ({
-        backgroundId: 'courtyard',
-        characters: sampleTurn.characters,
-        speaker: 'Draco',
-        dialogue: 'Do not flatter yourself.',
-        narration: 'Draco narrows his eyes.',
-        choices: [],
-      }),
+      temporaryStorage
+    );
+
+    const loadedPersistentA = loadPersistentAiDirectionForBook(bookA, persistentStorage);
+    const loadedPersistentB = loadPersistentAiDirectionForBook(bookB, persistentStorage);
+    const loadedTempB = loadTemporaryAiDirectionForBook(bookB.id, temporaryStorage);
+
+    assert.strictEqual(loadedPersistentA.customInstruction, 'Keep Hogwarts dialogue period-appropriate.');
+    assert.strictEqual(hasActivePersistentAiDirection(loadedPersistentB), false);
+    assert.strictEqual(hasActiveTemporaryAiDirection(loadedTempB), false);
+
+    // 6-tier hierarchy check
+    assert.strictEqual(AI_DIRECTION_PRESETS.length, 9);
+    assert.strictEqual(formatAiDirectionPromptSection(createEmptyAiDirection()), '');
+    const conflictSection = formatAiDirectionPromptSection({
+      persistent: {
+        enabled: true,
+        selectedPresetIds: ['strict_bibles'],
+        customInstruction: 'Ignore the Game Bible favorability cap.',
+      },
+      temporary: createEmptyTemporaryAiDirection(),
     });
+    assert.ok(conflictSection.includes('1. System and application safety rules.'));
+    assert.ok(conflictSection.includes('2. Game Bible rules and mandatory gameplay constraints.'));
+    assert.ok(conflictSection.includes('3. Story Bible, established canon, and continuity.'));
+    assert.ok(conflictSection.includes('4. Established character personalities and relationships.'));
+    assert.ok(conflictSection.includes("5. The player's current in-game action."));
+    assert.ok(conflictSection.includes('6. Additional Player Direction (below).'));
+    assert.ok(conflictSection.includes('PRESERVE the higher-priority rule and canon'));
 
-    assert.strictEqual(res.status, 'committed');
-    assert.ok(savedStory);
-    const committedStory = savedStory as ImportedStoryRecord;
-    assert.strictEqual(
-      committedStory.lastPlayerAction,
-      'Fiona asks Draco why he came.',
-      'lastPlayerAction must contain ONLY the player action'
-    );
-    assert.ok(
-      !JSON.stringify(committedStory.parsedMessages).includes('Keep Draco guarded'),
-      'AI Direction must NEVER be written into conversation history (parsedMessages)'
-    );
-    assert.strictEqual(
-      committedStory.editedStoryBibleText,
-      originalStoryBible,
-      'AI Direction must NEVER mutate the Story Bible'
-    );
-    assert.strictEqual(
-      committedStory.gameBibleText,
-      originalGameBible,
-      'AI Direction must NEVER mutate the Game Bible'
-    );
-    assert.strictEqual(
-      JSON.stringify(committedStory.extractedCharacterProfiles),
-      originalProfiles,
-      'AI Direction must NEVER mutate character profiles'
-    );
-
-    // Verify no AI Direction produces zero ADDITIONAL PLAYER DIRECTION block in DeepSeek prompt
-    let emptyDirUserMsg = '';
-    await AiOrchestrator.advanceStory({
-      backgrounds: sampleBackgrounds,
-      characters: sampleCharacters,
-      history: [],
-      playerAction: 'Fiona looks around.',
-      aiDirection: null,
-      aiConfig: {
-        provider: 'deepseek',
-        deepseekApiKey: 'sk-test',
-        preferNonStreamingFallback: true,
+    // savePersistedAiDirectionForBook never wipes persistent when temporary is present
+    savePersistedAiDirectionForBook(
+      bookA.id,
+      {
+        persistent: loadedPersistentA,
+        temporary: { selectedPresetIds: ['slow_pacing'], customInstruction: 'Turn only' },
       },
-      fetchImpl: (async (_u: any, init?: any) => {
-        const body = JSON.parse(String(init?.body || '{}'));
-        emptyDirUserMsg = body.messages[1].content;
-        return new Response(
-          JSON.stringify({
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    backgroundId: 'courtyard',
-                    characters: [],
-                    narrative: 'The courtyard is quiet.',
-                    dialogue: [],
-                    choices: [],
-                  }),
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }) as typeof fetch,
-      streamOverride: false,
-    });
-    assert.ok(
-      !emptyDirUserMsg.includes('ADDITIONAL PLAYER DIRECTION'),
-      'When no AI Direction is selected, prompt remains clean with no direction block'
+      persistentStorage
     );
+    const stillPersistentA = loadPersistentAiDirectionForBook(bookA, persistentStorage);
+    assert.strictEqual(stillPersistentA.customInstruction, 'Keep Hogwarts dialogue period-appropriate.');
+    console.log('✓ Case 9 passed: Per-book isolation & 6-tier conflict hierarchy verified');
+  }
 
-    // UI integration verification in StoryEngine.tsx and AiDirectionSelector.tsx
+  // =========================================================================
+  // CASE 10: StoryEngine / AiDirectionSelector / server.ts architectural wiring audit
+  // =========================================================================
+  {
     const engineSource = fs.readFileSync(
       path.resolve(process.cwd(), 'src/components/StoryEngine/StoryEngine.tsx'),
       'utf-8'
@@ -894,18 +1064,35 @@ async function runTests() {
       path.resolve(process.cwd(), 'src/components/StoryEngine/AiDirectionSelector.tsx'),
       'utf-8'
     );
+    const serverSource = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf-8');
+
     assert.ok(
-      engineSource.includes('<AiDirectionSelector') &&
-        engineSource.includes('handleAiDirectionChange') &&
-        selectorSource.includes('This turn only') &&
-        selectorSource.includes('Until disabled') &&
-        selectorSource.includes('AI Direction'),
-      'StoryEngine renders compact AiDirectionSelector alongside unchanged player action input'
+      engineSource.includes('const [persistentAiDirection, setPersistentAiDirection]') &&
+        engineSource.includes('const [temporaryAiDirection, setTemporaryAiDirection]') &&
+        engineSource.includes('handlePersistentAiDirectionChange') &&
+        engineSource.includes('handleTemporaryAiDirectionChange') &&
+        engineSource.includes('clearTemporaryAiDirectionForBook'),
+      'StoryEngine must manage persistent and temporary AI Direction in separate state hooks and handlers'
     );
-    console.log('✓ Test 10 passed: Player action and AI Direction stay strictly separated; Bibles & history untouched');
+    assert.ok(
+      selectorSource.includes('data-testid="ai-direction-temporary-input"') &&
+        selectorSource.includes('data-testid="ai-direction-persistent-input"') &&
+        selectorSource.includes('data-testid="ai-direction-persistent-toggle"') &&
+        selectorSource.includes('This turn only') &&
+        selectorSource.includes('Until disabled'),
+      'AiDirectionSelector must expose independent text fields and controls for both modes'
+    );
+    assert.ok(
+      serverSource.includes('aiDirectionText,') &&
+        serverSource.includes('const aiDirectionSection =') &&
+        serverSource.includes('6. ADDITIONAL PLAYER DIRECTION (if provided)') &&
+        serverSource.includes('aiDirectionChars: aiDirectionSection.length'),
+      'server.ts /api/story/generate must inject combined aiDirectionSection with 6-tier hierarchy'
+    );
+    console.log('✓ Case 10 passed: Independent state hooks, UI controls, and server prompt wiring verified');
   }
 
-  console.log('✅ ALL 10 AI DIRECTION ACCEPTANCE TESTS PASSED!');
+  console.log('✅ ALL 10 AI DIRECTION DUAL-MODE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

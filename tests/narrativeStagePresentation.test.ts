@@ -6,6 +6,12 @@ import {
   computeNarrativeDismissAction,
   shouldNarrativeClickDismiss,
   shouldDismissNarrativeOnKey,
+  shouldAdvanceDialogueOnKey,
+  isSpaceKeyEvent,
+  isInteractiveOrEditableElement,
+  preventSpacebarAudioActivation,
+  handleAudioControlMouseDown,
+  blurAudioControlElement,
 } from '../src/services/storyPresentationState';
 
 function runTests() {
@@ -415,6 +421,284 @@ function runTests() {
         narrationSource.includes('motion-reduce:transition-none'),
       'Transitions respect prefers-reduced-motion'
     );
+
+    // 8. Spacebar dialogue progression guard & shared StoryEngine advancement verification
+    assert.strictEqual(isSpaceKeyEvent(' ', undefined), true);
+    assert.strictEqual(isSpaceKeyEvent(undefined, 'Space'), true);
+    assert.strictEqual(isSpaceKeyEvent('Enter', 'Enter'), false);
+
+    assert.strictEqual(
+      shouldAdvanceDialogueOnKey({
+        key: ' ',
+        code: 'Space',
+        stage: 'DIALOGUE',
+        isGenerating: false,
+        canAdvanceDialogue: true,
+        hasOpenModal: false,
+        repeat: false,
+        targetTagName: 'BODY',
+      }),
+      true,
+      'Spacebar advances dialogue when beat progression is available in DIALOGUE stage'
+    );
+
+    assert.strictEqual(
+      shouldAdvanceDialogueOnKey({
+        key: ' ',
+        code: 'Space',
+        stage: 'CHOOSING',
+        isGenerating: false,
+        canAdvanceDialogue: true,
+        hasOpenModal: false,
+        repeat: false,
+        targetTagName: 'DIV',
+      }),
+      true,
+      'Spacebar finishes typing or advances beat in CHOOSING stage before choices'
+    );
+
+    assert.strictEqual(
+      shouldAdvanceDialogueOnKey({
+        key: ' ',
+        code: 'Space',
+        stage: 'DIALOGUE',
+        isGenerating: false,
+        canAdvanceDialogue: true,
+        hasOpenModal: false,
+        repeat: true,
+        targetTagName: 'BODY',
+      }),
+      false,
+      'Held Spacebar repeat keydown events must be ignored'
+    );
+
+    assert.strictEqual(
+      shouldAdvanceDialogueOnKey({
+        key: ' ',
+        code: 'Space',
+        stage: 'DIALOGUE',
+        isGenerating: true,
+        canAdvanceDialogue: true,
+        hasOpenModal: false,
+        targetTagName: 'BODY',
+      }),
+      false,
+      'Spacebar must not advance while AI is generating'
+    );
+
+    assert.strictEqual(
+      shouldAdvanceDialogueOnKey({
+        key: ' ',
+        code: 'Space',
+        stage: 'DIALOGUE',
+        isGenerating: false,
+        canAdvanceDialogue: false,
+        hasOpenModal: false,
+        targetTagName: 'BODY',
+      }),
+      false,
+      'Spacebar must not advance when no dialogue progression is available'
+    );
+
+    for (const tag of ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A']) {
+      assert.strictEqual(
+        shouldAdvanceDialogueOnKey({
+          key: ' ',
+          code: 'Space',
+          stage: 'DIALOGUE',
+          isGenerating: false,
+          canAdvanceDialogue: true,
+          hasOpenModal: false,
+          targetTagName: tag,
+        }),
+        false,
+        `Spacebar must not trigger inside ${tag}`
+      );
+    }
+
+    assert.strictEqual(
+      shouldAdvanceDialogueOnKey({
+        key: ' ',
+        code: 'Space',
+        stage: 'DIALOGUE',
+        isGenerating: false,
+        canAdvanceDialogue: true,
+        hasOpenModal: false,
+        targetIsContentEditable: true,
+      }),
+      false,
+      'Spacebar must not trigger in contentEditable elements'
+    );
+
+    assert.strictEqual(
+      shouldAdvanceDialogueOnKey({
+        key: ' ',
+        code: 'Space',
+        stage: 'DIALOGUE',
+        isGenerating: false,
+        canAdvanceDialogue: true,
+        hasOpenModal: false,
+        targetIsInteractiveOrEditable: true,
+      }),
+      false,
+      'Spacebar must not trigger when event target is inside an interactive/choice/dropdown element'
+    );
+
+    assert.strictEqual(
+      shouldAdvanceDialogueOnKey({
+        key: ' ',
+        code: 'Space',
+        stage: 'DIALOGUE',
+        isGenerating: false,
+        canAdvanceDialogue: true,
+        hasOpenModal: false,
+        activeElementIsInteractiveOrEditable: true,
+      }),
+      false,
+      'Spacebar must not trigger when document.activeElement is a button, choice, input, or dropdown'
+    );
+
+    assert.strictEqual(
+      shouldAdvanceDialogueOnKey({
+        key: ' ',
+        code: 'Space',
+        stage: 'DIALOGUE',
+        isGenerating: false,
+        canAdvanceDialogue: true,
+        hasOpenModal: true,
+        targetTagName: 'BODY',
+      }),
+      false,
+      'Spacebar must not trigger when any modal or dropdown is open'
+    );
+
+    assert.strictEqual(
+      isInteractiveOrEditableElement({
+        tagName: 'SPAN',
+        isContentEditable: false,
+        closest: (selector: string) => (selector.includes('button') ? ({} as any) : null),
+      } as unknown as HTMLElement),
+      true,
+      'Nested child inside a button/choice/dropdown is detected as interactive'
+    );
+
+    // StoryEngine must reuse a single shared advanceDialogueBox callback across click & Spacebar
+    assert.ok(
+      source.includes('const advanceDialogueBox = React.useCallback') &&
+        source.includes('advanceDialogueBox();') &&
+        source.includes('shouldAdvanceDialogueOnKey({') &&
+        source.includes('e.preventDefault();') &&
+        source.includes('hasExternalModalOpen'),
+      'StoryEngine reuses advanceDialogueBox across dialogue click and Spacebar in normal and Focus Mode'
+    );
+
+    // 9. Audio replay Spacebar conflict fix:
+    // - Spacebar never triggers audio replay/playback controls (keydown & keyup blocked)
+    // - Pointer interaction & click release focus so subsequent Spacebar advances beats cleanly
+    // - Non-Space keys (e.g. Tab, Escape, Enter) are not blocked by preventSpacebarAudioActivation
+    {
+      let prevented = false;
+      let stopped = false;
+      const blockedByKey = preventSpacebarAudioActivation({
+        key: ' ',
+        code: 'Space',
+        preventDefault: () => {
+          prevented = true;
+        },
+        stopPropagation: () => {
+          stopped = true;
+        },
+      });
+      assert.strictEqual(blockedByKey, true, 'Spacebar event on audio control must be blocked');
+      assert.strictEqual(prevented, true, 'Spacebar preventDefault must be called on audio control');
+      assert.strictEqual(stopped, true, 'Spacebar stopPropagation must be called on audio control');
+
+      let preventedByCode = false;
+      const blockedByCode = preventSpacebarAudioActivation({
+        key: '',
+        code: 'Space',
+        preventDefault: () => {
+          preventedByCode = true;
+        },
+      });
+      assert.strictEqual(blockedByCode, true, 'Space code on audio control must be blocked');
+      assert.strictEqual(preventedByCode, true);
+
+      let nonSpacePrevented = false;
+      for (const nonSpace of [
+        { key: 'Tab', code: 'Tab' },
+        { key: 'Escape', code: 'Escape' },
+        { key: 'Enter', code: 'Enter' },
+        { key: 'f', code: 'KeyF' },
+      ]) {
+        const res = preventSpacebarAudioActivation({
+          ...nonSpace,
+          preventDefault: () => {
+            nonSpacePrevented = true;
+          },
+        });
+        assert.strictEqual(res, false, `Non-Space key ${nonSpace.key} should not be blocked`);
+      }
+      assert.strictEqual(nonSpacePrevented, false);
+
+      let pointerPrevented = false;
+      let pointerStopped = false;
+      handleAudioControlMouseDown({
+        preventDefault: () => {
+          pointerPrevented = true;
+        },
+        stopPropagation: () => {
+          pointerStopped = true;
+        },
+      });
+      assert.strictEqual(
+        pointerPrevented && pointerStopped,
+        true,
+        'Pointer mousedown on audio control prevents focus trapping and bubbling'
+      );
+
+      let blurred = false;
+      blurAudioControlElement({
+        blur: () => {
+          blurred = true;
+        },
+      });
+      assert.strictEqual(blurred, true, 'Audio control button releases focus after explicit click');
+      blurAudioControlElement(null);
+      blurAudioControlElement(undefined);
+
+      // Verify StoryEngine applies AUDIO_CONTROL_BUTTON_PROPS across Focus Mode, Stage 1 Narration,
+      // Stage 2 Dialogue speakerControls, Stage 2 Replay Narration, and Backlog controls
+      const propSpreads = (source.match(/\{\.\.\.AUDIO_CONTROL_BUTTON_PROPS\}/g) || []).length;
+      assert.ok(
+        propSpreads >= 16,
+        `Expected all audio control buttons to spread AUDIO_CONTROL_BUTTON_PROPS (found ${propSpreads})`
+      );
+      const blurCalls = (source.match(/blurAudioControlElement\(e\.currentTarget\)/g) || []).length;
+      assert.ok(
+        blurCalls >= 16,
+        `Expected all audio control button clicks to blur after activation (found ${blurCalls})`
+      );
+      assert.ok(
+        source.includes('onKeyDown: (e: React.KeyboardEvent<HTMLButtonElement>) => {\n    preventSpacebarAudioActivation(e);') &&
+          source.includes('onKeyUp: (e: React.KeyboardEvent<HTMLButtonElement>) => {\n    preventSpacebarAudioActivation(e);'),
+        'AUDIO_CONTROL_BUTTON_PROPS blocks Spacebar on both keydown and keyup'
+      );
+
+      // Verify shouldDismissNarrativeOnKey supports Space via code as well as key
+      assert.strictEqual(
+        shouldDismissNarrativeOnKey({
+          key: '',
+          code: 'Space',
+          stage: 'NARRATIVE',
+          isFadingOut: false,
+          hasOpenModal: false,
+          targetTagName: 'BODY',
+        }),
+        true,
+        'Spacebar code dismisses narrative overlay when focus is not trapped on an audio button'
+      );
+    }
   }
 
   console.log('✅ All StoryPlay two-stage narrative presentation tests passed.');

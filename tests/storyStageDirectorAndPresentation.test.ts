@@ -400,7 +400,8 @@ function runTests() {
     };
 
     // RULE A + RULE B: 5 characters physically present in scene, protagonist interacting with Lyra ->
-    // Strictly <= 2 sprites rendered: Protagonist on LEFT (preserving saved left x=18, y=4, scale=1.12) & Lyra on RIGHT (preserving saved right x=81, scale=1.05)
+    // Internal scene tracking preserves all 5 occupants, while visual presentation enforces MAX_VISIBLE_STAGE_CHARACTERS = 2:
+    // Protagonist on LEFT (preserving saved left x=18, y=4, scale=1.12) and ONLY active speaking NPC Lyra on RIGHT (preserving saved right x=81, scale=1.05).
     const crowdedTurn: StoryTurn = {
       backgroundId: 'grand_hall',
       characters: [
@@ -412,7 +413,7 @@ function runTests() {
       ],
       speaker: 'Lyra Chen',
       dialogue: 'Aria, you made it just in time for the briefing!',
-      narration: 'Lyra waves eagerly as you step into the hall.',
+      narration: 'You smile warmly as you step into the hall. Lyra waves eagerly.',
       protagonistExpression: 'happy',
       choices: [],
     };
@@ -429,11 +430,13 @@ function runTests() {
       effectiveNarration: crowdedTurn.narration || '',
     });
 
+    assert.strictEqual(MAX_VISIBLE_STAGE_CHARACTERS, 2);
     assert.strictEqual(
       resultAB.renderedCharacters.length,
-      MAX_VISIBLE_STAGE_CHARACTERS,
-      'Rule A: Never render more than 2 characters on stage even when 5 are physically present'
+      2,
+      'Rule A: Multi-character beat visually renders ONLY Protagonist + 1 active speaking NPC (MAX_VISIBLE_STAGE_CHARACTERS = 2)'
     );
+    assert.deepStrictEqual(resultAB.diagnostics.renderedCharacterIds, ['mc_aria', 'lyra']);
     assert.strictEqual(resultAB.diagnostics.bookCharacterIds.length, 5);
     assert.strictEqual(resultAB.diagnostics.scenePresentCharacterIds.length, 5);
     assert.strictEqual(resultAB.diagnostics.conversationMode, 'protagonist_and_partner');
