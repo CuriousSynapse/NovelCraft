@@ -6,6 +6,10 @@ import { DeleteBookModal } from './DeleteBookModal';
 import { ManageSourcesModal } from './ManageSourcesModal';
 import { StoryMemoryModal } from '../StoryEngine/StoryMemoryModal';
 import { WorkspaceBackupModal } from '../Backup/WorkspaceBackupModal';
+import {
+  PublicStartExperience,
+  shouldShowPublicStartExperience,
+} from './PublicStartExperience';
 import { BookManagerService } from '../../services/bookManager';
 import { assetRepository } from '../../services/storage/assetRepository';
 import {
@@ -53,6 +57,7 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
 
   // Modal States
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const [createModalInitialTab, setCreateModalInitialTab] = useState<'optionA' | 'optionB' | 'optionC'>('optionA');
   const [editingBook, setEditingBook] = useState<BookRecord | null>(null);
   const [deletingBook, setDeletingBook] = useState<BookRecord | null>(null);
   const [managingSourcesBook, setManagingSourcesBook] = useState<BookRecord | null>(null);
@@ -228,10 +233,25 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
     });
   };
 
+  const openCreateModal = (tab: 'optionA' | 'optionB' | 'optionC' = 'optionA') => {
+    setCreateModalInitialTab(tab);
+    setIsCreateModalOpen(true);
+  };
+
+  const showPublicStart = shouldShowPublicStartExperience(books.length);
+
   return (
     <div className="space-y-6">
-      {/* Top Hero Banner / Quick Resume */}
-      {activeBook && (
+      {showPublicStart ? (
+        <PublicStartExperience
+          onCreateOriginalBook={() => openCreateModal('optionA')}
+          onImportBookOrStory={() => openCreateModal('optionC')}
+          onOpenBackupRestore={() => setIsBackupModalOpen(true)}
+        />
+      ) : (
+        <>
+          {/* Top Hero Banner / Quick Resume */}
+          {activeBook && (
         <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-slate-900 via-slate-900 to-amber-950/40 border border-amber-500/30 p-5 sm:p-6 shadow-xl">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
             <div className="flex items-center gap-4">
@@ -306,7 +326,7 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
             <span>Backup &amp; Restore</span>
           </button>
           <button
-            onClick={() => setIsCreateModalOpen(true)}
+            onClick={() => openCreateModal('optionA')}
             className="px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs sm:text-sm shadow-md transition-colors cursor-pointer flex items-center gap-2"
           >
             <Plus className="w-4 h-4" />
@@ -635,11 +655,14 @@ export const BookLibrary: React.FC<BookLibraryProps> = ({
           })}
         </div>
       )}
+        </>
+      )}
 
       {/* Modals */}
       {isCreateModalOpen && (
         <CreateBookModal
           existingBooks={books}
+          initialTab={createModalInitialTab}
           onBookCreated={async (newBook) => {
             await onRefreshBooks();
             const ok = await onSelectBook(newBook.id);

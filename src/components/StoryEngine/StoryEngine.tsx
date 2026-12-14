@@ -43,10 +43,15 @@ import { StageRenderer, InteractionRenderStatus } from '../Stage/StageRenderer';
 import { StageDialogueBox, StageDialogueChoicesArea } from '../Stage/StageDialogueBox';
 import { StageNarrationOverlay } from '../Stage/StageNarrationOverlay';
 import { AiDirectionSelector } from './AiDirectionSelector';
+import { PromptInspectorModal } from './PromptInspectorModal';
+import { CustomTtsToneInput, PlayerActionInputBar, PlayerActionInputBarHandle } from './PlayerActionInputBar';
 import { AiOrchestrator } from '../../services/aiOrchestrator';
 import {
+  assembleAiDirectionsForTurn,
   clearTemporaryAiDirectionForBook,
   cloneAiDirectionConfig,
+  clonePersistentAiDirection,
+  cloneTemporaryAiDirection,
   combineAiDirectionStates,
   getPersistedBookAiDirectionField,
   hasActiveAiDirection,
@@ -74,11 +79,16 @@ import {
   getDefaultCanonCollections,
   loadCanonCollections,
   resolveBookCanonConfig,
+  retrieveRelevantCanonForPrompt,
 } from '../../services/canonKnowledgeService';
 import { applyCanonicalCorrectionsToTurn } from '../../services/canonValidationService';
 import { auditStoryHistoricalMemory } from '../../services/storyMemoryBackfillService';
 import { retrieveRelevantMemoryForPrompt } from '../../services/storyMemoryService';
 import { resolveAuthoritativeStoryTimeline } from '../../services/storyContinuityEngine';
+import {
+  formatCompactUpcomingIndicator,
+  getNextUpcomingPlannedEvent,
+} from '../../services/plannedEventsService';
 import { CharacterCreationStudio } from './CharacterCreationStudio';
 import { SceneInitModal } from './SceneInitModal';
 import { SceneLocationModal } from './SceneLocationModal';
@@ -247,7 +257,6 @@ import {
   Loader2,
   RotateCcw,
   History,
-  Send,
   Sliders,
   ChevronRight,
   AlertCircle,
@@ -280,6 +289,7 @@ import {
   Minimize2,
   Library,
   GitBranch,
+  Eye,
 } from 'lucide-react';
 
 const AUDIO_CONTROL_BUTTON_PROPS = {
@@ -322,6 +332,7 @@ interface StoryEngineProps {
   onOpenAiSettings: () => void;
   onOpenSceneEditor?: (scene: SceneConfig) => void;
   onOpenDiary?: () => void;
+  onOpenPlannedEvents?: () => void;
   isFocusMode?: boolean;
   onToggleFocusMode?: () => void;
   onExitFocusMode?: () => void;
@@ -354,6 +365,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
   onOpenAiSettings,
   onOpenSceneEditor,
   onOpenDiary,
+  onOpenPlannedEvents,
   isFocusMode = false,
   onToggleFocusMode,
   onExitFocusMode,
@@ -415,6 +427,11 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     [activeBook, activeStory]
   );
 
+  const nextUpcomingPlannedEvent = React.useMemo(
+    () => getNextUpcomingPlannedEvent(activeBook?.plannedEvents, activeBook?.timeEngine),
+    [activeBook?.plannedEvents, activeBook?.timeEngine]
+  );
+
   useEffect(() => {
     let mounted = true;
     loadCanonCollections().then((cols) => {
@@ -433,10 +450,13 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     });
   }, [activeBook, activeStory, canonCollections]);
 
-  const effectivePlayerCharacterProfile =
-    activeStory?.playerCharacterProfile ||
-    activeBook?.playerCharacterProfile ||
-    loadPlayerCharacterFromLocalStorage(activeBook?.id);
+  const effectivePlayerCharacterProfile = React.useMemo(
+    () =>
+      activeStory?.playerCharacterProfile ||
+      activeBook?.playerCharacterProfile ||
+      loadPlayerCharacterFromLocalStorage(activeBook?.id),
+    [activeStory?.playerCharacterProfile, activeBook?.playerCharacterProfile, activeBook?.id]
+  );
 
   const memoryAudit = React.useMemo(() => {
     if (!activeStory) return null;
@@ -520,32 +540,29 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       };
     }
 
-    // Standalone sandbox default starter beat (only when no book or story is active)
-    const defaultBg = backgrounds[0]?.id || 'bedroom_night';
+    // Clean neutral empty-workspace beat when no book or story is active yet
+    const defaultBg = backgrounds[0]?.id || '';
+    const firstChar = characters[0];
     return {
       backgroundId: defaultBg,
-      characters: [
-        {
-          characterId: characters[0]?.id || 'draco',
-          expression: 'uncertain',
-          position: 'right',
-          isSpeaking: true,
-        },
-        {
-          characterId: characters[1]?.id || 'hermione',
-          expression: 'neutral',
-          position: 'left',
-          isSpeaking: false,
-        },
-      ],
-      speaker: characters[0]?.name || 'Draco',
+      characters: firstChar
+        ? [
+            {
+              characterId: firstChar.id,
+              expression: 'neutral',
+              position: 'center',
+              isSpeaking: false,
+            },
+          ]
+        : [],
+      speaker: 'Narrator',
       dialogue:
-        "You shouldn't be wandering the halls past curfew. Filch has already prowled by the dungeons twice.",
+        'Open My Library to create an original book or import a story, then return here to begin playing.',
       narration:
-        'The ambient green glow of the fireplace flickers across the cold dungeon stone.',
+        'Your interactive stage is ready. Create a book or load a story from My Library to bring your characters and world to life.',
       choices: [
-        { id: 'c1', text: '"I was looking for you, actually."', promptHint: 'Confess you were searching for him' },
-        { id: 'c2', text: '"Mind your own business, Malfoy."', promptHint: 'Dismiss him sharply' },
+        { id: 'c1', text: 'Begin the opening scene', promptHint: 'Start the story naturally' },
+        { id: 'c2', text: 'Describe the setting and atmosphere', promptHint: 'Establish the opening location' },
       ],
     };
   });
@@ -584,6 +601,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
   );
   const [fishEnvConfigured, setFishEnvConfigured] = useState<boolean>(false);
   const fishAutoToneEnabled = fishAudioSettings.autoEmotionEnabled !== false;
+  const fishInlineVocalCuesEnabled = fishAudioSettings.inlineVocalCuesEnabled !== false;
   const fishNarrativeTtsEnabled = fishAudioSettings.narrativeTtsEnabled !== false;
   const fishDialogueTtsEnabled = fishAudioSettings.dialogueTtsEnabled !== false;
   const fishAutoPlayNarrative = fishAudioSettings.autoPlayNarrative !== false;
@@ -592,6 +610,22 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
   );
   const [messageToneOverrides, setMessageToneOverrides] = useState<Record<string, string>>({});
   const [customToneInputs, setCustomToneInputs] = useState<Record<string, string>>({});
+  const customToneInputsRef = useRef<Record<string, string>>({});
+  const handleSyncCustomToneRef = React.useCallback((messageId: string, value: string) => {
+    customToneInputsRef.current = {
+      ...customToneInputsRef.current,
+      [messageId]: value,
+    };
+  }, []);
+  const handleCommitCustomTone = React.useCallback((messageId: string, value: string) => {
+    customToneInputsRef.current = {
+      ...customToneInputsRef.current,
+      [messageId]: value,
+    };
+    setCustomToneInputs((prev) =>
+      prev[messageId] === value ? prev : { ...prev, [messageId]: value }
+    );
+  }, []);
   const lastPlayedTtsToneRef = useRef<PreviousTtsToneContext | null>(null);
   const lastAutoPlayedNarrativeKeyRef = useRef<string | null>(null);
   const [autoPlaybackState, setAutoPlaybackState] = useState<AutoPlaybackSnapshot>(() =>
@@ -652,6 +686,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     const syncFishAudioConfig = () => {
       const updated = loadFishAudioSettings();
       setFishAudioSettings(updated);
+      fishAudioService.invalidateCacheForCurrentSettings();
       autoPlaybackControllerRef.current?.handleVoiceSettingsChanged();
     };
     if (typeof window !== 'undefined') {
@@ -713,12 +748,17 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     setIsNarrativeDismissed(false);
   }, []);
 
-  // User input, independent persistent/temporary AI Direction states & explicit AI generation lifecycle state machine
-  const [playerInput, setPlayerInput] = useState('');
-  const playerInputRef = useRef<HTMLInputElement | null>(null);
+  // User input (isolated inside PlayerActionInputBar so typing never re-renders StoryEngine),
+  // independent persistent/temporary AI Direction states & explicit AI generation lifecycle state machine
+  const playerActionBarRef = useRef<PlayerActionInputBarHandle | null>(null);
   const playerInputValueRef = useRef<string>('');
-  playerInputValueRef.current = playerInput;
-  const playerInputSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const syncPlayerInputRef = React.useCallback((nextVal: string) => {
+    playerInputValueRef.current = nextVal;
+  }, []);
+  const clearPlayerInput = React.useCallback(() => {
+    playerInputValueRef.current = '';
+    playerActionBarRef.current?.clear();
+  }, []);
   const dictationControllerRef = useRef<VoiceDictationController | null>(null);
   const [dictationSnapshot, setDictationSnapshot] = useState<VoiceDictationSnapshot>(() => {
     const caps = detectVoiceDictationSupport();
@@ -758,17 +798,17 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     dictationSnapshot.state === 'processing';
 
   const capturePlayerInputAnchor = React.useCallback(() => {
-    const el = playerInputRef.current;
+    if (playerActionBarRef.current) {
+      return playerActionBarRef.current.captureAnchor();
+    }
     const currentText = playerInputValueRef.current;
-    const start =
-      el && typeof el.selectionStart === 'number'
-        ? el.selectionStart
-        : playerInputSelectionRef.current?.start ?? currentText.length;
-    const end =
-      el && typeof el.selectionEnd === 'number'
-        ? el.selectionEnd
-        : playerInputSelectionRef.current?.end ?? start;
-    return createTextboxAnchor(currentText, start, end);
+    return createTextboxAnchor(currentText, currentText.length, currentText.length);
+  }, []);
+
+  const interruptDictationIfActive = React.useCallback(() => {
+    if (dictationControllerRef.current?.isActivelyDictating()) {
+      dictationControllerRef.current.interruptSafely();
+    }
   }, []);
 
   useEffect(() => {
@@ -778,23 +818,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       },
       onTranscriptUpdate: (composition) => {
         playerInputValueRef.current = composition.value;
-        playerInputSelectionRef.current = {
-          start: composition.caretPosition,
-          end: composition.caretPosition,
-        };
-        setPlayerInput(composition.value);
-        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-          window.requestAnimationFrame(() => {
-            const el = playerInputRef.current;
-            if (el && document.activeElement === el) {
-              try {
-                el.setSelectionRange(composition.caretPosition, composition.caretPosition);
-              } catch {
-                // Ignore selection errors on unsupported input states
-              }
-            }
-          });
-        }
+        playerActionBarRef.current?.applyDictationComposition(composition);
       },
     });
     dictationControllerRef.current = controller;
@@ -876,6 +900,8 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       temporaryAiDirectionRef.current
     );
   }, []);
+  const [isPromptInspectorOpen, setIsPromptInspectorOpen] = useState(false);
+  const [isAiDirectionDrawerOpen, setIsAiDirectionDrawerOpen] = useState(false);
   const [generationPhase, setGenerationPhase] = useState<StoryGenerationPhase>('idle');
   const isGenerating =
     generationPhase === 'generating' ||
@@ -1001,12 +1027,10 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
   // Independent handler for persistent ("Until disabled") AI Direction — never modifies temporary state
   const handlePersistentAiDirectionChange = React.useCallback(
     (nextPersistent: PersistentAiDirectionState) => {
-      const normalized: PersistentAiDirectionState = {
-        enabled: Boolean(nextPersistent.enabled),
-        selectedPresetIds: [...nextPersistent.selectedPresetIds],
-        customInstruction: nextPersistent.customInstruction,
+      const normalized = clonePersistentAiDirection({
+        ...nextPersistent,
         updatedAt: nextPersistent.updatedAt || Date.now(),
-      };
+      });
       persistentAiDirectionRef.current = normalized;
       setPersistentAiDirection(normalized);
 
@@ -1053,14 +1077,13 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     [onUpdateActiveBook]
   );
 
-  // Independent handler for temporary ("This turn only") AI Direction — never touches persistent state or storage
+  // Independent handler for temporary AI Direction — never touches persistent state or storage
   const handleTemporaryAiDirectionChange = React.useCallback(
     (nextTemporary: TemporaryAiDirectionState) => {
-      const normalized: TemporaryAiDirectionState = {
-        selectedPresetIds: [...nextTemporary.selectedPresetIds],
-        customInstruction: nextTemporary.customInstruction,
+      const normalized = cloneTemporaryAiDirection({
+        ...nextTemporary,
         updatedAt: nextTemporary.updatedAt || Date.now(),
-      };
+      });
       temporaryAiDirectionRef.current = normalized;
       setTemporaryAiDirection(normalized);
 
@@ -1070,6 +1093,121 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     []
   );
 
+  // Live deterministic 3-layer AI Direction assembly preview — computed ONLY when
+  // Prompt Inspector or AI Direction drawer is actually open (zero work during normal typing!)
+  const liveAiDirectionReport = React.useMemo(() => {
+    if (!isPromptInspectorOpen && !isAiDirectionDrawerOpen) {
+      return undefined;
+    }
+    return assembleAiDirectionsForTurn({
+      config: combineAiDirectionStates(persistentAiDirection, temporaryAiDirection),
+      sceneContext: {
+        currentScene: {
+          name: currentTurn.locationName || currentTurn.backgroundId || 'Scene',
+          backgroundId: currentTurn.backgroundId || 'default',
+          characters: currentTurn.characters || [],
+        },
+        characters,
+        locationName: currentTurn.locationName || currentTurn.backgroundId,
+        playerAction: playerInputValueRef.current,
+        recentHistory: [
+          ...history.slice(-3).map((h) => ({
+            speaker: h.speaker,
+            dialogue: h.dialogue,
+            narration: h.narration,
+          })),
+          {
+            speaker: currentTurn.speaker,
+            dialogue: currentTurn.dialogue,
+            narration: currentTurn.narration,
+          },
+        ],
+      },
+    });
+  }, [
+    isPromptInspectorOpen,
+    isAiDirectionDrawerOpen,
+    persistentAiDirection,
+    temporaryAiDirection,
+    currentTurn.characters,
+    currentTurn.locationName,
+    currentTurn.backgroundId,
+    currentTurn.speaker,
+    currentTurn.narration,
+    currentTurn.dialogue,
+    characters,
+    history,
+  ]);
+
+  // Live deterministic Canon Facts assembly preview — computed ONLY when Prompt Inspector is open
+  // so typing in any textbox NEVER runs Canon retrieval, Story Bible scanning, or conflict checks.
+  const liveCanonFactsReport = React.useMemo(() => {
+    if (!isPromptInspectorOpen) {
+      return null;
+    }
+    const injectBible = shouldInjectStoryBibleIntoPrompt(activeBook, activeStory);
+    const activeBibleText = injectBible ? getUsableStoryBibleText(activeStory) : '';
+    const gameBibleText =
+      activeStory?.gameBibleText ||
+      activeStory?.originalGameBibleText ||
+      activeBook?.gameBibleText ||
+      '';
+    const combinedSummary = [activeStory?.editableSummary, activeStory?.rollingSummary]
+      .filter(Boolean)
+      .join('\n\n');
+    const result = retrieveRelevantCanonForPrompt({
+      collection: activeCanonInfo.collection,
+      bookConfig: activeCanonInfo.config,
+      currentScene: {
+        id: currentTurn.sceneId || 'runtime_scene',
+        name: currentTurn.locationName || currentTurn.backgroundId || 'Scene',
+        backgroundId: currentTurn.backgroundId || 'default',
+        characters: (currentTurn.characters || []).map((c) => {
+          const matched = characters.find((ch) => ch.id === c.characterId);
+          return {
+            ...c,
+            characterName: c.characterName || matched?.name || c.characterId,
+          };
+        }),
+        lighting: currentTurn.lighting || 'day',
+        createdAt: 0,
+        updatedAt: 0,
+      },
+      playerAction: playerInputValueRef.current,
+      history: [
+        ...history.slice(-8),
+        {
+          speaker: currentTurn.speaker,
+          dialogue: currentTurn.dialogue,
+          narration: currentTurn.narration,
+        },
+      ],
+      storyBibleText: activeBibleText || undefined,
+      gameBibleText: gameBibleText || undefined,
+      storyMemory: activeStory?.storyMemory || null,
+      bookCanonRules: activeStory?.extractedContinuityRules,
+      characterProfiles: activeStory?.extractedCharacterProfiles,
+      storySoFarSummary: combinedSummary || undefined,
+      bookId: activeBook?.id || activeStory?.id,
+    });
+    return result.canonFactsReport;
+  }, [
+    isPromptInspectorOpen,
+    activeBook,
+    activeStory,
+    activeCanonInfo,
+    currentTurn.sceneId,
+    currentTurn.locationName,
+    currentTurn.backgroundId,
+    currentTurn.characters,
+    currentTurn.lighting,
+    currentTurn.speaker,
+    currentTurn.dialogue,
+    currentTurn.narration,
+    characters,
+    history,
+  ]);
+
   // Active scene beat segment — strictly separated into NARRATIVE overlay stage and DIALOGUE stage
   const activeSegment =
     currentTurn.segments && currentTurn.segments[currentSegmentIndex]
@@ -1077,29 +1215,36 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       : null;
   activePresentationBeatKeyRef.current = `${turnAudioKey}_${currentSegmentIndex}`;
 
-  const rawEffectiveSpeaker = (activeSegment ? activeSegment.speaker : currentTurn.speaker) || '';
-  const rawEffectiveDialogue = activeSegment ? activeSegment.text : currentTurn.dialogue;
-  const cleanedEffectiveDialogue = rawEffectiveDialogue
-    ? DeepSeekParser.cleanProse(rawEffectiveDialogue).trim()
-    : '';
-  const rawEffectiveNarration = activeSegment
-    ? activeSegment.narration
-    : currentTurn.narration;
-  const cleanedEffectiveNarration = rawEffectiveNarration
-    ? DeepSeekParser.cleanProse(rawEffectiveNarration).trim()
-    : '';
-  const dedupedEffectiveText = DeepSeekParser.deduplicateNarrativeAndDialogue(
-    cleanedEffectiveNarration,
-    cleanedEffectiveDialogue
-  );
-  const effectiveNarration = dedupedEffectiveText.narration || '';
-  const effectiveDialogue = dedupedEffectiveText.dialogue || '';
-  const effectiveSpeaker = effectiveDialogue ? rawEffectiveSpeaker : '';
-  const hasSpokenDialogue = Boolean(effectiveDialogue.length > 0);
-  const spokenTtsPreview = hasSpokenDialogue ? stripStageDirectionsForTts(effectiveDialogue) : '';
-  const narrativeTtsPreview = effectiveNarration
-    ? stripMarkdownForNarrationTts(effectiveNarration)
-    : '';
+  const {
+    effectiveNarration,
+    effectiveDialogue,
+    effectiveSpeaker,
+    hasSpokenDialogue,
+    spokenTtsPreview,
+    narrativeTtsPreview,
+  } = React.useMemo(() => {
+    const rawSpeaker = (activeSegment ? activeSegment.speaker : currentTurn.speaker) || '';
+    const rawDialogue = activeSegment ? activeSegment.text : currentTurn.dialogue;
+    const cleanedDialogue = rawDialogue ? DeepSeekParser.cleanProse(rawDialogue).trim() : '';
+    const rawNarration = activeSegment ? activeSegment.narration : currentTurn.narration;
+    const cleanedNarration = rawNarration ? DeepSeekParser.cleanProse(rawNarration).trim() : '';
+    const deduped = DeepSeekParser.deduplicateNarrativeAndDialogue(
+      cleanedNarration,
+      cleanedDialogue
+    );
+    const effNarration = deduped.narration || '';
+    const effDialogue = deduped.dialogue || '';
+    const effSpeaker = effDialogue ? rawSpeaker : '';
+    const hasSpoken = Boolean(effDialogue.length > 0);
+    return {
+      effectiveNarration: effNarration,
+      effectiveDialogue: effDialogue,
+      effectiveSpeaker: effSpeaker,
+      hasSpokenDialogue: hasSpoken,
+      spokenTtsPreview: hasSpoken ? stripStageDirectionsForTts(effDialogue) : '',
+      narrativeTtsPreview: effNarration ? stripMarkdownForNarrationTts(effNarration) : '',
+    };
+  }, [activeSegment, currentTurn.speaker, currentTurn.dialogue, currentTurn.narration]);
   const activeAudioMessageId = `${turnAudioKey}_${activeSegment?.id || `seg_${currentSegmentIndex}`}`;
   const activeNarrativeAudioId = `${activeAudioMessageId}__narr`;
   const isLastSegment =
@@ -1618,6 +1763,45 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       activeSegment?.sceneUpdate?.reason,
     ]
   );
+
+  // Shared Scene Location display metadata (used by Scene interface in both Normal Play & Full Screen Play)
+  const sceneLocationDisplayMeta = React.useMemo(() => {
+    const resolvedLocationLabel =
+      authoritativeLocation?.physicalLocationName ||
+      effectiveLocationName ||
+      currentBackground?.name ||
+      (effectiveBackgroundId && !isGenericLocationPlaceholder(effectiveBackgroundId)
+        ? prettifyAssetName(effectiveBackgroundId)
+        : 'Location');
+    const isMissingLocationBackground =
+      !currentBackground &&
+      Boolean(effectiveBackgroundId) &&
+      !isGenericLocationPlaceholder(effectiveBackgroundId);
+    const isManualLocationOverride = Boolean(
+      authoritativeLocation?.overrideActive ?? currentTurn.manualLocationOverride
+    );
+    const unmatchedDestinationName =
+      authoritativeLocation?.unmatchedDestination?.locationName || null;
+    const pendingJourneyDestinationName =
+      !unmatchedDestinationName
+        ? authoritativeLocation?.pendingJourney?.destinationName || null
+        : null;
+    const locationVariantLabel = authoritativeLocation?.visualVariant || undefined;
+    return {
+      resolvedLocationLabel,
+      locationVariantLabel,
+      isManualLocationOverride,
+      isMissingLocationBackground,
+      unmatchedDestinationName,
+      pendingJourneyDestinationName,
+    };
+  }, [
+    authoritativeLocation,
+    effectiveLocationName,
+    currentBackground,
+    effectiveBackgroundId,
+    currentTurn.manualLocationOverride,
+  ]);
 
   // Cleanly release & unpersist any manual override that was invalidated by a genuine scene change
   useEffect(() => {
@@ -2142,7 +2326,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
   const activeToneSelection = messageToneOverrides[activeAudioMessageId] || 'auto';
   const effectiveManualToneOverride =
     activeToneSelection === 'custom'
-      ? customToneInputs[activeAudioMessageId]?.trim() || 'auto'
+      ? (customToneInputsRef.current[activeAudioMessageId] ?? customToneInputs[activeAudioMessageId])?.trim() || 'auto'
       : activeToneSelection;
 
   // Live automatic tone preview (only used to show the tone label in the selector; NEVER added to visible dialogue)
@@ -2161,6 +2345,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       previousTtsTone: activePreviousTtsTone,
       relationshipHints: activeSpeakerRelationshipHints,
       autoToneEnabled: fishAutoToneEnabled,
+      inlineVocalCuesEnabled: fishInlineVocalCuesEnabled,
     });
   }, [
     spokenTtsPreview,
@@ -2176,6 +2361,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     activePreviousTtsTone,
     activeSpeakerRelationshipHints,
     fishAutoToneEnabled,
+    fishInlineVocalCuesEnabled,
   ]);
 
   useEffect(() => {
@@ -2672,8 +2858,8 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       ? pendingSubmissionRef.current.canonicalAction
       : generationFailure?.pendingAction?.trim()
       ? normalizeCanonicalPlayerAction(generationFailure.pendingAction)
-      : playerInput.trim()
-      ? createManualPlayerAction(playerInput.trim())
+      : playerInputValueRef.current.trim()
+      ? createManualPlayerAction(playerInputValueRef.current.trim())
       : createContinueSceneAction();
     const currentCombinedDirection = getCombinedAiDirectionSnapshot();
     const preservedDirection = hasActiveAiDirection(currentCombinedDirection)
@@ -3077,7 +3263,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       if (result.status === 'duplicate_prevented') {
         pendingSubmissionRef.current = null;
         committedActionIdsRef.current.add(playerActionId);
-        setPlayerInput('');
+        clearPlayerInput();
         setGenerationFailure(null);
         setCurrentTurn((prev) => ({
           ...prev,
@@ -3164,13 +3350,13 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
         };
       }
       setCurrentSegmentIndex(0);
-      setPlayerInput('');
+      clearPlayerInput();
       setGenerationFailure(null);
       setLastFailedDiagnostics(null);
       setHistory(result.nextHistory);
 
-      // Atomically clear ONLY temporary ('This turn only') AI Direction after successful commit.
-      // Persistent ('Until disabled') state and storage are NEVER touched here.
+      // Advance/expire ONLY temporary AI Directions after successful commit (decrementing multi-turn limits).
+      // Persistent state and storage are NEVER touched here.
       if (hasActiveTemporaryAiDirection(submittedAiDirection)) {
         const resolved = resolveNextAiDirectionAfterCommit(
           getCombinedAiDirectionSnapshot(),
@@ -3178,7 +3364,11 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
         );
         temporaryAiDirectionRef.current = resolved.temporary;
         setTemporaryAiDirection(resolved.temporary);
-        clearTemporaryAiDirectionForBook(activeBookRef.current?.id);
+        if (hasActiveTemporaryAiDirection(resolved.temporary)) {
+          saveTemporaryAiDirectionForBook(activeBookRef.current?.id, resolved.temporary);
+        } else {
+          clearTemporaryAiDirectionForBook(activeBookRef.current?.id);
+        }
       }
 
       if (result.updatedStory) {
@@ -3294,6 +3484,12 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
         canonicalValue: c.canonicalValue,
         bookOverrideValue: c.detectedValue,
         reason: 'Confirmed by player during canon contradiction check',
+        provenance: 'player_manual',
+        sourceType: 'canon_review_confirmation',
+        sourceLabel: 'Confirmed by player during canon review',
+        ...(c.detectedExcerpt ? { sourceExcerpt: c.detectedExcerpt } : {}),
+        sourceClassification: 'manual_override',
+        storageKind: 'explicitly_stored',
         createdAt: Date.now(),
       }));
     }
@@ -3339,13 +3535,13 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       };
     }
     setCurrentSegmentIndex(0);
-    setPlayerInput('');
+    clearPlayerInput();
     setGenerationFailure(null);
     setLastFailedDiagnostics(null);
     setHistory(commitRes.nextHistory);
 
-    // Atomically clear ONLY temporary ('This turn only') AI Direction after canon-review commit.
-    // Persistent ('Until disabled') state and storage are NEVER touched here.
+    // Advance/expire ONLY temporary AI Directions after canon-review commit.
+    // Persistent state and storage are NEVER touched here.
     if (hasActiveTemporaryAiDirection(pendingCanonReview.submittedAiDirection)) {
       const resolved = resolveNextAiDirectionAfterCommit(
         getCombinedAiDirectionSnapshot(),
@@ -3353,7 +3549,11 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       );
       temporaryAiDirectionRef.current = resolved.temporary;
       setTemporaryAiDirection(resolved.temporary);
-      clearTemporaryAiDirectionForBook(activeBookRef.current?.id);
+      if (hasActiveTemporaryAiDirection(resolved.temporary)) {
+        saveTemporaryAiDirectionForBook(activeBookRef.current?.id, resolved.temporary);
+      } else {
+        clearTemporaryAiDirectionForBook(activeBookRef.current?.id);
+      }
     }
 
     if (commitRes.updatedStory) {
@@ -3490,7 +3690,6 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
     visualVariant?: string;
     category?: string;
   }) => {
-    autoPlaybackControllerRef.current?.stop();
     const now = Date.now();
     const allKnownBgs = [
       ...backgrounds,
@@ -3757,6 +3956,14 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       const updatedBook: BookRecord = {
         ...activeBook,
         authoritativeLocation: nextAuthLocation,
+        ...(activeBook.timeEngine
+          ? {
+              timeEngine: {
+                ...activeBook.timeEngine,
+                currentLocation: resolvedLocationLabel,
+              },
+            }
+          : {}),
         updatedAt: now,
       };
       await assetRepository.saveBook(updatedBook);
@@ -4193,7 +4400,6 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       initializingScene ||
       initializingCharacter ||
       appearanceModalChar ||
-      isLocationModalOpen ||
       isGoToLocationOpen ||
       hasExternalModalOpen
   );
@@ -4211,7 +4417,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
       apiKey: aiConfig.fishAudioApiKey,
       fishSettings: fishAudioSettings,
       messageToneOverrides,
-      customToneInputs,
+      customToneInputs: customToneInputsRef.current,
       recentHistory: activeRecentTtsHistory,
       storyMemory: activeStory?.storyMemory || null,
     };
@@ -4361,6 +4567,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
             recentHistory: opts.recentHistoryOverride ?? activeRecentTtsHistory,
             previousTtsTone: opts.isCurrentStageBeat ? activePreviousTtsTone : null,
             relationshipHints: opts.isCurrentStageBeat ? activeSpeakerRelationshipHints : [],
+            inlineVocalCuesEnabled: fishInlineVocalCuesEnabled,
             toneOverride: opts.toneOverride ?? 'auto',
           });
         }
@@ -4441,7 +4648,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
         opts.toneOverride !== undefined
           ? opts.toneOverride
           : messageToneOverrides[opts.messageId] === 'custom'
-          ? customToneInputs[opts.messageId]?.trim() || 'auto'
+          ? (customToneInputsRef.current[opts.messageId] ?? customToneInputs[opts.messageId])?.trim() || 'auto'
           : messageToneOverrides[opts.messageId] || 'auto';
 
       const result = await fishAudioService.togglePlayDialogue({
@@ -4458,6 +4665,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
         recentHistory: opts.recentHistoryOverride ?? activeRecentTtsHistory,
         previousTtsTone: opts.isCurrentStageBeat ? activePreviousTtsTone : lastPlayedTtsToneRef.current,
         relationshipHints: relHints,
+        inlineVocalCuesEnabled: fishInlineVocalCuesEnabled,
         toneOverride: overrideValue,
       });
 
@@ -4786,6 +4994,13 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
             onSelectManualAsset={handleSelectManualInteractionAsset}
             onSelectNoInteraction={handleSelectNoInteractionAsset}
             onDisableManualOverride={handleDisableManualInteractionOverride}
+            resolvedLocationLabel={sceneLocationDisplayMeta.resolvedLocationLabel}
+            locationVariantLabel={sceneLocationDisplayMeta.locationVariantLabel}
+            isManualLocationOverride={sceneLocationDisplayMeta.isManualLocationOverride}
+            isMissingLocationBackground={sceneLocationDisplayMeta.isMissingLocationBackground}
+            unmatchedDestinationName={sceneLocationDisplayMeta.unmatchedDestinationName}
+            pendingJourneyDestinationName={sceneLocationDisplayMeta.pendingJourneyDestinationName}
+            onOpenLocationModal={() => setIsLocationModalOpen(true)}
           />
 
           <button
@@ -5778,9 +5993,30 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
 
                       {diag?.promptBreakdown && (
                         <div className="p-2 rounded bg-slate-900/90 border border-slate-800 text-[10px]">
-                          <span className="text-slate-400 block font-semibold mb-1">
-                            Prompt Size Audit ({diag.promptBreakdown.totalPromptChars.toLocaleString()} total chars):
-                          </span>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <span className="text-slate-400 font-semibold">
+                              Prompt Size Audit ({diag.promptBreakdown.totalPromptChars.toLocaleString()} total chars
+                              {typeof diag.providerUsage?.promptTokens === 'number'
+                                ? ` · ${diag.providerUsage.promptTokens.toLocaleString()} prompt tok`
+                                : typeof diag.promptBreakdown.estimatedTotalPromptTokens === 'number'
+                                ? ` · ~${diag.promptBreakdown.estimatedTotalPromptTokens.toLocaleString()} est. tok`
+                                : ''}
+                              {typeof diag.providerUsage?.cachedPromptTokens === 'number' &&
+                              diag.providerUsage.cachedPromptTokens > 0
+                                ? ` · ${diag.providerUsage.cachedPromptTokens.toLocaleString()} cached`
+                                : ''}
+                              ):
+                            </span>
+                            <button
+                              type="button"
+                              data-testid="diagnostics-prompt-inspector-btn"
+                              onClick={() => setIsPromptInspectorOpen(true)}
+                              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-cyan-300 flex items-center gap-1 cursor-pointer shrink-0"
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>Prompt Inspector</span>
+                            </button>
+                          </div>
                           <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-slate-300">
                             <span>Sys: {diag.promptBreakdown.systemChars}</span>
                             <span>GameBible: {diag.promptBreakdown.gameBibleChars}</span>
@@ -5803,6 +6039,12 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                             {Boolean(diag.promptBreakdown.aiDirectionChars) && (
                               <span className="text-amber-300">
                                 Direction: {diag.promptBreakdown.aiDirectionChars}
+                                {typeof diag.promptBreakdown.aiDirectionCoreChars === 'number' ||
+                                typeof diag.promptBreakdown.aiDirectionDynamicChars === 'number'
+                                  ? ` (Core ${diag.promptBreakdown.aiDirectionCoreChars ?? 0} / Dyn ${
+                                      diag.promptBreakdown.aiDirectionDynamicChars ?? 0
+                                    })`
+                                  : ''}
                               </span>
                             )}
                           </div>
@@ -6763,7 +7005,9 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                   handleSwitchToGeminiAndContinue(
                     pendingSubmissionRef.current?.canonicalAction ||
                       generationFailure?.pendingAction ||
-                      (playerInput.trim() ? createManualPlayerAction(playerInput.trim()) : createContinueSceneAction())
+                      (playerInputValueRef.current.trim()
+                        ? createManualPlayerAction(playerInputValueRef.current.trim())
+                        : createContinueSceneAction())
                   )
                 }
                 className="px-3.5 py-1.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 disabled:opacity-50 text-slate-950 font-bold text-xs rounded-lg transition-all shadow-md flex items-center gap-1.5 cursor-pointer"
@@ -6780,7 +7024,9 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                 handleAdvanceStory(
                   pendingSubmissionRef.current?.canonicalAction ||
                     generationFailure?.pendingAction ||
-                    (playerInput.trim() ? createManualPlayerAction(playerInput.trim()) : createContinueSceneAction()),
+                    (playerInputValueRef.current.trim()
+                      ? createManualPlayerAction(playerInputValueRef.current.trim())
+                      : createContinueSceneAction()),
                   undefined,
                   {
                     streamOverride: false,
@@ -6822,7 +7068,7 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
 
             <button
               type="button"
-              onClick={() => handleSimulate('draco_hesitation')}
+              onClick={() => handleSimulate('scene_moment')}
               className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-slate-300 font-medium text-xs rounded-lg transition-all border border-slate-700 cursor-pointer shadow-sm flex items-center gap-1.5"
             >
               <Play className="w-3.5 h-3.5 text-slate-400" />
@@ -6836,7 +7082,9 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                 handleAdvanceStory(
                   pendingSubmissionRef.current?.canonicalAction ||
                     generationFailure?.pendingAction ||
-                    (playerInput.trim() ? createManualPlayerAction(playerInput.trim()) : createContinueSceneAction()),
+                    (playerInputValueRef.current.trim()
+                      ? createManualPlayerAction(playerInputValueRef.current.trim())
+                      : createContinueSceneAction()),
                   undefined,
                   {
                     streamOverride: true,
@@ -7013,14 +7261,55 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
             onInteractionRenderStatusChange={setInteractionRenderStatus}
           />
 
-          {/* Unobtrusive In-Game Clock Readout (Shared across Normal & Focus Mode; reads directly from Time Engine) */}
-          {visualSettings.showInGameClock && storyPlayClock.formattedLabel && (
-            <div
-              data-testid="in-game-clock"
-              aria-label={`In-game fictional time: ${storyPlayClock.formattedLabel}`}
-              className="absolute top-3 left-3 z-[35] pointer-events-none select-none px-2.5 py-1 rounded-lg bg-slate-950/75 backdrop-blur-sm border border-slate-700/50 text-[11px] font-mono tabular-nums font-medium tracking-wide text-slate-100 shadow-md"
-            >
-              {storyPlayClock.formattedLabel}
+          {/* Unobtrusive In-Game Clock & Subtle Upcoming Planned Event Indicator (Shared across Normal & Focus Mode) */}
+          {((visualSettings.showInGameClock && storyPlayClock.formattedLabel) ||
+            nextUpcomingPlannedEvent) && (
+            <div className="absolute top-3 left-3 z-[35] pointer-events-none flex flex-col items-start gap-1.5 max-w-[min(22rem,70vw)]">
+              {visualSettings.showInGameClock && storyPlayClock.formattedLabel && (
+                <div
+                  data-testid="in-game-clock"
+                  aria-label={`In-game fictional time: ${storyPlayClock.formattedLabel}`}
+                  className="select-none px-2.5 py-1 rounded-lg bg-slate-950/75 backdrop-blur-sm border border-slate-700/50 text-[11px] font-mono tabular-nums font-medium tracking-wide text-slate-100 shadow-md"
+                >
+                  {storyPlayClock.formattedLabel}
+                </div>
+              )}
+
+              {nextUpcomingPlannedEvent && (
+                <button
+                  type="button"
+                  data-testid="story-play-upcoming-event"
+                  onClick={() => {
+                    if (isFocusMode && onExitFocusMode) {
+                      onExitFocusMode();
+                    }
+                    onOpenPlannedEvents?.();
+                  }}
+                  title={[
+                    `Planned Event: ${nextUpcomingPlannedEvent.event.title}`,
+                    `${nextUpcomingPlannedEvent.info.weekday ? `${nextUpcomingPlannedEvent.info.weekday}, ` : ''}${nextUpcomingPlannedEvent.info.displayDate}${
+                      nextUpcomingPlannedEvent.event.startTime
+                        ? ` at ${nextUpcomingPlannedEvent.event.startTime}`
+                        : ''
+                    } (${nextUpcomingPlannedEvent.info.relativeLabel})`,
+                    nextUpcomingPlannedEvent.event.location
+                      ? `Location: ${nextUpcomingPlannedEvent.event.location}`
+                      : '',
+                    nextUpcomingPlannedEvent.event.participants?.length
+                      ? `With: ${nextUpcomingPlannedEvent.event.participants.join(', ')}`
+                      : '',
+                    'Click to open Planned Events',
+                  ]
+                    .filter(Boolean)
+                    .join('\n')}
+                  className="pointer-events-auto inline-flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-lg bg-slate-950/70 hover:bg-slate-900/90 backdrop-blur-sm border border-amber-500/30 hover:border-amber-400/60 text-[11px] font-medium text-slate-200 hover:text-amber-200 shadow-md transition-colors cursor-pointer"
+                >
+                  <Calendar className="w-3 h-3 text-amber-400 shrink-0" />
+                  <span className="truncate">
+                    {formatCompactUpcomingIndicator(nextUpcomingPlannedEvent)}
+                  </span>
+                </button>
+              )}
             </div>
           )}
 
@@ -7044,6 +7333,13 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                 onSelectManualAsset={handleSelectManualInteractionAsset}
                 onSelectNoInteraction={handleSelectNoInteractionAsset}
                 onDisableManualOverride={handleDisableManualInteractionOverride}
+                resolvedLocationLabel={sceneLocationDisplayMeta.resolvedLocationLabel}
+                locationVariantLabel={sceneLocationDisplayMeta.locationVariantLabel}
+                isManualLocationOverride={sceneLocationDisplayMeta.isManualLocationOverride}
+                isMissingLocationBackground={sceneLocationDisplayMeta.isMissingLocationBackground}
+                unmatchedDestinationName={sceneLocationDisplayMeta.unmatchedDestinationName}
+                pendingJourneyDestinationName={sceneLocationDisplayMeta.pendingJourneyDestinationName}
+                onOpenLocationModal={() => setIsLocationModalOpen(true)}
               />
             </div>
           )}
@@ -7464,35 +7760,21 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                     </select>
 
                     {activeToneSelection === 'custom' && (
-                      <input
-                        type="text"
-                        value={customToneInputs[activeAudioMessageId] || ''}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setCustomToneInputs((prev) => ({
-                            ...prev,
-                            [activeAudioMessageId]: val,
-                          }));
+                      <CustomTtsToneInput
+                        messageId={activeAudioMessageId}
+                        initialValue={customToneInputs[activeAudioMessageId] || ''}
+                        onSyncRef={handleSyncCustomToneRef}
+                        onCommit={handleCommitCustomTone}
+                        onSubmitEnter={(toneOverride) => {
+                          handleToggleDialogueAudio({
+                            messageId: activeAudioMessageId,
+                            speaker: effectiveSpeaker,
+                            dialogueText: effectiveDialogue,
+                            narrationText: effectiveNarration,
+                            toneOverride,
+                            isCurrentStageBeat: true,
+                          });
                         }}
-                        onKeyDown={(e) => {
-                          e.stopPropagation();
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            handleToggleDialogueAudio({
-                              messageId: activeAudioMessageId,
-                              speaker: effectiveSpeaker,
-                              dialogueText: effectiveDialogue,
-                              narrationText: effectiveNarration,
-                              toneOverride: customToneInputs[activeAudioMessageId]?.trim() || 'auto',
-                              isCurrentStageBeat: true,
-                            });
-                          }
-                        }}
-                        placeholder="e.g. coldly amused"
-                        aria-label="Custom TTS tone direction"
-                        className="h-6 w-28 sm:w-36 px-2 rounded border border-slate-700 bg-slate-950 text-[11px] text-amber-200 placeholder:text-slate-500 focus:outline-none focus:border-amber-400 shrink-0"
                       />
                     )}
                   </div>
@@ -7704,84 +7986,19 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
               : 'p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2'
           }
         >
-          <div
-            className={
-              isFocusMode
-                ? 'flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5'
-                : 'flex flex-col sm:flex-row items-stretch sm:items-center gap-3'
+          <PlayerActionInputBar
+            ref={playerActionBarRef}
+            isFocusMode={isFocusMode}
+            isGenerating={isGenerating}
+            isNarrativeStage={isNarrativeStage}
+            isNarrativeFadingOut={isNarrativeFadingOut}
+            isDictationListening={dictationSnapshot.state === 'listening'}
+            onInterruptDictationIfActive={interruptDictationIfActive}
+            onSyncValueRef={syncPlayerInputRef}
+            onSubmitAction={(trimmedText) =>
+              handleAdvanceStory(createManualPlayerAction(trimmedText))
             }
-          >
-            <div
-              className={`flex-1 flex items-center gap-1.5 px-2 bg-slate-950 border rounded-xl transition-colors ${
-                dictationSnapshot.state === 'listening'
-                  ? 'border-red-400/75 ring-1 ring-red-500/20'
-                  : 'border-slate-700 focus-within:border-amber-400'
-              }`}
-            >
-              <input
-                ref={playerInputRef}
-                type="text"
-                data-testid="player-dialogue-input"
-                value={playerInput}
-                disabled={isGenerating || isNarrativeStage || isNarrativeFadingOut}
-                tabIndex={isNarrativeStage || isNarrativeFadingOut ? -1 : undefined}
-                onChange={(e) => {
-                  // If the user manually edits the textbox while recording, stop the live mic cleanly
-                  // so a late speech result never overwrites manual edits.
-                  if (dictationControllerRef.current?.isActivelyDictating()) {
-                    dictationControllerRef.current.interruptSafely();
-                  }
-                  const nextVal = e.target.value;
-                  playerInputValueRef.current = nextVal;
-                  playerInputSelectionRef.current = {
-                    start: e.target.selectionStart ?? nextVal.length,
-                    end: e.target.selectionEnd ?? nextVal.length,
-                  };
-                  setPlayerInput(nextVal);
-                }}
-                onSelect={(e) => {
-                  const el = e.currentTarget;
-                  playerInputSelectionRef.current = {
-                    start: el.selectionStart ?? el.value.length,
-                    end: el.selectionEnd ?? el.value.length,
-                  };
-                }}
-                onClick={(e) => {
-                  const el = e.currentTarget;
-                  playerInputSelectionRef.current = {
-                    start: el.selectionStart ?? el.value.length,
-                    end: el.selectionEnd ?? el.value.length,
-                  };
-                }}
-                onKeyUp={(e) => {
-                  const el = e.currentTarget;
-                  playerInputSelectionRef.current = {
-                    start: el.selectionStart ?? el.value.length,
-                    end: el.selectionEnd ?? el.value.length,
-                  };
-                }}
-                onKeyDown={(e) => {
-                  if (
-                    e.key === 'Enter' &&
-                    playerInput.trim() &&
-                    !isGenerating &&
-                    !isNarrativeStage &&
-                    !isNarrativeFadingOut
-                  ) {
-                    handleAdvanceStory(createManualPlayerAction(playerInput.trim()));
-                  }
-                }}
-                placeholder={
-                  isGenerating
-                    ? 'Advancing scene... controls will unlock as soon as the response finishes.'
-                    : isNarrativeStage
-                    ? 'Click anywhere on the scene to dismiss narration first...'
-                    : dictationSnapshot.state === 'listening'
-                    ? 'Listening... speak naturally; review and edit before submitting.'
-                    : "Type or dictate your action or dialogue (e.g., 'I pull up a chair and sit quietly with him')..."
-                }
-                className="flex-1 min-w-0 px-2 py-2.5 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-60"
-              />
+            voiceDictationSlot={
               <VoiceDictationControl
                 snapshot={dictationSnapshot}
                 disabled={isGenerating || isNarrativeStage || isNarrativeFadingOut}
@@ -7795,56 +8012,45 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
                 onChangePreferLocal={handleChangeDictationPreferLocal}
                 onDismissMessage={handleDismissDictationMessage}
               />
-            </div>
-            <AiDirectionSelector
-              persistent={persistentAiDirection}
-              temporary={temporaryAiDirection}
-              onChangePersistent={handlePersistentAiDirectionChange}
-              onChangeTemporary={handleTemporaryAiDirectionChange}
-              disabled={isGenerating || isNarrativeStage || isNarrativeFadingOut}
-              tabIndex={isNarrativeStage || isNarrativeFadingOut ? -1 : undefined}
-              isFocusMode={isFocusMode}
-            />
-            <button
-              type="button"
-              data-testid="go-to-location-button"
-              tabIndex={isNarrativeStage || isNarrativeFadingOut ? -1 : undefined}
-              onClick={() => {
-                if (!isGenerating && !isNarrativeStage && !isNarrativeFadingOut) {
-                  setIsGoToLocationOpen(true);
-                }
-              }}
-              disabled={isGenerating || isNarrativeStage || isNarrativeFadingOut}
-              title="Choose a destination from saved scenes, recent places, or a custom location"
-              className={`w-full sm:w-auto px-3 py-2.5 rounded-xl border text-xs font-medium transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0 ${
-                isGoToLocationOpen
-                  ? 'bg-slate-800 border-amber-400/60 text-amber-200'
-                  : 'bg-slate-950 border-slate-700 text-slate-200 hover:border-amber-500/50 hover:text-amber-200'
-              }`}
-            >
-              <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>Go to location</span>
-            </button>
-            <button
-              type="button"
-              tabIndex={isNarrativeStage || isNarrativeFadingOut ? -1 : undefined}
-              onClick={() => {
-                if (
-                  playerInput.trim() &&
-                  !isGenerating &&
-                  !isNarrativeStage &&
-                  !isNarrativeFadingOut
-                ) {
-                  handleAdvanceStory(createManualPlayerAction(playerInput.trim()));
-                }
-              }}
-              disabled={!playerInput.trim() || isGenerating || isNarrativeStage || isNarrativeFadingOut}
-              className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl transition-all flex items-center justify-center gap-2 shadow-md cursor-pointer shrink-0 whitespace-nowrap"
-            >
-              <Send className="w-4 h-4 shrink-0" />
-              <span>Take Action</span>
-            </button>
-          </div>
+            }
+            middleControlsSlot={
+              <>
+                <AiDirectionSelector
+                  persistent={persistentAiDirection}
+                  temporary={temporaryAiDirection}
+                  onChangePersistent={handlePersistentAiDirectionChange}
+                  onChangeTemporary={handleTemporaryAiDirectionChange}
+                  characters={characters}
+                  liveReport={liveAiDirectionReport}
+                  onOpenPromptInspector={() => setIsPromptInspectorOpen(true)}
+                  onOpenStateChange={setIsAiDirectionDrawerOpen}
+                  disabled={isGenerating || isNarrativeStage || isNarrativeFadingOut}
+                  tabIndex={isNarrativeStage || isNarrativeFadingOut ? -1 : undefined}
+                  isFocusMode={isFocusMode}
+                />
+                <button
+                  type="button"
+                  data-testid="go-to-location-button"
+                  tabIndex={isNarrativeStage || isNarrativeFadingOut ? -1 : undefined}
+                  onClick={() => {
+                    if (!isGenerating && !isNarrativeStage && !isNarrativeFadingOut) {
+                      setIsGoToLocationOpen(true);
+                    }
+                  }}
+                  disabled={isGenerating || isNarrativeStage || isNarrativeFadingOut}
+                  title="Choose a destination from saved scenes, recent places, or a custom location"
+                  className={`w-full sm:w-auto px-3 py-2.5 rounded-xl border text-xs font-medium transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                    isGoToLocationOpen
+                      ? 'bg-slate-800 border-amber-400/60 text-amber-200'
+                      : 'bg-slate-950 border-slate-700 text-slate-200 hover:border-amber-500/50 hover:text-amber-200'
+                  }`}
+                >
+                  <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Go to location</span>
+                </button>
+              </>
+            }
+          />
 
           <VoiceDictationStatusStrip
             snapshot={dictationSnapshot}
@@ -8544,6 +8750,27 @@ export const StoryEngine: React.FC<StoryEngineProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {isPromptInspectorOpen && liveAiDirectionReport && (
+        <PromptInspectorModal
+          isOpen={isPromptInspectorOpen}
+          onClose={() => setIsPromptInspectorOpen(false)}
+          activeProvider={aiConfig.provider === 'deepseek' ? 'deepseek' : 'gemini'}
+          activeModel={
+            aiConfig.provider === 'deepseek'
+              ? aiConfig.deepseekModel || 'deepseek-chat'
+              : aiConfig.geminiModel || 'gemini-2.5-flash'
+          }
+          liveReport={liveAiDirectionReport}
+          liveCanonFactsReport={liveCanonFactsReport}
+          lastDiagnostics={
+            currentTurn.diagnostics ||
+            lastFailedDiagnostics ||
+            activeStory?.lastAiRequestDiagnostics ||
+            null
+          }
+        />
       )}
     </div>
   );

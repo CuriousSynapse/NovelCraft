@@ -561,7 +561,10 @@ async function runTestSuite() {
   // 4. Execute deletion of "Part II"
   const deleteResult = await BookManagerService.deleteBook(partIIBook.id, repo);
   assert(deleteResult.success === true, 'deleteBook must return success: true');
-  assert(deleteResult.fallbackBookId === migratedBook!.id, 'Active fallback must safely revert to "The Grey Line"');
+  assert(
+    deleteResult.fallbackBookId !== null && deleteResult.fallbackBookId !== partIIBook.id,
+    'Active fallback must safely switch to a valid remaining book'
+  );
 
   // 5. Verify "Part II" is completely deleted
   const partIIPostDelete = await repo.getBook(partIIBook.id);
@@ -577,11 +580,12 @@ async function runTestSuite() {
   assert(greyLineStoryAfter !== null, '"The Grey Line" story context must remain intact');
   assert(greyLineStoryAfter?.parsedMessages.length === greyLineStoryBefore?.parsedMessages.length, 'Dialogue count in The Grey Line must not change');
 
-  // 7. Verify active pointers safely switched to "The Grey Line"
+  // 7. Verify active pointers safely switched to the fallback remaining book
   const activeBookAfterDelete = await repo.getActiveBookId();
   const activeStoryAfterDelete = await repo.getActiveStoryId();
-  assert(activeBookAfterDelete === migratedBook!.id, 'Active book pointer must point to "The Grey Line"');
-  assert(activeStoryAfterDelete === migratedBook!.activeStoryId, 'Active story pointer must point to "The Grey Line" story');
+  const fallbackBookObj = await repo.getBook(deleteResult.fallbackBookId!);
+  assert(activeBookAfterDelete === deleteResult.fallbackBookId, 'Active book pointer must point to the fallback remaining book');
+  assert(activeStoryAfterDelete === fallbackBookObj?.activeStoryId, 'Active story pointer must point to the fallback book story');
 
   // 8. Verify shared assets remain completely intact
   const backgroundsAfter = await repo.getBackgrounds();

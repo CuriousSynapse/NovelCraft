@@ -29,7 +29,7 @@ interface StoryBibleModalProps {
   onClose: () => void;
 }
 
-export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
+export const StoryBibleModal: React.FC<StoryBibleModalProps> = React.memo(({
   story,
   activeBook,
   onUpdateStory,
@@ -90,7 +90,12 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
     setSavedSuccess(null);
 
     try {
-      const bookId = activeBook?.id || 'book_the_grey_line';
+      const bookId = activeBook?.id;
+      if (!bookId) {
+        setErrorMessage('Please select or create a book before integrating a Story Bible.');
+        setIsIntegrating(false);
+        return;
+      }
       const result = await SourceManagerService.integrateStoryBibleIntoBook({
         bookId,
         fileName: uploadFile.name,
@@ -584,4 +589,4 @@ export const StoryBibleModal: React.FC<StoryBibleModalProps> = ({
       </div>
     </div>
   );
-};
+});

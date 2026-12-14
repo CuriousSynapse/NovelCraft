@@ -1,6 +1,6 @@
 {
   "name": "NovelCraft - Visual Novel Studio & Engine",
-  "description": "Visual novel engine with custom artwork asset management, character sprite expression studio, scene staging, and AI story orchestration.",
+  "description": "Import a book you love or wrote yourself, or create an original fictional world. Build your own character and step directly into the story interactively.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

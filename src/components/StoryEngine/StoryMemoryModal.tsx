@@ -102,7 +102,7 @@ const AGREEMENT_STATUS_STYLES: Record<MemoryAgreementStatus, string> = {
   rejected: 'bg-slate-700/40 text-slate-400 border-slate-600/50',
 };
 
-export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
+export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = React.memo(({
   story,
   activeBook,
   characters = [],
@@ -1087,7 +1087,7 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
                       type="text"
                       value={agParticipants}
                       onChange={(e) => setAgParticipants(e.target.value)}
-                      placeholder="Participants (comma-separated, e.g. Fiona, Blaise Zabini)"
+                      placeholder="Participants (comma-separated, e.g. Lyra, Julian)"
                       className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100"
                     />
                     <select
@@ -1297,7 +1297,7 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
                       type="text"
                       value={newKnowledgeCharName}
                       onChange={(e) => setNewKnowledgeCharName(e.target.value)}
-                      placeholder="Character name (e.g. Blaise Zabini)"
+                      placeholder="Character name (e.g. Julian Vance)"
                       className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100"
                     />
                   )}
@@ -1903,14 +1903,14 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
                       type="text"
                       value={relCharA}
                       onChange={(e) => setRelCharA(e.target.value)}
-                      placeholder="Character 1 (e.g. Fiona)"
+                      placeholder="Character 1 (e.g. Lyra)"
                       className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100"
                     />
                     <input
                       type="text"
                       value={relCharB}
                       onChange={(e) => setRelCharB(e.target.value)}
-                      placeholder="Character 2 (e.g. Blaise Zabini)"
+                      placeholder="Character 2 (e.g. Julian)"
                       className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-100"
                     />
                     <select
@@ -2090,4 +2090,4 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = ({
       </div>
     </div>
   );
-};
+});

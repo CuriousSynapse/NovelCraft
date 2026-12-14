@@ -44,6 +44,11 @@ import {
   shouldIgnoreLegacyStaleOutfit,
 } from './characterOutfitService';
 import {
+  classifyLocationIndoorOutdoor,
+  resolveBookSeason,
+  resolveSeasonalOutfitAndOuterwear,
+} from './seasonalOutfitService';
+import {
   filterInteractionsForBook,
   isProtagonistParticipantRef,
 } from './interactionAssetService';
@@ -614,6 +619,27 @@ export function directStoryPlayStage(
     weekday: activeBook?.timeEngine?.currentWeekday,
   });
 
+  const liveBookSeason = resolveBookSeason({
+    book: activeBook,
+    story: activeStory,
+  }).season;
+  const liveStageBgId =
+    effectiveBeatSceneState?.locationId ||
+    activeSegment?.backgroundId ||
+    turn.backgroundId;
+  const liveLocationEnv = classifyLocationIndoorOutdoor({
+    sceneEnvironment: authoritativeScene?.environment,
+    locationName:
+      effectiveBeatSceneState?.locationName ||
+      activeSegment?.locationName ||
+      turn.locationName,
+    locationDescription:
+      effectiveBeatSceneState?.locationDescription ||
+      activeSegment?.locationDescription ||
+      turn.locationDescription,
+    backgroundId: liveStageBgId,
+  }).environment;
+
   const resolveEffectiveOutfitForChar = (
     charAsset: CharacterAsset | null | undefined,
     placementOutfitId: string | undefined,
@@ -627,6 +653,24 @@ export function directStoryPlayStage(
           getCanonicalStagingKey(d.characterId, d.characterName, allCharacters) === charCanonKey
       );
       if (decision) {
+        // If the turn decision was seasonal or default and the book's fictional date/season
+        // has since changed, re-resolve dynamically for the new season!
+        if (
+          (decision.source === 'seasonal' || decision.source === 'default') &&
+          liveBookSeason !== (decision.season ?? null)
+        ) {
+          const liveSeasonal = resolveSeasonalOutfitAndOuterwear({
+            character: charAsset,
+            activeBook,
+            allBooks,
+            season: liveBookSeason,
+            locationEnvironment: liveLocationEnv,
+          });
+          return {
+            placementOutfitId: liveSeasonal.effectiveOutfitId,
+            evalOutfitId: liveSeasonal.effectiveOutfitId ?? DEFAULT_OUTFIT_SENTINEL,
+          };
+        }
         return {
           placementOutfitId: decision.resolvedOutfitId,
           evalOutfitId: decision.resolvedOutfitId ?? DEFAULT_OUTFIT_SENTINEL,
@@ -639,9 +683,16 @@ export function directStoryPlayStage(
       !chosen &&
       shouldIgnoreLegacyStaleOutfit(charAsset, activeBook, turnSceneOutfitSignals, allBooks)
     ) {
+      const liveSeasonal = resolveSeasonalOutfitAndOuterwear({
+        character: charAsset,
+        activeBook,
+        allBooks,
+        season: liveBookSeason,
+        locationEnvironment: liveLocationEnv,
+      });
       return {
-        placementOutfitId: undefined,
-        evalOutfitId: DEFAULT_OUTFIT_SENTINEL,
+        placementOutfitId: liveSeasonal.effectiveOutfitId,
+        evalOutfitId: liveSeasonal.effectiveOutfitId ?? DEFAULT_OUTFIT_SENTINEL,
       };
     }
     if (
@@ -651,9 +702,16 @@ export function directStoryPlayStage(
       activeBook?.characterAgeStates?.[charAsset.id]?.activeOutfitId === chosen &&
       shouldIgnoreLegacyStaleOutfit(charAsset, activeBook, turnSceneOutfitSignals, allBooks)
     ) {
+      const liveSeasonal = resolveSeasonalOutfitAndOuterwear({
+        character: charAsset,
+        activeBook,
+        allBooks,
+        season: liveBookSeason,
+        locationEnvironment: liveLocationEnv,
+      });
       return {
-        placementOutfitId: undefined,
-        evalOutfitId: DEFAULT_OUTFIT_SENTINEL,
+        placementOutfitId: liveSeasonal.effectiveOutfitId,
+        evalOutfitId: liveSeasonal.effectiveOutfitId ?? DEFAULT_OUTFIT_SENTINEL,
       };
     }
     return {

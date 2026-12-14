@@ -63,14 +63,13 @@ export interface ResolvedPlayerIdentity {
     | 'none';
 }
 
-export const SAMPLE_CHARACTER_TEMPLATE_TXT = `Name: Lyra Blackwood
-Hogwarts House: Slytherin
-Blood Status / Background: Pure-blood (Estranged branch of an ancient wizarding family)
-Wand: 11½ inches, Black Walnut wood, Dragon Heartstring core, slightly yielding flexibility
-Patronus: Silver Fox
+export const SAMPLE_CHARACTER_TEMPLATE_TXT = `Name: Lyra Vance
+Role / Affiliation: Junior Archivist (Guild of Cartographers)
+Background: Raised in a quiet coastal town away from capital politics, trained in navigation and manuscript restoration.
+Signature Gear / Skills: Brass astrolabe, shorthand cipher notes, keen eye for detail and hidden passages
 Personality Traits: Quietly observant, dry wit, guarded around strangers, fiercely loyal to chosen allies
-Appearance: Wavy dark auburn hair, sharp slate-grey eyes, neat Hogwarts robes with subtle silver trim
-Relationships / Backstory: Raised in a quiet coastal manor away from wizarding society politics. Arriving at Hogwarts determined to forge an independent reputation rather than inherit her family's expectations. Maintains a cautious rivalry with Draco Malfoy and respects Hermione Granger's sharp intellect.
+Appearance: Wavy dark auburn hair, sharp slate-grey eyes, weathered navy traveling coat with brass clasps
+Relationships / Backstory: Arrived in the capital determined to earn an independent reputation rather than inherit her family's expectations. Maintains a cautious rivalry with the senior guild apprentice and values honest counsel above flattery.
 `;
 
 export interface StorageLike {

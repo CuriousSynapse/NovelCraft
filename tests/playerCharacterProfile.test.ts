@@ -38,10 +38,9 @@ async function runTests() {
   // 1. Sample template contains all recommended Harry Potter sections
   const requiredHeadings = [
     'Name:',
-    'Hogwarts House:',
-    'Blood Status / Background:',
-    'Wand:',
-    'Patronus:',
+    'Role / Affiliation:',
+    'Background:',
+    'Signature Gear / Skills:',
     'Personality Traits:',
     'Appearance:',
     'Relationships / Backstory:',
@@ -101,8 +100,8 @@ async function runTests() {
 
   const parsedAttrs = extractStructuredAttributesFromText(SAMPLE_CHARACTER_TEMPLATE_TXT);
   assert(
-    parsedAttrs['Hogwarts House'] === 'Slytherin' &&
-      parsedAttrs['Patronus'] === 'Silver Fox',
+    parsedAttrs['Name'] === 'Lyra Vance' &&
+      parsedAttrs['Role / Affiliation'] === 'Junior Archivist (Guild of Cartographers)',
     'Structured attributes extraction should capture labeled fields'
   );
   console.log('✓ Character name and attribute extraction verified');

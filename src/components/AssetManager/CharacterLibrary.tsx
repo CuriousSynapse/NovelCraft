@@ -9,6 +9,7 @@ import {
   ImportedStoryRecord,
   AgeProgressionPolicy,
   OutfitCategory,
+  StorySeason,
 } from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
 import { resolveCharacterAsset, normalizeAssetSlug } from '../../services/assetMatcher';
@@ -38,6 +39,7 @@ import {
   setDefaultOutfitForCharacterAppearance,
   updateBookCharacterAgePolicy,
   updateCharacterOutfitMetadata,
+  updateCharacterSeasonalOutfitConfig,
 } from '../../services/characterAgeService';
 import {
   getCharacterOutfitCatalog,
@@ -46,6 +48,11 @@ import {
   OUTFIT_CATEGORY_LABELS,
   shouldIgnoreLegacyStaleOutfit,
 } from '../../services/characterOutfitService';
+import {
+  getEffectiveSeasonalOutfitConfig,
+  SEASON_LABELS,
+  STORY_SEASONS,
+} from '../../services/seasonalOutfitService';
 import {
   auditCharacterAssetReferences,
   CHARACTER_CATEGORY_OPTIONS,
@@ -238,6 +245,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
     outfitName?: string;
     outfitCategory?: OutfitCategory;
     outfitContextTags?: string[];
+    outfitSeasons?: StorySeason[];
   } | null>(null);
   const [previewOutfitId, setPreviewOutfitId] = useState<string>('');
   const [editingOutfit, setEditingOutfit] = useState<{
@@ -247,6 +255,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
     name: string;
     category: OutfitCategory;
     contextTagsText: string;
+    seasons: StorySeason[];
     description: string;
   } | null>(null);
   const [quickAgeInput, setQuickAgeInput] = useState<string>('');
@@ -476,11 +485,23 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
       };
 
       for (const char of characters) {
+        if (char.seasonalOutfitConfig?.winterOuterwear?.jacket?.blobId) {
+          await resolveBlob(char.seasonalOutfitConfig.winterOuterwear.jacket.blobId);
+        }
+        if (char.seasonalOutfitConfig?.winterOuterwear?.scarf?.blobId) {
+          await resolveBlob(char.seasonalOutfitConfig.winterOuterwear.scarf.blobId);
+        }
         for (const [exprKey, expr] of Object.entries(char.expressions || {})) {
           const url = await resolveBlob(expr.blobId);
           if (url) urls[`${char.id}_${exprKey}`] = url;
         }
         for (const [ageKey, entry] of Object.entries(char.ageAppearances || {})) {
+          if (entry.seasonalOutfitConfig?.winterOuterwear?.jacket?.blobId) {
+            await resolveBlob(entry.seasonalOutfitConfig.winterOuterwear.jacket.blobId);
+          }
+          if (entry.seasonalOutfitConfig?.winterOuterwear?.scarf?.blobId) {
+            await resolveBlob(entry.seasonalOutfitConfig.winterOuterwear.scarf.blobId);
+          }
           for (const [exprKey, expr] of Object.entries(entry.expressions || {})) {
             const url = await resolveBlob(expr.blobId);
             if (url) urls[`${char.id}_age_${ageKey}_${exprKey}`] = url;
@@ -492,6 +513,12 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
             }
           }
           for (const variant of getAppearanceVariantsForAge(entry)) {
+            if (variant.seasonalOutfitConfig?.winterOuterwear?.jacket?.blobId) {
+              await resolveBlob(variant.seasonalOutfitConfig.winterOuterwear.jacket.blobId);
+            }
+            if (variant.seasonalOutfitConfig?.winterOuterwear?.scarf?.blobId) {
+              await resolveBlob(variant.seasonalOutfitConfig.winterOuterwear.scarf.blobId);
+            }
             for (const [exprKey, expr] of Object.entries(variant.expressions || {})) {
               const url = await resolveBlob(expr.blobId);
               if (url) urls[`${char.id}_age_${ageKey}_var_${variant.id}_${exprKey}`] = url;
@@ -1183,10 +1210,71 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
       description: editingOutfit.description,
       category: editingOutfit.category,
       contextTags: parsedTags,
+      seasons: editingOutfit.seasons,
     });
     setEditingOutfit(null);
     await onRefresh();
     setStatusMessage(`Updated outfit "${editingOutfit.name}".`);
+  };
+
+  const handleAssignSeasonOutfit = async (
+    season: StorySeason,
+    outfitId: string,
+    age?: number,
+    variantId?: string
+  ) => {
+    if (!activeChar) return;
+    await updateCharacterSeasonalOutfitConfig(activeChar.id, {
+      age,
+      variantId,
+      seasonOutfitUpdates: {
+        [season]: outfitId || null,
+      },
+    });
+    await onRefresh();
+    setStatusMessage(
+      outfitId
+        ? `Assigned ${SEASON_LABELS[season]} outfit for ${activeChar.name}.`
+        : `Cleared ${SEASON_LABELS[season]} outfit for ${activeChar.name} (falls back to Default Outfit).`
+    );
+  };
+
+  const handleUploadWinterOuterwear = async (
+    slot: 'jacket' | 'scarf',
+    files: FileList | null,
+    age?: number,
+    variantId?: string
+  ) => {
+    if (!activeChar || !files || files.length === 0) return;
+    const file = files[0];
+    await updateCharacterSeasonalOutfitConfig(activeChar.id, {
+      age,
+      variantId,
+      ...(slot === 'jacket'
+        ? { winterJacketBlob: file, winterJacketLabel: 'Winter Jacket' }
+        : { winterScarfBlob: file, winterScarfLabel: 'Winter Scarf' }),
+    });
+    await onRefresh();
+    setStatusMessage(
+      `Uploaded Winter ${slot === 'jacket' ? 'Jacket / Coat' : 'Scarf'} overlay for ${activeChar.name}.`
+    );
+  };
+
+  const handleRemoveWinterOuterwear = async (
+    slot: 'jacket' | 'scarf',
+    age?: number,
+    variantId?: string
+  ) => {
+    if (!activeChar) return;
+    await updateCharacterSeasonalOutfitConfig(activeChar.id, {
+      age,
+      variantId,
+      ...(slot === 'jacket' ? { winterJacketBlob: null } : { winterScarfBlob: null }),
+    });
+    await onRefresh();
+    setStatusMessage(
+      `Removed Winter ${slot === 'jacket' ? 'Jacket / Coat' : 'Scarf'} overlay for ${activeChar.name}.`
+    );
   };
 
   const handleDeleteOutfit = async (
@@ -2780,155 +2868,504 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                                             className="px-2 py-1 bg-slate-900 border border-slate-700 rounded text-[11px] text-slate-100"
                                           />
                                         </div>
-                                        <div className="flex items-center justify-end gap-2">
-                                          <button
-                                            type="button"
-                                            onClick={() => setEditingOutfit(null)}
-                                            className="px-2 py-1 text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
-                                          >
-                                            Cancel
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={handleSaveOutfitMetadata}
-                                            className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-[11px] font-medium cursor-pointer"
-                                          >
-                                            Save
-                                          </button>
-                                        </div>
-                                      </div>
-                                    ) : (
-                                      <>
-                                        <div className="flex items-start justify-between gap-2">
-                                          <div className="min-w-0">
-                                            <div className="flex items-center gap-2 flex-wrap">
-                                              <span className="font-semibold text-indigo-200 truncate">
-                                                {outfit.name}
-                                              </span>
-                                              {isOutfitDefault && (
-                                                <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
-                                                  · Default
-                                                </span>
-                                              )}
-                                              {isOutfitWornInBook && (
-                                                <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                                                  · Wearing in Book
-                                                </span>
-                                              )}
-                                            </div>
-                                            <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
-                                              {OUTFIT_CATEGORY_LABELS[inferred.category]} ·{' '}
-                                              {Object.keys(outfit.expressions || {}).length} expr
-                                              {inferred.contextTags.length > 0
-                                                ? ` · ${inferred.contextTags.join(', ')}`
-                                                : ''}
-                                            </p>
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="text-[10px] text-slate-400">Seasons:</span>
+                                            {STORY_SEASONS.map((season) => {
+                                              const active = editingOutfit.seasons.includes(season);
+                                              return (
+                                                <button
+                                                  key={season}
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setEditingOutfit({
+                                                      ...editingOutfit,
+                                                      seasons: active
+                                                        ? editingOutfit.seasons.filter((s) => s !== season)
+                                                        : [...editingOutfit.seasons, season],
+                                                    })
+                                                  }
+                                                  className={`px-1.5 py-0.5 rounded text-[10px] border cursor-pointer ${
+                                                    active
+                                                      ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                                                      : 'bg-slate-900 border-slate-700 text-slate-400'
+                                                  }`}
+                                                >
+                                                  {SEASON_LABELS[season]}
+                                                </button>
+                                              );
+                                            })}
                                           </div>
-                                          <div className="flex items-center gap-1 shrink-0">
+                                          <div className="flex items-center justify-end gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={() => setEditingOutfit(null)}
+                                              className="px-2 py-1 text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                                            >
+                                              Cancel
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={handleSaveOutfitMetadata}
+                                              className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-[11px] font-medium cursor-pointer"
+                                            >
+                                              Save
+                                            </button>
+                                          </div>
+                                        </div>
+                                      ) : (
+                                        <>
+                                          <div className="flex items-start justify-between gap-2">
+                                            <div className="min-w-0">
+                                              <div className="flex items-center gap-2 flex-wrap">
+                                                <span className="font-semibold text-indigo-200 truncate">
+                                                  {outfit.name}
+                                                </span>
+                                                {isOutfitDefault && (
+                                                  <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                                                    · Default
+                                                  </span>
+                                                )}
+                                                {isOutfitWornInBook && (
+                                                  <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                                                    · Wearing in Book
+                                                  </span>
+                                                )}
+                                                {outfit.seasons && outfit.seasons.length > 0 && (
+                                                  <span className="text-[10px] font-medium text-sky-300">
+                                                    · {outfit.seasons.map((s) => SEASON_LABELS[s]).join(', ')}
+                                                  </span>
+                                                )}
+                                              </div>
+                                              <p className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                                                {OUTFIT_CATEGORY_LABELS[inferred.category]} ·{' '}
+                                                {Object.keys(outfit.expressions || {}).length} expr
+                                                {inferred.contextTags.length > 0
+                                                  ? ` · ${inferred.contextTags.join(', ')}`
+                                                  : ''}
+                                              </p>
+                                            </div>
+                                            <div className="flex items-center gap-1 shrink-0">
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setEditingOutfit({
+                                                    age: activeAgeEntry.age,
+                                                    variantId: activeVariant?.id,
+                                                    outfitId: outfit.id,
+                                                    name: outfit.name,
+                                                    category: outfit.category || inferred.category,
+                                                    contextTagsText: (
+                                                      outfit.contextTags || inferred.contextTags
+                                                    ).join(', '),
+                                                    seasons: outfit.seasons || [],
+                                                    description: outfit.description || '',
+                                                  })
+                                                }
+                                                className="p-1 text-slate-400 hover:text-indigo-300 rounded hover:bg-slate-800 cursor-pointer"
+                                                title="Edit outfit category, seasons & context tags"
+                                                aria-label={`Edit ${outfit.name}`}
+                                              >
+                                                <Edit3 className="w-3 h-3" />
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  handleDeleteOutfit(
+                                                    activeAgeEntry.age,
+                                                    activeVariant?.id,
+                                                    outfit.id,
+                                                    outfit.name
+                                                  )
+                                                }
+                                                className="p-1 text-slate-400 hover:text-red-400 rounded hover:bg-red-950/30 cursor-pointer"
+                                                title="Delete outfit"
+                                                aria-label={`Delete ${outfit.name}`}
+                                              >
+                                                <Trash2 className="w-3 h-3" />
+                                              </button>
+                                            </div>
+                                          </div>
+
+                                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px]">
+                                            {!isOutfitDefault && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  handleSetDefaultOutfit(
+                                                    activeAgeEntry.age,
+                                                    activeVariant?.id,
+                                                    outfit.id
+                                                  )
+                                                }
+                                                className="text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                                              >
+                                                Set Default
+                                              </button>
+                                            )}
+                                            {activeBook && activeVariant && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  handleSelectAppearanceForActiveBook(
+                                                    activeAgeEntry.age,
+                                                    activeVariant.id,
+                                                    isOutfitWornInBook ? '' : outfit.id
+                                                  )
+                                                }
+                                                className="text-emerald-300 hover:text-emerald-200 underline cursor-pointer"
+                                              >
+                                                {isOutfitWornInBook
+                                                  ? 'Return to Default'
+                                                  : 'Wear in Book'}
+                                              </button>
+                                            )}
                                             <button
                                               type="button"
                                               onClick={() =>
-                                                setEditingOutfit({
-                                                  age: activeAgeEntry.age,
+                                                setAppearanceModalState({
+                                                  char: activeChar,
+                                                  targetAge: activeAgeEntry.age,
                                                   variantId: activeVariant?.id,
+                                                  outfitMode: true,
                                                   outfitId: outfit.id,
-                                                  name: outfit.name,
-                                                  category: outfit.category || inferred.category,
-                                                  contextTagsText: (
-                                                    outfit.contextTags || inferred.contextTags
-                                                  ).join(', '),
-                                                  description: outfit.description || '',
+                                                  outfitName: outfit.name,
+                                                  outfitCategory: outfit.category || inferred.category,
+                                                  outfitContextTags:
+                                                    outfit.contextTags || inferred.contextTags,
+                                                  outfitSeasons: outfit.seasons,
                                                 })
                                               }
-                                              className="p-1 text-slate-400 hover:text-indigo-300 rounded hover:bg-slate-800 cursor-pointer"
-                                              title="Edit outfit category & context tags"
-                                              aria-label={`Edit ${outfit.name}`}
+                                              className="text-indigo-300 hover:text-indigo-200 underline cursor-pointer"
                                             >
-                                              <Edit3 className="w-3 h-3" />
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                handleDeleteOutfit(
-                                                  activeAgeEntry.age,
-                                                  activeVariant?.id,
-                                                  outfit.id,
-                                                  outfit.name
-                                                )
-                                              }
-                                              className="p-1 text-slate-400 hover:text-red-400 rounded hover:bg-red-950/30 cursor-pointer"
-                                              title="Delete outfit"
-                                              aria-label={`Delete ${outfit.name}`}
-                                            >
-                                              <Trash2 className="w-3 h-3" />
+                                              + Expr
                                             </button>
                                           </div>
-                                        </div>
+                                        </>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <p className="text-[11px] text-slate-500">
+                                No extra contextual outfits added for Age {activeAgeEntry.age} yet. Base expressions serve as the default appearance.
+                              </p>
+                            )}
 
-                                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px]">
-                                          {!isOutfitDefault && (
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                handleSetDefaultOutfit(
-                                                  activeAgeEntry.age,
-                                                  activeVariant?.id,
-                                                  outfit.id
-                                                )
-                                              }
-                                              className="text-amber-300 hover:text-amber-200 underline cursor-pointer"
-                                            >
-                                              Set Default
-                                            </button>
-                                          )}
-                                          {activeBook && activeVariant && (
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                handleSelectAppearanceForActiveBook(
-                                                  activeAgeEntry.age,
-                                                  activeVariant.id,
-                                                  isOutfitWornInBook ? '' : outfit.id
-                                                )
-                                              }
-                                              className="text-emerald-300 hover:text-emerald-200 underline cursor-pointer"
-                                            >
-                                              {isOutfitWornInBook
-                                                ? 'Return to Default'
-                                                : 'Wear in Book'}
-                                            </button>
-                                          )}
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              setAppearanceModalState({
-                                                char: activeChar,
-                                                targetAge: activeAgeEntry.age,
-                                                variantId: activeVariant?.id,
-                                                outfitMode: true,
-                                                outfitId: outfit.id,
-                                                outfitName: outfit.name,
-                                                outfitCategory: outfit.category || inferred.category,
-                                                outfitContextTags:
-                                                  outfit.contextTags || inferred.contextTags,
-                                              })
-                                            }
-                                            className="text-indigo-300 hover:text-indigo-200 underline cursor-pointer"
-                                          >
-                                            + Expr
-                                          </button>
-                                        </div>
-                                      </>
-                                    )}
+                            {/* Seasonal Outfit Assignments & Optional Winter Outdoor Outerwear */}
+                            {(() => {
+                              const scopedSeasonalCfg =
+                                activeVariant?.seasonalOutfitConfig ||
+                                activeAgeEntry.seasonalOutfitConfig ||
+                                activeChar.seasonalOutfitConfig;
+                              const effectiveSeasonal = getEffectiveSeasonalOutfitConfig(
+                                activeChar,
+                                activeBook,
+                                books
+                              );
+                              const outfitOptions = displayedOutfits
+                                ? (Object.values(displayedOutfits) as AgeOutfitAsset[])
+                                : [];
+                              const jacketAsset =
+                                scopedSeasonalCfg?.winterOuterwear?.jacket ||
+                                activeChar.seasonalOutfitConfig?.winterOuterwear?.jacket;
+                              const scarfAsset =
+                                scopedSeasonalCfg?.winterOuterwear?.scarf ||
+                                activeChar.seasonalOutfitConfig?.winterOuterwear?.scarf;
+                              const jacketPreviewUrl = jacketAsset?.blobId
+                                ? blobUrlsById[jacketAsset.blobId]
+                                : undefined;
+                              const scarfPreviewUrl = scarfAsset?.blobId
+                                ? blobUrlsById[scarfAsset.blobId]
+                                : undefined;
+
+                              return (
+                                <div className="mt-3 p-3 rounded-lg bg-slate-950/80 border border-slate-800 space-y-3">
+                                  <div>
+                                    <h4 className="text-xs font-semibold text-sky-300">
+                                      Seasonal Outfits &amp; Winter Outdoor Outerwear
+                                    </h4>
+                                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                                      Automatically selected from the book&apos;s fictional date in the Time Engine. Any season left unset falls back to the character&apos;s Default Outfit.
+                                    </p>
                                   </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <p className="text-[11px] text-slate-500">
-                              No extra contextual outfits added for Age {activeAgeEntry.age} yet. Base expressions serve as the default appearance.
+
+                                  {/* Per-Season Outfit Assignment Grid */}
+                                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                    {STORY_SEASONS.map((season) => {
+                                      const selectedId =
+                                        scopedSeasonalCfg?.seasonOutfitIds?.[season] ??
+                                        effectiveSeasonal.seasonOutfitIds[season] ??
+                                        '';
+                                      return (
+                                        <label key={season} className="block space-y-1">
+                                          <span className="text-[11px] font-medium text-slate-300">
+                                            {SEASON_LABELS[season]}
+                                          </span>
+                                          <select
+                                            value={selectedId}
+                                            aria-label={`${SEASON_LABELS[season]} outfit for ${activeChar.name}`}
+                                            onChange={(e) =>
+                                              handleAssignSeasonOutfit(
+                                                season,
+                                                e.target.value,
+                                                activeAgeEntry.age,
+                                                activeVariant?.id
+                                              )
+                                            }
+                                            className="w-full px-2 py-1 bg-slate-900 border border-slate-700 rounded text-[11px] text-slate-100"
+                                          >
+                                            <option value="">Default Outfit (Fallback)</option>
+                                            {outfitOptions.map((o) => (
+                                              <option key={o.id} value={o.id}>
+                                                {o.name}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+
+                                  {/* Optional Winter Outdoor Outerwear Overlays */}
+                                  <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                                    <div>
+                                      <span className="text-[11px] font-semibold text-slate-200">
+                                        Winter Outdoor Layers (Optional)
+                                      </span>
+                                      <p className="text-[11px] text-slate-500 leading-snug">
+                                        Layered over the character&apos;s active outfit ONLY in Winter outdoors (e.g., snowy courtyards, forest paths, city streets). Hidden indoors and in Spring, Summer, and Autumn.
+                                      </p>
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                      {/* Winter Jacket / Coat */}
+                                      <div className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 flex items-center gap-2.5">
+                                        <div className="w-11 h-14 rounded bg-slate-950 border border-slate-800 flex items-center justify-center shrink-0 overflow-hidden">
+                                          {jacketPreviewUrl ? (
+                                            <img
+                                              src={jacketPreviewUrl}
+                                              alt={`${activeChar.name} Winter Jacket`}
+                                              className="w-full h-full object-contain"
+                                            />
+                                          ) : (
+                                            <Shirt className="w-4 h-4 text-slate-600" />
+                                          )}
+                                        </div>
+                                        <div className="min-w-0 flex-1 space-y-1">
+                                          <p className="text-[11px] font-medium text-slate-200 truncate">
+                                            Winter Jacket / Coat
+                                          </p>
+                                          <p className="text-[10px] text-slate-500">
+                                            {jacketAsset ? 'Uploaded (Winter Outdoor)' : 'Not uploaded'}
+                                          </p>
+                                          <div className="flex items-center gap-2">
+                                            <label className="text-[11px] text-sky-300 hover:text-sky-200 underline cursor-pointer">
+                                              <span>{jacketAsset ? 'Replace' : 'Upload PNG'}</span>
+                                              <input
+                                                type="file"
+                                                accept="image/png,image/webp,image/jpeg,image/svg+xml"
+                                                className="hidden"
+                                                onChange={(e) => {
+                                                  handleUploadWinterOuterwear(
+                                                    'jacket',
+                                                    e.target.files,
+                                                    activeAgeEntry.age,
+                                                    activeVariant?.id
+                                                  );
+                                                  e.target.value = '';
+                                                }}
+                                              />
+                                            </label>
+                                            {jacketAsset && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  handleRemoveWinterOuterwear(
+                                                    'jacket',
+                                                    activeAgeEntry.age,
+                                                    activeVariant?.id
+                                                  )
+                                                }
+                                                className="text-[11px] text-red-400 hover:text-red-300 underline cursor-pointer"
+                                              >
+                                                Remove
+                                              </button>
+                                            )}
+                                          </div>
+                                        </div>
+                                      </div>
+
+                                      {/* Winter Scarf */}
+                                      <div className="p-2.5 rounded-lg bg-slate-900/80 border border-slate-800 flex items-center gap-2.5">
+                                        <div className="w-11 h-14 rounded bg-slate-950 border border-slate-800 flex items-center justify-center shrink-0 overflow-hidden">
+                                          {scarfPreviewUrl ? (
+                                            <img
+                                              src={scarfPreviewUrl}
+                                              alt={`${activeChar.name} Winter Scarf`}
+                                              className="w-full h-full object-contain"
+                                            />
+                                          ) : (
+                                            <Shirt className="w-4 h-4 text-slate-600" />
+                                          )}
+                                        </div>
+                                        <div className="min-w-0 flex-1 space-y-1">
+                                          <p className="text-[11px] font-medium text-slate-200 truncate">
+                                            Winter Scarf
+                                          </p>
+                                          <p className="text-[10px] text-slate-500">
+                                            {scarfAsset ? 'Uploaded (Winter Outdoor)' : 'Not uploaded'}
+                                          </p>
+                                          <div className="flex items-center gap-2">
+                                            <label className="text-[11px] text-sky-300 hover:text-sky-200 underline cursor-pointer">
+                                              <span>{scarfAsset ? 'Replace' : 'Upload PNG'}</span>
+                                              <input
+                                                type="file"
+                                                accept="image/png,image/webp,image/jpeg,image/svg+xml"
+                                                className="hidden"
+                                                onChange={(e) => {
+                                                  handleUploadWinterOuterwear(
+                                                    'scarf',
+                                                    e.target.files,
+                                                    activeAgeEntry.age,
+                                                    activeVariant?.id
+                                                  );
+                                                  e.target.value = '';
+                                                }}
+                                              />
+                                            </label>
+                                            {scarfAsset && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  handleRemoveWinterOuterwear(
+                                                    'scarf',
+                                                    activeAgeEntry.age,
+                                                    activeVariant?.id
+                                                  )
+                                                }
+                                                className="text-[11px] text-red-400 hover:text-red-300 underline cursor-pointer"
+                                              >
+                                                Remove
+                                              </button>
+                                            )}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                          </div>
+                        );
+                      })()}
+
+                    {/* Base-Level Winter Outerwear (for characters without Age Appearances yet) */}
+                    {selectedViewAge === 'base' && (() => {
+                      const baseJacket = activeChar.seasonalOutfitConfig?.winterOuterwear?.jacket;
+                      const baseScarf = activeChar.seasonalOutfitConfig?.winterOuterwear?.scarf;
+                      const jacketPreviewUrl = baseJacket?.blobId
+                        ? blobUrlsById[baseJacket.blobId]
+                        : undefined;
+                      const scarfPreviewUrl = baseScarf?.blobId
+                        ? blobUrlsById[baseScarf.blobId]
+                        : undefined;
+                      return (
+                        <div className="pt-4 border-t border-slate-800 space-y-2.5">
+                          <div>
+                            <h4 className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
+                              <Shirt className="w-3.5 h-3.5" />
+                              Winter Outdoor Outerwear (Base Appearance)
+                            </h4>
+                            <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                              Optional jacket and scarf overlays applied automatically ONLY in Winter outdoors. Add an Age Appearance above to assign full per-season outfits.
                             </p>
-                          )}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 flex items-center gap-2.5">
+                              <div className="w-11 h-14 rounded bg-slate-900 border border-slate-800 flex items-center justify-center shrink-0 overflow-hidden">
+                                {jacketPreviewUrl ? (
+                                  <img
+                                    src={jacketPreviewUrl}
+                                    alt={`${activeChar.name} Winter Jacket`}
+                                    className="w-full h-full object-contain"
+                                  />
+                                ) : (
+                                  <Shirt className="w-4 h-4 text-slate-600" />
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <p className="text-[11px] font-medium text-slate-200 truncate">
+                                  Winter Jacket / Coat
+                                </p>
+                                <div className="flex items-center gap-2">
+                                  <label className="text-[11px] text-sky-300 hover:text-sky-200 underline cursor-pointer">
+                                    <span>{baseJacket ? 'Replace' : 'Upload PNG'}</span>
+                                    <input
+                                      type="file"
+                                      accept="image/png,image/webp,image/jpeg,image/svg+xml"
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        handleUploadWinterOuterwear('jacket', e.target.files);
+                                        e.target.value = '';
+                                      }}
+                                    />
+                                  </label>
+                                  {baseJacket && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveWinterOuterwear('jacket')}
+                                      className="text-[11px] text-red-400 hover:text-red-300 underline cursor-pointer"
+                                    >
+                                      Remove
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 flex items-center gap-2.5">
+                              <div className="w-11 h-14 rounded bg-slate-900 border border-slate-800 flex items-center justify-center shrink-0 overflow-hidden">
+                                {scarfPreviewUrl ? (
+                                  <img
+                                    src={scarfPreviewUrl}
+                                    alt={`${activeChar.name} Winter Scarf`}
+                                    className="w-full h-full object-contain"
+                                  />
+                                ) : (
+                                  <Shirt className="w-4 h-4 text-slate-600" />
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <p className="text-[11px] font-medium text-slate-200 truncate">
+                                  Winter Scarf
+                                </p>
+                                <div className="flex items-center gap-2">
+                                  <label className="text-[11px] text-sky-300 hover:text-sky-200 underline cursor-pointer">
+                                    <span>{baseScarf ? 'Replace' : 'Upload PNG'}</span>
+                                    <input
+                                      type="file"
+                                      accept="image/png,image/webp,image/jpeg,image/svg+xml"
+                                      className="hidden"
+                                      onChange={(e) => {
+                                        handleUploadWinterOuterwear('scarf', e.target.files);
+                                        e.target.value = '';
+                                      }}
+                                    />
+                                  </label>
+                                  {baseScarf && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveWinterOuterwear('scarf')}
+                                      className="text-[11px] text-red-400 hover:text-red-300 underline cursor-pointer"
+                                    >
+                                      Remove
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
                         </div>
                       );
                     })()}
@@ -3258,7 +3695,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                     disabled={charModalMode === 'edit'}
                     value={newCharId}
                     onChange={(e) => setNewCharId(e.target.value)}
-                    placeholder="e.g. draco, luna_lovegood"
+                    placeholder="e.g. elena, marcus_hale"
                     className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono disabled:opacity-60"
                   />
                 </div>
@@ -3271,7 +3708,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                     required
                     value={newCharName}
                     onChange={(e) => setNewCharName(e.target.value)}
-                    placeholder="e.g. Draco Malfoy"
+                    placeholder="e.g. Elena Vance"
                     className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
                   />
                 </div>
@@ -3285,7 +3722,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                   type="text"
                   value={newCharAliases}
                   onChange={(e) => setNewCharAliases(e.target.value)}
-                  placeholder="e.g. Draco, Malfoy, Draco Malfoy"
+                  placeholder="e.g. Elena, Vance, Captain Vance"
                   className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
                 />
               </div>
@@ -3368,7 +3805,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                   type="text"
                   value={newCharTags}
                   onChange={(e) => setNewCharTags(e.target.value)}
-                  placeholder="e.g. student, slytherin, family"
+                  placeholder="e.g. scholar, guild, rival"
                   className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
                 />
               </div>
@@ -3381,7 +3818,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                   type="text"
                   value={newCharAppearance}
                   onChange={(e) => setNewCharAppearance(e.target.value)}
-                  placeholder="e.g. Silver hair, pale features, dark robes"
+                  placeholder="e.g. Dark coat, silver compass pendant, sharp grey eyes"
                   className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
                 />
               </div>
@@ -3394,7 +3831,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
                   rows={2}
                   value={newCharDescription}
                   onChange={(e) => setNewCharDescription(e.target.value)}
-                  placeholder="e.g. Sharp-tongued Slytherin heir with hidden doubts"
+                  placeholder="e.g. Guarded navigator with dry wit and a hidden loyalty"
                   className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100 resize-none"
                 />
               </div>
@@ -3910,6 +4347,7 @@ export const CharacterLibrary: React.FC<CharacterLibraryProps> = ({
           initialOutfitName={appearanceModalState.outfitName}
           initialOutfitCategory={appearanceModalState.outfitCategory}
           initialOutfitContextTags={appearanceModalState.outfitContextTags}
+          initialOutfitSeasons={appearanceModalState.outfitSeasons}
           onBookUpdated={onBookUpdated}
           onSaved={async (updatedChar, updatedBook) => {
             if (updatedBook) {

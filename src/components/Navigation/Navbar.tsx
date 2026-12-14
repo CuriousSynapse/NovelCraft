@@ -11,6 +11,9 @@ import {
   Feather,
   CalendarClock,
 } from 'lucide-react';
+import type { AuthState } from '../../services/authService';
+import type { CloudSyncStatusSnapshot } from '../../services/cloudSyncEngine';
+import { SyncStatusControl } from '../Account/SyncStatusControl';
 
 interface NavbarProps {
   activeView: 'books' | 'play' | 'editor' | 'assets' | 'diary' | 'timeline';
@@ -20,6 +23,13 @@ interface NavbarProps {
   onOpenStoryImport?: () => void;
   storageUsagePercent?: number;
   activeBookTitle?: string;
+  authState?: AuthState;
+  syncStatus?: CloudSyncStatusSnapshot;
+  onOpenAccountModal?: () => void;
+  onOpenMigrationModal?: () => void;
+  onOpenConflictModal?: () => void;
+  onOpenSnapshotsModal?: () => void;
+  onSyncNow?: () => Promise<void> | void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -30,6 +40,13 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenStoryImport,
   storageUsagePercent = 0,
   activeBookTitle,
+  authState,
+  syncStatus,
+  onOpenAccountModal,
+  onOpenMigrationModal,
+  onOpenConflictModal,
+  onOpenSnapshotsModal,
+  onSyncNow,
 }) => {
   return (
     <header className="sticky top-0 z-40 w-full bg-slate-950/80 backdrop-blur-md border-b border-slate-800">
@@ -50,7 +67,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               </span>
             </span>
             <p className="text-[10px] text-slate-400 font-sans hidden sm:block">
-              Visual Novel Engine &amp; Artwork Studio
+              Interactive Fiction Studio &amp; World Engine
             </p>
           </div>
         </div>
@@ -157,7 +174,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               onClick={onOpenStoryImport}
               className="px-2.5 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 rounded-lg border border-amber-500/30 text-xs flex items-center gap-1.5 transition-colors cursor-pointer font-medium"
-              title="Import DeepSeek Conversation & Story Bible"
+              title="Import Story Transcript & Story Bible"
             >
               <Upload className="w-3.5 h-3.5 text-amber-400" />
               <span className="hidden sm:inline">Import Story</span>
@@ -180,6 +197,18 @@ export const Navbar: React.FC<NavbarProps> = ({
           >
             <Sliders className="w-4 h-4 text-amber-400" />
           </button>
+
+          {onOpenAccountModal && (
+            <SyncStatusControl
+              authState={authState}
+              syncStatus={syncStatus}
+              onOpenAccountModal={onOpenAccountModal}
+              onOpenMigrationModal={onOpenMigrationModal}
+              onOpenConflictModal={onOpenConflictModal}
+              onOpenSnapshotsModal={onOpenSnapshotsModal}
+              onSyncNow={onSyncNow}
+            />
+          )}
         </div>
       </div>
     </header>

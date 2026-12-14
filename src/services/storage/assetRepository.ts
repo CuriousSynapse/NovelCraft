@@ -19,6 +19,7 @@ import {
   serializeCharacterForExport,
   deserializeCharacterFromImport,
 } from '../characterAgeService';
+import { wrapRepositoryWithSyncTracking } from '../syncChangeTracker';
 
 /**
  * Storage abstraction interface.
@@ -126,12 +127,29 @@ export interface IAssetRepository {
   // Storage Stats
   getStorageEstimate(): Promise<{ usedBytes: number; quotaBytes: number; percent: number }>;
 
+  // Sync & Recovery Metadata Stores (Additive v7 stores — never mutate core user data)
+  getSyncStoreRecord?<T = any>(
+    storeName: 'sync_meta' | 'sync_queue' | 'sync_conflicts' | 'recovery_snapshots',
+    key: string
+  ): Promise<T | null>;
+  getAllSyncStoreRecords?<T = any>(
+    storeName: 'sync_meta' | 'sync_queue' | 'sync_conflicts' | 'recovery_snapshots'
+  ): Promise<T[]>;
+  putSyncStoreRecord?<T = any>(
+    storeName: 'sync_meta' | 'sync_queue' | 'sync_conflicts' | 'recovery_snapshots',
+    record: T
+  ): Promise<void>;
+  deleteSyncStoreRecord?(
+    storeName: 'sync_meta' | 'sync_queue' | 'sync_conflicts' | 'recovery_snapshots',
+    key: string
+  ): Promise<void>;
+
   // Reset
   clearAll(): Promise<void>;
 }
 
 const DB_NAME = 'novelcraft_engine_db';
-const DB_VERSION = 6;
+const DB_VERSION = 7;
 
 export class IndexedDBAssetRepository implements IAssetRepository {
   private dbPromise: Promise<IDBDatabase> | null = null;
@@ -180,6 +198,23 @@ export class IndexedDBAssetRepository implements IAssetRepository {
           const interStore = db.createObjectStore('interactions', { keyPath: 'id' });
           interStore.createIndex('by_bookId', 'bookId', { unique: false });
           interStore.createIndex('by_type', 'type', { unique: false });
+        }
+        // Additive v7 stores for cross-device cloud sync, offline queue, conflict preservation, and recovery snapshots.
+        // Never alters or clears any existing v1-v6 object stores.
+        if (!db.objectStoreNames.contains('sync_meta')) {
+          db.createObjectStore('sync_meta', { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains('sync_queue')) {
+          const queueStore = db.createObjectStore('sync_queue', { keyPath: 'queueKey' });
+          queueStore.createIndex('by_queuedAt', 'queuedAt', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('sync_conflicts')) {
+          const conflictStore = db.createObjectStore('sync_conflicts', { keyPath: 'conflictId' });
+          conflictStore.createIndex('by_userId', 'userId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('recovery_snapshots')) {
+          const snapStore = db.createObjectStore('recovery_snapshots', { keyPath: 'id' });
+          snapStore.createIndex('by_createdAt', 'createdAt', { unique: false });
         }
       };
 
@@ -1177,10 +1212,13 @@ export class IndexedDBAssetRepository implements IAssetRepository {
   }
 
   async migrateExistingStoryToBook1(): Promise<BookRecord | null> {
-    // Idempotency check: reload must never duplicate or re-run migration
+    // Idempotency check: reload must never duplicate, modify, or overwrite existing workspaces
     const isMigrated = await this.getSetting<boolean>('book_migration_v1_complete');
-    if (isMigrated) {
-      const existingBooks = await this.getBooks();
+    const existingBooks = await this.getBooks();
+    if (isMigrated || existingBooks.length > 0) {
+      if (!isMigrated) {
+        await this.saveSetting('book_migration_v1_complete', true);
+      }
       const activeId = await this.getActiveBookId();
       if (activeId) {
         const activeBook = existingBooks.find((b) => b.id === activeId);
@@ -1189,172 +1227,50 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       return existingBooks[0] || null;
     }
 
-    // 1. Create safe pre-migration backup before touching anything
-    await this.backupPreMigration();
-
-    // 2. Discover existing HP story in storage
+    // Check whether this is a legacy workspace containing pre-library stories
     const stories = await this.getImportedStories();
-    let primaryStory = stories.find((s) => {
-      const titleLower = (s.title || '').toLowerCase();
-      return (
-        titleLower.includes('draco') ||
-        titleLower.includes('hospital wing') ||
-        titleLower.includes('grey line') ||
-        titleLower.includes('hogwarts')
-      );
-    }) || stories[0];
-
-    // If no stories exist at all, construct starter HP (1) story record
-    if (!primaryStory) {
-      const storyBibleText = `# STORY BIBLE: HOGWARTS CHRONICLES (AUTHORITATIVE CANON)
-## CONTINUITY RULES
-- The Hospital Wing is patrolled by Madam Pomfrey until midnight.
-- Draco Malfoy is secretly recovering from a cursed artifact accident, hiding the truth from his family.
-- The player character is a trusted confidant who stayed by his side despite curfew warnings.
-- The Slytherin common room must remain unaware of his injury.
-
-## CHARACTER PROFILES
-### Draco Malfoy
-- Personality: Guarded, cynical, defensive, yet quiet and vulnerable when alone in the dark.
-- Facts: Recovering in the corner bed of the Hospital Wing; wand hidden under his pillow; refuses to return to the Slytherin common room until the dark marks fade.`;
-
-      primaryStory = {
-        id: `story_the_grey_line_${Date.now()}`,
-        title: 'The Grey Line: Chapter One',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        transcriptFileName: 'deepseek_draco_hospital_wing.json',
-        originalTranscriptJson: JSON.stringify({
-          messages: [
-            {
-              message_id: 3273,
-              role: 'user',
-              content: 'You stay silent, pulling up a wooden chair beside his hospital bed instead of arguing.',
-            },
-            {
-              message_id: 3274,
-              role: 'assistant',
-              content:
-                'You say nothing.\n\nYou just sit with him.\n\nThe quiet of the Hospital Wing wraps around the two of you as the pale moonlight filters through the high gothic arches.',
-            },
-          ],
-        }),
-        parsedMessages: [
-          {
-            id: 'msg_demo_1',
-            role: 'user',
-            speaker: 'Player',
-            content: 'You stay silent, pulling up a wooden chair beside his hospital bed instead of arguing.',
-            timestamp: Date.now() - 60000,
-          },
-          {
-            id: 'msg_demo_2',
-            role: 'assistant',
-            speaker: 'Narrator',
-            content:
-              'You say nothing.\n\nYou just sit with him.\n\nThe quiet of the Hospital Wing wraps around the two of you as the pale moonlight filters through the high gothic arches.',
-            timestamp: Date.now(),
-          },
-        ],
-        hasStoryBible: true,
-        storyBibleFileName: 'Story_Bible_Hogwarts.txt',
-        originalStoryBibleText: storyBibleText,
-        editedStoryBibleText: storyBibleText,
-        editableSummary:
-          'The player remained in the Hospital Wing past curfew to sit vigil beside Draco Malfoy while he recovers from a dark magic accident.',
-        extractedContinuityRules: [
-          'The Hospital Wing is patrolled by Madam Pomfrey until midnight.',
-          'Draco Malfoy is secretly recovering from a cursed artifact accident, hiding the truth from his family.',
-          'The player character is a trusted confidant who stayed by his side despite curfew warnings.',
-        ],
-        extractedCharacterProfiles: [
-          {
-            name: 'Draco Malfoy',
-            personality: 'Guarded, cynical, defensive, yet quiet and vulnerable when alone in the dark.',
-            facts: [
-              'Recovering in the corner bed of the Hospital Wing',
-              'Wand hidden under his pillow',
-              'Refuses to return to the Slytherin common room until the dark marks fade',
-            ],
-          },
-        ],
-        detectedCharacters: ['Draco Malfoy'],
-        potentialConflicts: [],
-        continuationPoint: {
-          lastSpeaker: 'Narrator',
-          lastDialogue:
-            'You say nothing.\n\nYou just sit with him.\n\nThe quiet of the Hospital Wing wraps around the two of you as the pale moonlight filters through the high gothic arches.',
-          narration: 'Pale silver moonlight stretches long shadows across the empty infirmary beds.',
-          backgroundId: 'hospital_wing',
-          characters: [
-            {
-              characterId: 'draco',
-              expression: 'uncertain',
-              position: 'right',
-              isSpeaking: false,
-            },
-          ],
-          choices: [
-            {
-              id: 'c1',
-              text: 'Reach out and place a hand gently over his',
-              promptHint: 'Reach out gently to Draco',
-            },
-            {
-              id: 'c2',
-              text: 'Break the silence and ask what really happened',
-              promptHint: 'Ask him what caused the curse injury',
-            },
-            {
-              id: 'c3',
-              text: 'Stand up to check if Madam Pomfrey is patrolling the corridor',
-              promptHint: 'Check the infirmary door cautiously',
-            },
-          ],
-        },
-      };
-
-      await this.saveImportedStory(primaryStory);
+    if (stories.length === 0) {
+      // Brand-new user: start with a clean, welcoming empty workspace (no preloaded demo book)
+      await this.saveSetting('book_migration_v1_complete', true);
+      return null;
     }
 
-    // 3. Construct Book 1 record
-    const book1Id = 'book_the_grey_line';
+    // Legacy user with existing stories but no book record yet: wrap safely without altering story content
+    await this.backupPreMigration();
+    const primaryStory = stories[0];
+    const book1Id = `book_${primaryStory.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
     const book1: BookRecord = {
       id: book1Id,
-      title: 'The Grey Line',
+      title: primaryStory.title || 'Untitled Book',
       description:
-        'An interactive Hogwarts drama focusing on Draco Malfoy, ancient magic, and difficult choices in the Slytherin shadows.',
-      universe: 'Harry Potter',
-      genre: 'Dark Fantasy / Drama',
+        primaryStory.editableSummary ||
+        'Interactive book migrated safely from your existing workspace.',
+      universe: 'Original',
+      genre: 'Interactive Fiction',
       status: 'in_progress',
-      coverGradient: 'from-emerald-950 via-slate-900 to-amber-950',
+      coverGradient: 'from-slate-900 via-indigo-950 to-slate-900',
       createdAt: primaryStory.createdAt || Date.now(),
       updatedAt: Date.now(),
       lastPlayedAt: primaryStory.updatedAt || Date.now(),
-      currentChapter: 'Chapter 1: The Grey Line',
+      currentChapter: 'Chapter 1',
       activeStoryId: primaryStory.id,
-      characterIds: ['draco', 'hermione', 'ron'],
-      backgroundIds: ['hospital_wing', 'bedroom_night', 'great_hall', 'potions_dungeon', 'forbidden_forest'],
+      characterIds: [],
+      backgroundIds: [],
       narrativeSettings: {
         pov: 'second_person',
-        writingStyle:
-          'Gothic fantasy, atmospheric sensory descriptions, tense emotional dialogue, choice-driven roleplay',
-        tone: 'Mysterious, guarded, immersive',
+        writingStyle: 'Rich sensory prose, authentic character dialogue, choice-driven interactive fiction',
+        tone: 'Immersive, character-driven',
       },
     };
 
-    // 4. Save Book 1 and set active references
     await this.saveBook(book1);
     await this.setActiveBookId(book1.id);
     await this.setActiveStoryId(primaryStory.id);
-
-    // 5. Mark migration complete so it never runs repeatedly
     await this.saveSetting('book_migration_v1_complete', true);
 
-    // 6. Verify read-back from storage
     const verified = await this.getBook(book1.id);
     if (!verified) {
-      throw new Error('Migration verification failed: Could not retrieve migrated Book 1 from storage.');
+      throw new Error('Migration verification failed: Could not retrieve migrated book from storage.');
     }
 
     return verified;
@@ -1518,7 +1434,63 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     this.urlCache.forEach((url) => URL.revokeObjectURL(url));
     this.urlCache.clear();
   }
+
+  // --- Additive v7 Sync & Recovery Metadata Store Accessors ---
+  async getSyncStoreRecord<T = any>(
+    storeName: 'sync_meta' | 'sync_queue' | 'sync_conflicts' | 'recovery_snapshots',
+    key: string
+  ): Promise<T | null> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains(storeName)) return null;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const req = store.get(key);
+      req.onsuccess = () => resolve((req.result as T) ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getAllSyncStoreRecords<T = any>(
+    storeName: 'sync_meta' | 'sync_queue' | 'sync_conflicts' | 'recovery_snapshots'
+  ): Promise<T[]> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains(storeName)) return [];
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const req = store.getAll();
+      req.onsuccess = () => resolve((req.result as T[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async putSyncStoreRecord<T = any>(
+    storeName: 'sync_meta' | 'sync_queue' | 'sync_conflicts' | 'recovery_snapshots',
+    record: T
+  ): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains(storeName)) return;
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    const req = store.put(record);
+    return this.waitTransaction(tx, req, `putSyncStoreRecord(${storeName})`);
+  }
+
+  async deleteSyncStoreRecord(
+    storeName: 'sync_meta' | 'sync_queue' | 'sync_conflicts' | 'recovery_snapshots',
+    key: string
+  ): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains(storeName)) return;
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    const req = store.delete(key);
+    return this.waitTransaction(tx, req, `deleteSyncStoreRecord(${storeName},${key})`);
+  }
 }
 
-// Singleton repository instance
-export const assetRepository: IAssetRepository = new IndexedDBAssetRepository();
+// Singleton repository instance wrapped with non-invasive sync change tracking
+export const assetRepository: IAssetRepository = wrapRepositoryWithSyncTracking(
+  new IndexedDBAssetRepository()
+);

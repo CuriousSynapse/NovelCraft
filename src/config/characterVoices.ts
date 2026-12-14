@@ -16,19 +16,7 @@ export const DEFAULT_FISH_AUDIO_VOICE_ID =
   'placeholder_default_narrator_voice_id'; // Paste your default / fallback Fish Audio reference_id here
 
 export const CHARACTER_VOICES: Record<string, string> = {
-  // Primary Cast & Harry Potter Characters (replace placeholders with real Fish Audio reference_id values)
-  'Draco Malfoy': 'placeholder_voice_id_draco_malfoy', // Paste Draco Malfoy's Fish Audio reference_id here
-  'Hermione Granger': 'placeholder_voice_id_hermione_granger', // Paste Hermione Granger's Fish Audio reference_id here
-  'Ron Weasley': 'placeholder_voice_id_ron_weasley', // Paste Ron Weasley's Fish Audio reference_id here
-  'Harry Potter': 'placeholder_voice_id_harry_potter', // Paste Harry Potter's Fish Audio reference_id here
-  'Luna Lovegood': 'placeholder_voice_id_luna_lovegood', // Paste Luna Lovegood's Fish Audio reference_id here
-  'Severus Snape': 'placeholder_voice_id_severus_snape', // Paste Severus Snape's Fish Audio reference_id here
-  'Albus Dumbledore': 'placeholder_voice_id_albus_dumbledore', // Paste Albus Dumbledore's Fish Audio reference_id here
-  'Ginny Weasley': 'placeholder_voice_id_ginny_weasley', // Paste Ginny Weasley's Fish Audio reference_id here
-  'Neville Longbottom': 'placeholder_voice_id_neville_longbottom', // Paste Neville Longbottom's Fish Audio reference_id here
-  'Minerva McGonagall': 'placeholder_voice_id_minerva_mcgonagall', // Paste Minerva McGonagall's Fish Audio reference_id here
-
-  // Narrator / Unassigned Speaker
+  // Narrator / Unassigned Speaker (character voices are configured per user in AI Settings)
   Narrator: DEFAULT_FISH_AUDIO_VOICE_ID,
 };
 
@@ -41,6 +29,7 @@ export interface FishAudioStoredSettings {
   autoPlayNarrative?: boolean;
   characterVoices: Record<string, string>;
   autoEmotionEnabled?: boolean;
+  inlineVocalCuesEnabled?: boolean;
 }
 
 export interface StorageLike {
@@ -122,6 +111,9 @@ export function loadFishAudioSettings(storage?: StorageLike | null): FishAudioSt
       ...(typeof parsed.autoEmotionEnabled === 'boolean'
         ? { autoEmotionEnabled: parsed.autoEmotionEnabled }
         : {}),
+      ...(typeof parsed.inlineVocalCuesEnabled === 'boolean'
+        ? { inlineVocalCuesEnabled: parsed.inlineVocalCuesEnabled }
+        : {}),
     };
   } catch {
     return defaults;
@@ -156,6 +148,9 @@ export function saveFishAudioSettings(
     characterVoices: cleanVoices,
     ...(typeof settings.autoEmotionEnabled === 'boolean'
       ? { autoEmotionEnabled: settings.autoEmotionEnabled }
+      : {}),
+    ...(typeof settings.inlineVocalCuesEnabled === 'boolean'
+      ? { inlineVocalCuesEnabled: settings.inlineVocalCuesEnabled }
       : {}),
   };
 

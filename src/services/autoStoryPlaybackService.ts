@@ -18,6 +18,7 @@ import {
   stripMarkdownForNarrationTts,
   stripStageDirectionsForTts,
 } from './fishAudioService';
+import { buildTtsDeliveryPlan } from './ttsEmotionService';
 import {
   ResolvedPlayerIdentity,
   isGenericPlayerRoleLabel,
@@ -264,6 +265,7 @@ export function buildAutoPlaybackPlanForTurn(
   const steps: AutoPlaybackStep[] = [];
   const narrativeEnabled = fishSettings?.narrativeTtsEnabled !== false;
   const dialogueEnabled = fishSettings?.dialogueTtsEnabled !== false;
+  const inlineVocalCuesEnabled = fishSettings?.inlineVocalCuesEnabled !== false;
 
   for (let idx = safeStart; idx < beats.length; idx++) {
     const beat = beats[idx];
@@ -294,6 +296,14 @@ export function buildAutoPlaybackPlanForTurn(
     }
 
     const speakableDialogue = stripStageDirectionsForTts(beat.dialogue || '').trim();
+    const hasVocalCueSpeech =
+      !speakableDialogue &&
+      inlineVocalCuesEnabled &&
+      Boolean(beat.dialogue && /\[[^\]]+\]/.test(beat.dialogue)) &&
+      buildTtsDeliveryPlan({
+        dialogueText: beat.dialogue || '',
+        inlineVocalCuesEnabled,
+      }).steps.some((s) => s.kind === 'speech');
     const hasDialogue = Boolean(beat.dialogue && beat.dialogue.trim().length > 0);
     if (hasDialogue) {
       const isPlayerSpeech = isPlayerDialogueSpeaker(
@@ -314,7 +324,7 @@ export function buildAutoPlaybackPlanForTurn(
         return steps;
       }
 
-      if (speakableDialogue && dialogueEnabled) {
+      if ((speakableDialogue || hasVocalCueSpeech) && dialogueEnabled) {
         const resolvedChar = beat.speaker
           ? resolveCharacterAsset(beat.characterId, beat.speaker, characters)
           : null;
@@ -352,6 +362,7 @@ export function buildAutoPlaybackPlanForTurn(
             aiExpression: beat.expression || null,
             recentHistory: [...recentHistory, ...priorBeatsHistory].slice(-5),
             relationshipHints: buildRelationshipHintsForSpeaker(beat.speaker, storyMemory),
+            inlineVocalCuesEnabled,
             toneOverride: effectiveToneOverride,
           },
         });
@@ -550,6 +561,7 @@ export function buildStreamedPreloadSteps(params: {
 
   const narrativeEnabled = fishSettings?.narrativeTtsEnabled !== false;
   const dialogueEnabled = fishSettings?.dialogueTtsEnabled !== false;
+  const inlineVocalCuesEnabled = fishSettings?.inlineVocalCuesEnabled !== false;
   const steps: AutoPlaybackAudioStep[] = [];
 
   for (const seg of previews) {
@@ -591,7 +603,17 @@ export function buildStreamedPreloadSteps(params: {
         break;
       }
 
-      if (dialogueEnabled && stripStageDirectionsForTts(seg.text).trim()) {
+      const hasSpoken = Boolean(stripStageDirectionsForTts(seg.text).trim());
+      const hasVocalCueSpeech =
+        !hasSpoken &&
+        inlineVocalCuesEnabled &&
+        /\[[^\]]+\]/.test(seg.text) &&
+        buildTtsDeliveryPlan({
+          dialogueText: seg.text,
+          inlineVocalCuesEnabled,
+        }).steps.some((s) => s.kind === 'speech');
+
+      if (dialogueEnabled && (hasSpoken || hasVocalCueSpeech)) {
         const resolvedChar = seg.speaker
           ? resolveCharacterAsset(seg.characterId, seg.speaker, characters)
           : null;
@@ -619,6 +641,7 @@ export function buildStreamedPreloadSteps(params: {
               seg.speaker || '',
               storyMemory
             ),
+            inlineVocalCuesEnabled,
             toneOverride: 'auto',
           },
         });
@@ -692,7 +715,7 @@ export class AudioPreparationQueue {
 
     for (const step of windowSteps) {
       const desc = this.ttsService.resolveClipDescriptor(step.item);
-      if (desc.isPlayerDialogue || !desc.enabled || !desc.cleanSpokenText) {
+      if (desc.isPlayerDialogue || !desc.enabled || !desc.hasPlayableAudio) {
         continue;
       }
       if (nextFingerprints.has(desc.fingerprint)) {
@@ -751,7 +774,7 @@ export class AudioPreparationQueue {
     for (const step of streamedSteps) {
       if (this.orderedKeys.length >= this.lookaheadCount) break;
       const desc = this.ttsService.resolveClipDescriptor(step.item);
-      if (desc.isPlayerDialogue || !desc.enabled || !desc.cleanSpokenText) continue;
+      if (desc.isPlayerDialogue || !desc.enabled || !desc.hasPlayableAudio) continue;
       if (this.slots.has(desc.fingerprint)) continue;
 
       const alreadyCached = this.ttsService.isClipPrepared(step.item);
@@ -818,7 +841,7 @@ export class AudioPreparationQueue {
     }
 
     const desc = this.ttsService.resolveClipDescriptor(nextStep.item);
-    if (desc.isPlayerDialogue || !desc.enabled || !desc.cleanSpokenText) {
+    if (desc.isPlayerDialogue || !desc.enabled || !desc.hasPlayableAudio) {
       return {
         nextStatus: 'unavailable',
         nextLabel: nextStep.label,

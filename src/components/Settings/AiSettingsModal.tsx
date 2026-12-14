@@ -8,7 +8,12 @@ import {
   NarrativeMode,
   MinimalDiagnosticResult,
 } from '../../types/vn';
-import { fetchFishAudioEnvStatus } from '../../services/fishAudioService';
+import {
+  FishAudioTtsError,
+  fetchFishAudioEnvStatus,
+  fishAudioService,
+} from '../../services/fishAudioService';
+import { prepareFishAudioDialogue } from '../../services/ttsEmotionService';
 import { AiOrchestrator } from '../../services/aiOrchestrator';
 import { formatFailureStateLabel } from '../../services/streamReliability';
 import {
@@ -19,6 +24,8 @@ import {
   clearFishAudioSettings,
   loadFishAudioSettings,
   normalizeSpeakerKey,
+  resolveCharacterVoiceId,
+  resolveNarratorVoiceId,
   saveFishAudioSettings,
 } from '../../config/characterVoices';
 import {
@@ -42,7 +49,71 @@ import {
   Plus,
   Trash2,
   RotateCcw,
+  Play,
+  Square,
+  Loader2,
 } from 'lucide-react';
+
+interface VoicePreviewPreset {
+  id: string;
+  label: string;
+  sampleText: string;
+  aiEmotion?: string;
+  narration?: string;
+}
+
+const VOICE_PREVIEW_PRESETS: VoicePreviewPreset[] = [
+  {
+    id: 'relieved',
+    label: 'Quiet Relief',
+    sampleText: "That's the first time it's felt like it's actually mine and not just luck.",
+    aiEmotion: 'relieved',
+    narration: 'They let out a quiet breath, shoulders relaxing at last.',
+  },
+  {
+    id: 'pause_sigh',
+    label: 'Pause + Soft Sigh',
+    sampleText: '[soft sigh] Are you okay? [pause] You look exhausted.',
+    aiEmotion: 'worried, tender',
+  },
+  {
+    id: 'restrained_anger',
+    label: 'Restrained Anger',
+    sampleText: "Put the blade down. We're going to talk about this calmly, right now.",
+    aiEmotion: 'restrained anger',
+    narration: 'Their jaw tightens, voice kept deliberately low and controlled.',
+  },
+  {
+    id: 'sarcastic',
+    label: 'Dry Sarcasm',
+    sampleText: "Oh, brilliant plan. Because sneaking past the night watch worked out so well last time.",
+    aiEmotion: 'sarcastic',
+  },
+  {
+    id: 'sincere',
+    label: 'Sincere Apology',
+    sampleText: "I'm really sorry I snapped at you earlier. I shouldn't have said that.",
+    aiEmotion: 'sincere',
+  },
+  {
+    id: 'affectionate',
+    label: 'Warm / Tender',
+    sampleText: '[chuckles] I missed you. [pause] I am really glad you came back.',
+    aiEmotion: 'affectionate, tender',
+  },
+  {
+    id: 'whispering',
+    label: 'Whispering',
+    sampleText: '[whispers] Stay quiet—someone is coming down the corridor.',
+    aiEmotion: 'anxious',
+  },
+  {
+    id: 'neutral',
+    label: 'Natural (Neutral)',
+    sampleText: 'We should meet outside the archive right after the afternoon lecture.',
+    aiEmotion: 'neutral',
+  },
+];
 
 interface VoiceMappingRow {
   rowId: string;
@@ -165,9 +236,23 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const [fishAutoEmotionEnabled, setFishAutoEmotionEnabled] = useState<boolean>(
     () => loadFishAudioSettings().autoEmotionEnabled !== false
   );
+  const [fishInlineVocalCuesEnabled, setFishInlineVocalCuesEnabled] = useState<boolean>(
+    () => loadFishAudioSettings().inlineVocalCuesEnabled !== false
+  );
   const [voiceRows, setVoiceRows] = useState<VoiceMappingRow[]>(() =>
     buildInitialVoiceRows(characters, activeStory, loadFishAudioSettings().characterVoices)
   );
+  const [previewSpeaker, setPreviewSpeaker] = useState<string>(() => {
+    const initialRows = buildInitialVoiceRows(
+      characters,
+      activeStory,
+      loadFishAudioSettings().characterVoices
+    );
+    return initialRows[0]?.speaker || 'Narrator';
+  });
+  const [previewPresetId, setPreviewPresetId] = useState<string>('relieved');
+  const [previewStatus, setPreviewStatus] = useState<'idle' | 'loading' | 'playing'>('idle');
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [storyPremise, setStoryPremise] = useState(config.storyPremise || '');
 
   // Narrative Mode & Thinking Mode state
@@ -198,6 +283,8 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
+  const PREVIEW_MESSAGE_ID = '__settings_voice_preview__';
+
   useEffect(() => {
     let mounted = true;
     fetchFishAudioEnvStatus().then(({ envKeyConfigured }) => {
@@ -205,8 +292,27 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
         setFishEnvConfigured(envKeyConfigured);
       }
     });
+    const unsubscribeTts = fishAudioService.subscribe((ttsState) => {
+      if (!mounted) return;
+      if (ttsState.loadingMessageId === PREVIEW_MESSAGE_ID) {
+        setPreviewStatus('loading');
+      } else if (ttsState.playingMessageId === PREVIEW_MESSAGE_ID) {
+        setPreviewStatus('playing');
+      } else {
+        setPreviewStatus('idle');
+      }
+    });
     return () => {
       mounted = false;
+      unsubscribeTts();
+      const state = fishAudioService.getState();
+      if (
+        state.playingMessageId === PREVIEW_MESSAGE_ID ||
+        state.loadingMessageId === PREVIEW_MESSAGE_ID ||
+        state.pausedMessageId === PREVIEW_MESSAGE_ID
+      ) {
+        fishAudioService.stop();
+      }
     };
   }, []);
 
@@ -246,7 +352,98 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     setFishDialogueTtsEnabled(true);
     setFishAutoPlayNarrative(true);
     setFishAutoEmotionEnabled(true);
+    setFishInlineVocalCuesEnabled(true);
     setVoiceRows(buildInitialVoiceRows(characters, activeStory, {}));
+  };
+
+  const selectedPreviewPreset =
+    VOICE_PREVIEW_PRESETS.find((p) => p.id === previewPresetId) || VOICE_PREVIEW_PRESETS[0];
+
+  const previewDraftVoiceMap: Record<string, string> = {};
+  for (const row of voiceRows) {
+    const cleanSpeaker = row.speaker.trim();
+    const cleanRefId = row.referenceId.trim();
+    if (cleanSpeaker && cleanRefId) {
+      previewDraftVoiceMap[cleanSpeaker] = cleanRefId;
+    }
+  }
+
+  const previewPreparedDialogue =
+    previewSpeaker === 'Narrator'
+      ? null
+      : prepareFishAudioDialogue({
+          dialogueText: selectedPreviewPreset.sampleText,
+          speaker: previewSpeaker,
+          narrationText: selectedPreviewPreset.narration,
+          aiEmotion: selectedPreviewPreset.aiEmotion,
+          character:
+            characters.find(
+              (c) => normalizeSpeakerKey(c.name) === normalizeSpeakerKey(previewSpeaker)
+            ) || null,
+          model: fishAudioModel,
+          autoToneEnabled: fishAutoEmotionEnabled,
+          inlineVocalCuesEnabled: fishInlineVocalCuesEnabled,
+        });
+
+  const handleToggleVoicePreview = async () => {
+    setPreviewError(null);
+    if (previewStatus === 'playing' || previewStatus === 'loading') {
+      fishAudioService.stop();
+      return;
+    }
+
+    try {
+      if (previewSpeaker === 'Narrator') {
+        const narratorRefId = resolveNarratorVoiceId(
+          previewDraftVoiceMap,
+          fishNarratorVoiceId.trim(),
+          fishDefaultVoiceId.trim()
+        );
+        await fishAudioService.playNarration({
+          messageId: PREVIEW_MESSAGE_ID,
+          narrationText:
+            'Lantern light flickered across the wet flagstones as footsteps echoed down the corridor.',
+          apiKey: fishAudioApiKey.trim() || undefined,
+          model: fishAudioModel,
+          narratorVoiceIdOverride: narratorRefId,
+          defaultVoiceIdOverride: fishDefaultVoiceId.trim() || undefined,
+          autoToneEnabled: fishAutoEmotionEnabled,
+          forcePlay: true,
+        });
+      } else {
+        const speakerRefId = resolveCharacterVoiceId(
+          previewSpeaker,
+          previewDraftVoiceMap,
+          fishDefaultVoiceId.trim(),
+          fishNarratorVoiceId.trim()
+        );
+        await fishAudioService.togglePlayDialogue({
+          messageId: PREVIEW_MESSAGE_ID,
+          speaker: previewSpeaker,
+          text: selectedPreviewPreset.sampleText,
+          narrationText: selectedPreviewPreset.narration,
+          aiEmotion: selectedPreviewPreset.aiEmotion,
+          character:
+            characters.find(
+              (c) => normalizeSpeakerKey(c.name) === normalizeSpeakerKey(previewSpeaker)
+            ) || null,
+          apiKey: fishAudioApiKey.trim() || undefined,
+          model: fishAudioModel,
+          voiceIdOverride: speakerRefId,
+          defaultVoiceIdOverride: fishDefaultVoiceId.trim() || undefined,
+          customVoiceMap: previewDraftVoiceMap,
+          autoToneEnabled: fishAutoEmotionEnabled,
+          inlineVocalCuesEnabled: fishInlineVocalCuesEnabled,
+          forcePlay: true,
+        });
+      }
+    } catch (err: any) {
+      const msg =
+        err instanceof FishAudioTtsError
+          ? err.message
+          : err?.message || 'Unable to play voice preview. Check your Fish Audio API key and voice ID.';
+      setPreviewError(msg);
+    }
   };
 
   // Effective model calculation
@@ -299,7 +496,9 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
         autoPlayNarrative: fishAutoPlayNarrative,
         characterVoices: nextCharacterVoices,
         autoEmotionEnabled: fishAutoEmotionEnabled,
+        inlineVocalCuesEnabled: fishInlineVocalCuesEnabled,
       });
+      fishAudioService.invalidateCacheForCurrentSettings();
 
       await onSave({
         provider,
@@ -1062,26 +1261,161 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 )}
               </div>
 
-              <label
-                htmlFor="fish-audio-auto-emotion-toggle"
-                className="flex items-start gap-2.5 p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 cursor-pointer hover:border-slate-700 transition-colors"
-              >
-                <input
-                  id="fish-audio-auto-emotion-toggle"
-                  type="checkbox"
-                  checked={fishAutoEmotionEnabled}
-                  onChange={(e) => setFishAutoEmotionEnabled(e.target.checked)}
-                  className="mt-0.5 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/40"
-                />
-                <div className="space-y-0.5">
-                  <span className="block text-xs font-medium text-slate-200">
-                    Automatic Emotional Delivery (<code className="font-mono text-amber-300">[tone]</code> tags)
-                  </span>
-                  <span className="block text-[11px] text-slate-400 leading-relaxed">
-                    Detects sarcasm, warmth, anger, whispers, and pacing from dialogue context without extra AI calls. Applied strictly to Fish Audio speech and never shown or saved in story text.
-                  </span>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label
+                  htmlFor="fish-audio-auto-emotion-toggle"
+                  className="flex items-start gap-2.5 p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 cursor-pointer hover:border-slate-700 transition-colors"
+                >
+                  <input
+                    id="fish-audio-auto-emotion-toggle"
+                    type="checkbox"
+                    checked={fishAutoEmotionEnabled}
+                    onChange={(e) => setFishAutoEmotionEnabled(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/40"
+                  />
+                  <div className="space-y-0.5">
+                    <span className="block text-xs font-medium text-slate-200">
+                      Automatic Emotional Delivery (<code className="font-mono text-amber-300">[tone]</code>)
+                    </span>
+                    <span className="block text-[11px] text-slate-400 leading-relaxed">
+                      Infers relief, warmth, restrained anger, sarcasm, vulnerability, and pacing from full scene context without extra AI calls. Never saved in story text.
+                    </span>
+                  </div>
+                </label>
+
+                <label
+                  htmlFor="fish-audio-inline-cues-toggle"
+                  className="flex items-start gap-2.5 p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 cursor-pointer hover:border-slate-700 transition-colors"
+                >
+                  <input
+                    id="fish-audio-inline-cues-toggle"
+                    type="checkbox"
+                    checked={fishInlineVocalCuesEnabled}
+                    onChange={(e) => setFishInlineVocalCuesEnabled(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/40"
+                  />
+                  <div className="space-y-0.5">
+                    <span className="block text-xs font-medium text-slate-200">
+                      Inline Vocal Cues (<code className="font-mono text-amber-300">[sigh]</code>, <code className="font-mono text-amber-300">[pause]</code>)
+                    </span>
+                    <span className="block text-[11px] text-slate-400 leading-relaxed">
+                      Renders real pauses for <code className="font-mono">[pause]</code>/<code className="font-mono">[long pause]</code> and native Fish Audio tags for sighs, laughs, gasps, and whispers. Unsupported cues are stripped silently.
+                    </span>
+                  </div>
+                </label>
+              </div>
+
+              {/* Voice & Emotional Delivery Preview */}
+              <div className="p-3 rounded-lg bg-slate-900/70 border border-slate-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-semibold text-slate-200 block">
+                      Preview Voice &amp; Emotional Delivery
+                    </span>
+                    <span className="text-[10px] text-slate-400">
+                      Test your current model, voice ID, emotional delivery, and inline vocal cue settings.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleVoicePreview}
+                    className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                      previewStatus === 'playing' || previewStatus === 'loading'
+                        ? 'bg-red-500/15 hover:bg-red-500/25 border-red-500/40 text-red-300'
+                        : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-300'
+                    }`}
+                  >
+                    {previewStatus === 'loading' ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Synthesizing...
+                      </>
+                    ) : previewStatus === 'playing' ? (
+                      <>
+                        <Square className="w-3 h-3 fill-current" />
+                        Stop Preview
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3 h-3 fill-current" />
+                        Preview Audio
+                      </>
+                    )}
+                  </button>
                 </div>
-              </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label
+                      htmlFor="fish-audio-preview-speaker"
+                      className="block text-[10px] text-slate-400 mb-1"
+                    >
+                      Voice / Character
+                    </label>
+                    <select
+                      id="fish-audio-preview-speaker"
+                      value={previewSpeaker}
+                      onChange={(e) => setPreviewSpeaker(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-100"
+                    >
+                      <option value="Narrator">Narrator (Scene Narration)</option>
+                      {voiceRows
+                        .filter((r) => r.speaker.trim() && normalizeSpeakerKey(r.speaker) !== 'narrator')
+                        .map((r) => (
+                          <option key={r.rowId} value={r.speaker}>
+                            {r.speaker}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="fish-audio-preview-preset"
+                      className="block text-[10px] text-slate-400 mb-1"
+                    >
+                      Delivery Scenario
+                    </label>
+                    <select
+                      id="fish-audio-preview-preset"
+                      value={previewPresetId}
+                      disabled={previewSpeaker === 'Narrator'}
+                      onChange={(e) => setPreviewPresetId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-100 disabled:opacity-50"
+                    >
+                      {VOICE_PREVIEW_PRESETS.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="p-2 rounded bg-slate-950/80 border border-slate-800/80 text-[11px] space-y-1">
+                  <p className="text-slate-300 italic">
+                    &quot;
+                    {previewSpeaker === 'Narrator'
+                      ? 'Lantern light flickered across the wet flagstones as footsteps echoed down the corridor.'
+                      : selectedPreviewPreset.sampleText}
+                    &quot;
+                  </p>
+                  {previewPreparedDialogue && (
+                    <p className="text-[10px] font-mono text-amber-300/90 break-words">
+                      TTS Plan ({previewPreparedDialogue.deliveryPlan.steps.length} step
+                      {previewPreparedDialogue.deliveryPlan.steps.length === 1 ? '' : 's'}):{' '}
+                      {previewPreparedDialogue.ttsText}
+                    </p>
+                  )}
+                </div>
+
+                {previewError && (
+                  <div className="p-2 rounded-lg bg-red-950/50 border border-red-800/60 text-[11px] text-red-200 flex items-start gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                    <span>{previewError}</span>
+                  </div>
+                )}
+              </div>
 
               {/* Character-to-Voice Reference ID Editor */}
               <div className="pt-2 border-t border-slate-800/80 space-y-2">

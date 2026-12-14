@@ -280,6 +280,7 @@ The player selected "Continue Scene" to advance to the NEXT chronological story 
 - Generate genuinely NEW story progression: new dialogue, character reactions, physical actions, emotional shifts, observations, or natural scene developments that occur AFTER the latest completed beat.
 - Do NOT repeat sentences, dialogue lines, gestures, questions, or narrative beats that have already occurred in the immediately preceding turn or earlier conversation.
 - Preserve established character personalities, relationships, physical setting, and scene continuity without forcing abrupt or artificial plot twists.
+- Keep continuing dialogue direct, natural, and grounded in the immediate moment—do not pad a Continue Scene beat with speeches, cryptic remarks, or dramatic closing lines, and actively apply any Active Player AI Direction.
 - Do NOT treat "Continue Scene" as words spoken aloud by the protagonist.
 - If the scene flows naturally without requiring an immediate player decision, returning "choices": [] is acceptable; if a meaningful decision point or direct question arises, provide contextual player options.`;
 }

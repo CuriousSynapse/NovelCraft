@@ -9,6 +9,11 @@ import {
 } from '../types/vn';
 import { collectEffectiveBookDeviations } from './canonKnowledgeService';
 import { StoryMemoryState } from '../types/vn';
+import {
+  buildCheckableCanonFacts,
+  detectTextContradictionAgainstCanonFact,
+  extractReferencedEntityNames,
+} from './canonFactsAuthority';
 
 const HOGWARTS_HOUSES = ['Gryffindor', 'Slytherin', 'Ravenclaw', 'Hufflepuff'] as const;
 
@@ -140,19 +145,27 @@ export function validateTurnAgainstCanon(params: {
   storyBibleText?: string;
   gameBibleText?: string;
   storyMemory?: StoryMemoryState | null;
+  bookCanonRules?: string[];
+  playerAction?: string;
+  recentHistory?: Array<{ speaker?: string; dialogue?: string; narration?: string }>;
   autoCorrectUnambiguous?: boolean;
 }): {
   validatedTurn: StoryTurn;
   report: CanonValidationReport;
   requiresUserConfirmation: boolean;
+  correctionFeedback?: string;
 } {
   const autoCorrect = params.autoCorrectUnambiguous ?? params.bookConfig.adherenceMode === 'strict_canon';
+  const normalizedBookCanonRules = (params.bookCanonRules || [])
+    .map((r) => (typeof r === 'string' ? r.trim() : ''))
+    .filter((r) => r.length > 0);
+  const universeCanonActive = Boolean(
+    params.collection &&
+      params.bookConfig.enabled &&
+      params.bookConfig.adherenceMode !== 'disabled'
+  );
 
-  if (
-    !params.collection ||
-    !params.bookConfig.enabled ||
-    params.bookConfig.adherenceMode === 'disabled'
-  ) {
+  if (!universeCanonActive && normalizedBookCanonRules.length === 0) {
     return {
       validatedTurn: params.turn,
       report: {
@@ -167,13 +180,15 @@ export function validateTurnAgainstCanon(params: {
     };
   }
 
-  const effectiveDeviations: BookCanonDeviation[] = collectEffectiveBookDeviations({
-    collection: params.collection,
-    bookConfig: params.bookConfig,
-    storyBibleText: params.storyBibleText,
-    gameBibleText: params.gameBibleText,
-    storyMemory: params.storyMemory,
-  });
+  const effectiveDeviations: BookCanonDeviation[] = universeCanonActive
+    ? collectEffectiveBookDeviations({
+        collection: params.collection,
+        bookConfig: params.bookConfig,
+        storyBibleText: params.storyBibleText,
+        gameBibleText: params.gameBibleText,
+        storyMemory: params.storyMemory,
+      })
+    : [];
 
   const devByCharAndAttr = new Map<string, BookCanonDeviation>();
   for (const dev of effectiveDeviations) {
@@ -192,9 +207,9 @@ export function validateTurnAgainstCanon(params: {
   let auOverridesRespectedCount = 0;
 
   // Check Hogwarts house attributions for all canonical characters present or named in the turn
-  const houseChars = params.collection.entries.filter(
-    (e) => e.category === 'character' && e.attributes?.house
-  );
+  const houseChars = universeCanonActive && params.collection
+    ? params.collection.entries.filter((e) => e.category === 'character' && e.attributes?.house)
+    : [];
 
   for (const entry of houseChars) {
     const canonicalHouse = entry.attributes.house;
@@ -289,6 +304,98 @@ export function validateTurnAgainstCanon(params: {
     }
   }
 
+  // Check explicit Tier 1–2 Book Canon Facts, Book AU Overrides, and custom relationship entries
+  // (e.g., preventing casual denials like "No, she never looked at me that way" when Canon Facts
+  // establish that Pansy Parkinson is romantically interested in Draco Malfoy).
+  const checkableFacts = buildCheckableCanonFacts({
+    bookCanonRules: normalizedBookCanonRules,
+    effectiveDeviations,
+    entries: universeCanonActive && params.collection ? params.collection.entries : [],
+    allKnownEntries: params.collection?.entries || [],
+  });
+
+  const contextCorpus = [
+    params.playerAction || '',
+    ...(params.recentHistory || [])
+      .slice(-6)
+      .map((h) => [h.speaker, h.narration, h.dialogue].filter(Boolean).join(' ')),
+  ].join(' ');
+  const contextMentionedEntities = extractReferencedEntityNames(
+    contextCorpus,
+    params.collection?.entries || []
+  );
+
+  const turnTextBlocks: Array<{ text: string; speaker?: string }> = [];
+  if (Array.isArray(workingTurn.segments) && workingTurn.segments.length > 0) {
+    for (const seg of workingTurn.segments) {
+      if (seg.narration?.trim()) {
+        turnTextBlocks.push({ text: seg.narration });
+      }
+      if (seg.text?.trim()) {
+        turnTextBlocks.push({ text: seg.text, speaker: seg.speaker || workingTurn.speaker });
+      }
+    }
+  } else {
+    if (workingTurn.narration?.trim()) {
+      turnTextBlocks.push({ text: workingTurn.narration });
+    }
+    if (workingTurn.dialogue?.trim()) {
+      turnTextBlocks.push({ text: workingTurn.dialogue, speaker: workingTurn.speaker });
+    }
+  }
+
+  const seenFactContradictions = new Set<string>();
+  for (const fact of checkableFacts) {
+    if (!fact.isRomanticOrAttraction) continue;
+    for (const block of turnTextBlocks) {
+      const hit = detectTextContradictionAgainstCanonFact({
+        fact,
+        text: block.text,
+        speaker: block.speaker,
+        contextMentionedEntities,
+        allowObliviousFraming: true,
+      });
+      if (!hit) continue;
+      const dedupKey = `${fact.id}::${normalizeName(hit.matchedExcerpt)}`;
+      if (seenFactContradictions.has(dedupKey)) continue;
+      seenFactContradictions.add(dedupKey);
+      unresolvedAmbiguousCount++;
+      contradictions.push({
+        id: `canon_fact_${fact.id}_${Date.now()}`,
+        entityId: fact.id,
+        entityName: fact.primaryEntity || fact.label,
+        category: 'character',
+        attributeKey: fact.attributeKey || 'relationship',
+        canonicalValue: fact.factText,
+        detectedValue: hit.matchedExcerpt,
+        detectedExcerpt: hit.matchedExcerpt,
+        severity: 'ambiguous_review',
+        isIntentionalAuOverride: false,
+        autoCorrected: false,
+        reason: hit.explanation,
+        sourceReference:
+          fact.sourceKind === 'book_canon_rule'
+            ? 'Book Canon Facts & Rules'
+            : fact.sourceKind === 'book_au_override'
+            ? 'Book-Specific AU Override'
+            : 'Canon Knowledge Base',
+      });
+    }
+  }
+
+  const relationshipContradictions = contradictions.filter(
+    (c) => !c.autoCorrected && c.attributeKey !== 'house'
+  );
+  const correctionFeedback =
+    relationshipContradictions.length > 0
+      ? `[CANON FACT CORRECTION REQUIRED — DO NOT CONTRADICT ESTABLISHED BOOK CANON FACTS]:\n${relationshipContradictions
+          .map(
+            (c, i) =>
+              `${i + 1}. Established Canon Fact: "${c.canonicalValue}" — Your previous draft contradicted it with: "${c.detectedExcerpt}". Rewrite this beat so dialogue, narration, and character awareness remain faithful to the established Canon Fact (do NOT casually deny or erase established feelings/relationships without explicit story basis).`
+          )
+          .join('\n')}`
+      : undefined;
+
   return {
     validatedTurn: workingTurn,
     report: {
@@ -300,6 +407,7 @@ export function validateTurnAgainstCanon(params: {
       auOverridesRespectedCount,
     },
     requiresUserConfirmation: unresolvedAmbiguousCount > 0,
+    ...(correctionFeedback ? { correctionFeedback } : {}),
   };
 }
 

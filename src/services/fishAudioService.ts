@@ -12,7 +12,9 @@ import { CharacterAsset } from '../types/vn';
 import {
   PreviousTtsToneContext,
   RecentDialogueTurnContext,
+  TtsDeliveryPlan,
   TtsManualToneSelection,
+  TtsSpeechStep,
   TtsToneResolution,
   prepareFishAudioDialogue,
   prepareFishAudioNarration,
@@ -24,7 +26,9 @@ export { stripStageDirectionsForTts, stripMarkdownForNarrationTts };
 export type {
   PreviousTtsToneContext,
   RecentDialogueTurnContext,
+  TtsDeliveryPlan,
   TtsManualToneSelection,
+  TtsSpeechStep,
   TtsToneResolution,
 };
 
@@ -125,6 +129,11 @@ export interface ResolvedClipDescriptor {
   ttsDirectedText: string;
   fingerprint: string;
   resolution: TtsToneResolution;
+  deliveryPlan?: TtsDeliveryPlan;
+  hasPlayableAudio: boolean;
+  autoToneEnabled: boolean;
+  inlineVocalCuesEnabled: boolean;
+  hasManualToneOverride: boolean;
   enabled: boolean;
   isPlayerDialogue: boolean;
 }
@@ -142,6 +151,7 @@ export interface PlayPreparedClipResult {
   action: 'playing' | 'stopped' | 'disabled' | 'skipped_player_boundary';
   fromCache: boolean;
   appliedTone?: TtsToneResolution;
+  deliveryPlan?: TtsDeliveryPlan;
   completionPromise?: Promise<ClipCompletionOutcome>;
 }
 
@@ -163,6 +173,9 @@ interface CacheEntry {
   speaker?: string;
   fingerprint: string;
   resolution?: TtsToneResolution;
+  autoToneEnabled?: boolean;
+  inlineVocalCuesEnabled?: boolean;
+  hasManualToneOverride?: boolean;
   cachedAt: number;
 }
 
@@ -174,6 +187,8 @@ export interface FishAudioServiceDeps {
   revokeObjectURL?: (url: string) => void;
   storage?: StorageLike | null;
   loadSettings?: () => FishAudioStoredSettings;
+  /** Optional multiplier for `[pause]` / `[long pause]` durations (defaults to 1.0 real milliseconds) */
+  pauseDurationScale?: number;
 }
 
 export interface PlayDialogueOptions {
@@ -196,6 +211,7 @@ export interface PlayDialogueOptions {
   previousTtsTone?: PreviousTtsToneContext | null;
   relationshipHints?: string[];
   autoToneEnabled?: boolean;
+  inlineVocalCuesEnabled?: boolean;
   toneOverride?: TtsManualToneSelection | null;
   forcePlay?: boolean;
 }
@@ -233,6 +249,13 @@ export class FishAudioService {
   private activeAudio: AudioPlayerLike | null = null;
   private activeObjectUrl: string | null = null;
   private activeClipEndResolver: ((outcome: ClipCompletionOutcome) => void) | null = null;
+  private activePauseState: {
+    timer: ReturnType<typeof setTimeout> | null;
+    remainingMs: number;
+    startedAt: number;
+    paused: boolean;
+    resolve: (outcome: ClipCompletionOutcome) => void;
+  } | null = null;
   private state: FishAudioPlaybackState = {
     loadingMessageId: null,
     playingMessageId: null,
@@ -254,6 +277,7 @@ export class FishAudioService {
   private createObjectURL: (blob: Blob) => string;
   private revokeObjectURL: (url: string) => void;
   private loadSettingsFn: () => FishAudioStoredSettings;
+  private pauseDurationScale: number;
 
   constructor(deps?: FishAudioServiceDeps) {
     this.fetchFn = deps?.fetchFn || ((...args) => globalThis.fetch(...args));
@@ -278,6 +302,10 @@ export class FishAudioService {
       });
     this.loadSettingsFn =
       deps?.loadSettings || (() => loadFishAudioSettings(deps?.storage));
+    this.pauseDurationScale =
+      typeof deps?.pauseDurationScale === 'number' && deps.pauseDurationScale >= 0
+        ? deps.pauseDurationScale
+        : 1;
   }
 
   getState(): FishAudioPlaybackState {
@@ -334,7 +362,50 @@ export class FishAudioService {
     }
   }
 
+  private clearActivePause(outcome: ClipCompletionOutcome = 'cancelled') {
+    const pauseState = this.activePauseState;
+    if (!pauseState) return;
+    this.activePauseState = null;
+    if (pauseState.timer) {
+      clearTimeout(pauseState.timer);
+      pauseState.timer = null;
+    }
+    pauseState.resolve(outcome);
+  }
+
+  private waitForPauseStep(
+    durationMs: number,
+    requestToken: number
+  ): Promise<ClipCompletionOutcome> {
+    const scaledMs = Math.max(0, Math.round(durationMs * this.pauseDurationScale));
+    if (requestToken !== this.requestCounter) {
+      return Promise.resolve('cancelled');
+    }
+    if (scaledMs <= 0) {
+      return Promise.resolve('ended');
+    }
+
+    return new Promise<ClipCompletionOutcome>((resolve) => {
+      const state = {
+        timer: null as ReturnType<typeof setTimeout> | null,
+        remainingMs: scaledMs,
+        startedAt: Date.now(),
+        paused: false,
+        resolve,
+      };
+      this.activePauseState = state;
+      state.timer = setTimeout(() => {
+        if (this.activePauseState === state) {
+          this.activePauseState = null;
+          state.timer = null;
+          resolve(requestToken === this.requestCounter ? 'ended' : 'cancelled');
+        }
+      }, scaledMs);
+    });
+  }
+
   private cleanupActiveAudioOnly(completionOutcome: ClipCompletionOutcome = 'cancelled') {
+    this.clearActivePause(completionOutcome);
     this.settleActiveClip(completionOutcome);
 
     if (this.activeAudio) {
@@ -360,12 +431,35 @@ export class FishAudioService {
   }
 
   /**
-   * Pauses the active TTS playback while preserving playback position (`currentTime`)
-   * and queued sequence state so `resume()` can continue seamlessly.
+   * Pauses the active TTS playback while preserving playback position (`currentTime`),
+   * remaining `[pause]` silence duration, and queued sequence state so `resume()` can
+   * continue seamlessly.
    */
   pause(): { action: 'paused' | 'idle'; messageId: string | null } {
     const activeId = this.state.playingMessageId;
-    if (!this.activeAudio || !activeId) {
+    if (!activeId) {
+      return { action: 'idle', messageId: null };
+    }
+
+    if (this.activePauseState && !this.activePauseState.paused) {
+      const elapsed = Date.now() - this.activePauseState.startedAt;
+      this.activePauseState.remainingMs = Math.max(
+        0,
+        this.activePauseState.remainingMs - elapsed
+      );
+      if (this.activePauseState.timer) {
+        clearTimeout(this.activePauseState.timer);
+        this.activePauseState.timer = null;
+      }
+      this.activePauseState.paused = true;
+      this.updateState({
+        playingMessageId: null,
+        pausedMessageId: activeId,
+      });
+      return { action: 'paused', messageId: activeId };
+    }
+
+    if (!this.activeAudio) {
       return { action: 'idle', messageId: null };
     }
 
@@ -383,16 +477,39 @@ export class FishAudioService {
   }
 
   /**
-   * Resumes previously paused TTS playback from its preserved position.
+   * Resumes previously paused TTS playback from its preserved audio position or silence gap.
    */
   async resume(): Promise<{ action: 'resumed' | 'idle'; messageId: string | null }> {
     const pausedId = this.state.pausedMessageId;
-    if (!this.activeAudio || !pausedId) {
+    if (!pausedId) {
       return { action: 'idle', messageId: null };
     }
 
     if (this.muted) {
       this.setMuted(false);
+    }
+
+    if (this.activePauseState && this.activePauseState.paused) {
+      const state = this.activePauseState;
+      const myReqToken = this.requestCounter;
+      state.paused = false;
+      state.startedAt = Date.now();
+      this.updateState({
+        playingMessageId: pausedId,
+        pausedMessageId: null,
+      });
+      state.timer = setTimeout(() => {
+        if (this.activePauseState === state) {
+          this.activePauseState = null;
+          state.timer = null;
+          state.resolve(myReqToken === this.requestCounter ? 'ended' : 'cancelled');
+        }
+      }, Math.max(0, state.remainingMs));
+      return { action: 'resumed', messageId: pausedId };
+    }
+
+    if (!this.activeAudio) {
+      return { action: 'idle', messageId: null };
     }
 
     this.updateState({
@@ -515,7 +632,9 @@ export class FishAudioService {
   }
 
   /**
-   * Invalidates cached clips that no longer match current Fish Audio voice/model settings.
+   * Selectively invalidates ONLY cached clips whose Fish Audio voice, model, or delivery
+   * settings (auto-emotion / inline vocal cues) no longer match current settings.
+   * Unaffected characters' cached audio remains intact.
    */
   invalidateCacheForCurrentSettings(): number {
     const settings = this.loadSettingsFn();
@@ -527,6 +646,8 @@ export class FishAudioService {
       settings.narratorVoiceId,
       settings.defaultVoiceId
     );
+    const effectiveAutoEmotion = settings.autoEmotionEnabled !== false;
+    const effectiveInlineCues = settings.inlineVocalCuesEnabled !== false;
 
     return this.invalidateCacheEntries((entry) => {
       if (entry.model !== effectiveModel) return true;
@@ -539,7 +660,22 @@ export class FishAudioService {
         settings.defaultVoiceId,
         settings.narratorVoiceId
       );
-      return entry.voiceId !== expectedVoiceId;
+      if (entry.voiceId !== expectedVoiceId) return true;
+
+      if (
+        !entry.hasManualToneOverride &&
+        typeof entry.autoToneEnabled === 'boolean' &&
+        entry.autoToneEnabled !== effectiveAutoEmotion
+      ) {
+        return true;
+      }
+      if (
+        typeof entry.inlineVocalCuesEnabled === 'boolean' &&
+        entry.inlineVocalCuesEnabled !== effectiveInlineCues
+      ) {
+        return true;
+      }
+      return false;
     });
   }
 
@@ -584,7 +720,8 @@ export class FishAudioService {
     messageId: string,
     blob: Blob,
     requestToken: number,
-    mode: FishAudioSegmentMode
+    mode: FishAudioSegmentMode,
+    options?: { keepPlayingStateOnEnd?: boolean }
   ): Promise<{ completionPromise: Promise<ClipCompletionOutcome> }> {
     if (requestToken !== this.requestCounter) {
       return { completionPromise: Promise.resolve('cancelled') };
@@ -604,12 +741,14 @@ export class FishAudioService {
     audio.onended = () => {
       if (this.activeAudio === audio) {
         this.cleanupActiveAudioOnly('ended');
-        this.updateState({
-          loadingMessageId: null,
-          playingMessageId: null,
-          pausedMessageId: null,
-          ...(this.state.sequenceActive ? {} : { activeMode: null }),
-        });
+        if (!options?.keepPlayingStateOnEnd) {
+          this.updateState({
+            loadingMessageId: null,
+            playingMessageId: null,
+            pausedMessageId: null,
+            ...(this.state.sequenceActive ? {} : { activeMode: null }),
+          });
+        }
       }
     };
 
@@ -661,6 +800,9 @@ export class FishAudioService {
     referenceId: string;
     effectiveModel: FishAudioModel;
     resolution: TtsToneResolution;
+    autoToneEnabled?: boolean;
+    inlineVocalCuesEnabled?: boolean;
+    hasManualToneOverride?: boolean;
     apiKey?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
@@ -673,6 +815,9 @@ export class FishAudioService {
       referenceId,
       effectiveModel,
       resolution,
+      autoToneEnabled,
+      inlineVocalCuesEnabled,
+      hasManualToneOverride,
       apiKey,
       signal,
       timeoutMs = DEFAULT_TTS_REQUEST_TIMEOUT_MS,
@@ -825,6 +970,9 @@ export class FishAudioService {
           speaker,
           fingerprint,
           resolution,
+          autoToneEnabled,
+          inlineVocalCuesEnabled,
+          hasManualToneOverride,
           cachedAt: Date.now(),
         };
         this.setCachedEntry(messageId, entry);
@@ -904,6 +1052,10 @@ export class FishAudioService {
     referenceId: string;
     effectiveModel: FishAudioModel;
     resolution: TtsToneResolution;
+    deliveryPlan?: TtsDeliveryPlan;
+    autoToneEnabled?: boolean;
+    inlineVocalCuesEnabled?: boolean;
+    hasManualToneOverride?: boolean;
     apiKey?: string;
     cancelSequence?: boolean;
     signal?: AbortSignal;
@@ -912,6 +1064,7 @@ export class FishAudioService {
     action: 'playing' | 'stopped';
     fromCache: boolean;
     appliedTone?: TtsToneResolution;
+    deliveryPlan?: TtsDeliveryPlan;
     completionPromise?: Promise<ClipCompletionOutcome>;
   }> {
     const {
@@ -922,6 +1075,10 @@ export class FishAudioService {
       referenceId,
       effectiveModel,
       resolution,
+      deliveryPlan,
+      autoToneEnabled,
+      inlineVocalCuesEnabled,
+      hasManualToneOverride,
       apiKey,
       cancelSequence = true,
       signal,
@@ -959,11 +1116,41 @@ export class FishAudioService {
     this.cleanupActiveAudioOnly('cancelled');
     const requestToken = ++this.requestCounter;
 
+    const isMultiStepPlan = Boolean(
+      deliveryPlan &&
+        (deliveryPlan.steps.length > 1 ||
+          (deliveryPlan.steps.length === 1 && deliveryPlan.steps[0].kind === 'pause'))
+    );
+
+    if (isMultiStepPlan && deliveryPlan) {
+      return this.synthesizeAndPlayDeliveryPlan({
+        mode,
+        messageId,
+        speaker,
+        referenceId,
+        effectiveModel,
+        resolution,
+        deliveryPlan,
+        autoToneEnabled,
+        inlineVocalCuesEnabled,
+        hasManualToneOverride,
+        apiKey,
+        requestToken,
+        signal,
+        timeoutMs,
+      });
+    }
+
+    const effectiveDirectedText =
+      deliveryPlan?.steps.length === 1 && deliveryPlan.steps[0].kind === 'speech'
+        ? deliveryPlan.steps[0].ttsText
+        : ttsDirectedText;
+
     const fingerprint = buildAudioClipFingerprint({
       mode,
       model: effectiveModel,
       voiceId: referenceId,
-      ttsDirectedText,
+      ttsDirectedText: effectiveDirectedText,
     });
 
     // Check in-memory Blob cache first (validating mode, text, voiceId, AND model via fingerprint)
@@ -980,6 +1167,7 @@ export class FishAudioService {
         action: 'playing',
         fromCache: true,
         appliedTone: cached.resolution || resolution,
+        deliveryPlan,
         completionPromise,
       };
     }
@@ -1014,10 +1202,13 @@ export class FishAudioService {
         mode,
         messageId,
         speaker,
-        ttsDirectedText,
+        ttsDirectedText: effectiveDirectedText,
         referenceId,
         effectiveModel,
         resolution,
+        autoToneEnabled,
+        inlineVocalCuesEnabled,
+        hasManualToneOverride,
         apiKey,
         signal: playbackAbortController.signal,
         timeoutMs,
@@ -1074,6 +1265,263 @@ export class FishAudioService {
       action: 'playing',
       fromCache: false,
       appliedTone: entry.resolution || resolution,
+      deliveryPlan,
+      completionPromise,
+    };
+  }
+
+  /**
+   * Executes a multi-step TTS delivery plan (e.g., speech -> real silence pause -> speech,
+   * or mid-line emotional/whisper delivery shifts) in strict chronological order, pre-fetching
+   * later segments in parallel while earlier segments play so transitions feel seamless.
+   */
+  private async synthesizeAndPlayDeliveryPlan(params: {
+    mode: FishAudioSegmentMode;
+    messageId: string;
+    speaker?: string;
+    referenceId: string;
+    effectiveModel: FishAudioModel;
+    resolution: TtsToneResolution;
+    deliveryPlan: TtsDeliveryPlan;
+    autoToneEnabled?: boolean;
+    inlineVocalCuesEnabled?: boolean;
+    hasManualToneOverride?: boolean;
+    apiKey?: string;
+    requestToken: number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<{
+    action: 'playing' | 'stopped';
+    fromCache: boolean;
+    appliedTone?: TtsToneResolution;
+    deliveryPlan: TtsDeliveryPlan;
+    completionPromise?: Promise<ClipCompletionOutcome>;
+  }> {
+    const {
+      mode,
+      messageId,
+      speaker,
+      referenceId,
+      effectiveModel,
+      resolution,
+      deliveryPlan,
+      autoToneEnabled,
+      inlineVocalCuesEnabled,
+      hasManualToneOverride,
+      apiKey,
+      requestToken,
+      signal,
+      timeoutMs,
+    } = params;
+
+    const speechSteps = deliveryPlan.steps.filter(
+      (s): s is TtsSpeechStep => s.kind === 'speech'
+    );
+    if (speechSteps.length === 0) {
+      return { action: 'stopped', fromCache: false, deliveryPlan };
+    }
+
+    const stepFingerprints = new Map<number, string>();
+    let allCached = true;
+    for (const s of speechSteps) {
+      const fp = buildAudioClipFingerprint({
+        mode,
+        model: effectiveModel,
+        voiceId: referenceId,
+        ttsDirectedText: s.ttsText,
+      });
+      stepFingerprints.set(s.index, fp);
+      if (!this.audioCache.has(fp)) {
+        allCached = false;
+      }
+    }
+
+    const playbackAbortController = new AbortController();
+    this.activePlaybackAbortController = playbackAbortController;
+    const onExternalAbort = () => {
+      try {
+        playbackAbortController.abort();
+      } catch {
+        // ignore
+      }
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onExternalAbort();
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const cleanupController = () => {
+      if (signal) {
+        signal.removeEventListener('abort', onExternalAbort);
+      }
+      if (this.activePlaybackAbortController === playbackAbortController) {
+        this.activePlaybackAbortController = null;
+      }
+    };
+
+    if (!allCached) {
+      this.updateState({
+        loadingMessageId: messageId,
+        playingMessageId: null,
+        pausedMessageId: null,
+        activeMode: mode,
+      });
+    }
+
+    // Start fetching every uncached speech segment in parallel so subsequent segments after a
+    // pause or tone shift are ready immediately without awkward network lag.
+    const stepPromises = new Map<number, Promise<CacheEntry>>();
+    for (const s of speechSteps) {
+      const p = this.fetchSynthesizedBlob({
+        mode,
+        messageId,
+        speaker,
+        ttsDirectedText: s.ttsText,
+        referenceId,
+        effectiveModel,
+        resolution: s.resolution,
+        autoToneEnabled,
+        inlineVocalCuesEnabled,
+        hasManualToneOverride,
+        apiKey,
+        signal: playbackAbortController.signal,
+        timeoutMs,
+      });
+      // Prevent unhandled rejection if an earlier step cancels or errors first
+      p.catch(() => {});
+      stepPromises.set(s.index, p);
+    }
+
+    // Wait for the first speech step before entering 'playing' state so errors surface synchronously
+    let firstEntry: CacheEntry;
+    try {
+      firstEntry = await stepPromises.get(speechSteps[0].index)!;
+    } catch (err: any) {
+      cleanupController();
+      if (
+        requestToken !== this.requestCounter ||
+        err?.name === 'AbortError' ||
+        signal?.aborted
+      ) {
+        if (requestToken === this.requestCounter) {
+          this.updateState({
+            loadingMessageId: null,
+            playingMessageId: null,
+            pausedMessageId: null,
+            activeMode: null,
+          });
+        }
+        return { action: 'stopped', fromCache: false, deliveryPlan };
+      }
+      this.updateState({
+        loadingMessageId: null,
+        playingMessageId: null,
+        pausedMessageId: null,
+        activeMode: null,
+      });
+      throw err;
+    }
+
+    if (requestToken !== this.requestCounter || signal?.aborted) {
+      cleanupController();
+      return { action: 'stopped', fromCache: false, deliveryPlan };
+    }
+
+    const firstStepFp = stepFingerprints.get(speechSteps[0].index);
+    if (firstStepFp) {
+      this.messageIdToFingerprint.set(messageId, firstStepFp);
+    }
+
+    // Find the first step in deliveryPlan to start playing immediately
+    const steps = deliveryPlan.steps;
+    const firstStepIndex = steps.findIndex((st) => st.kind === 'speech');
+    const isOnlyStep = firstStepIndex === steps.length - 1;
+
+    const firstPlay = await this.playBlob(
+      messageId,
+      firstEntry.blob,
+      requestToken,
+      mode,
+      { keepPlayingStateOnEnd: !isOnlyStep }
+    );
+
+    const completionPromise: Promise<ClipCompletionOutcome> = (async () => {
+      try {
+        let outcome = await firstPlay.completionPromise;
+        if (outcome !== 'ended' || requestToken !== this.requestCounter) {
+          return outcome;
+        }
+
+        for (let idx = firstStepIndex + 1; idx < steps.length; idx++) {
+          if (requestToken !== this.requestCounter || signal?.aborted) {
+            return 'cancelled';
+          }
+          const step = steps[idx];
+          const isLastStep = idx === steps.length - 1;
+
+          if (step.kind === 'pause') {
+            outcome = await this.waitForPauseStep(step.durationMs, requestToken);
+            if (outcome !== 'ended' || requestToken !== this.requestCounter) {
+              return outcome;
+            }
+            continue;
+          }
+
+          // Speech step
+          let segEntry: CacheEntry;
+          try {
+            segEntry = await stepPromises.get(step.index)!;
+          } catch {
+            if (requestToken === this.requestCounter) {
+              this.updateState({
+                loadingMessageId: null,
+                playingMessageId: null,
+                pausedMessageId: null,
+                activeMode: null,
+              });
+            }
+            return requestToken === this.requestCounter ? 'error' : 'cancelled';
+          }
+
+          if (requestToken !== this.requestCounter || signal?.aborted) {
+            return 'cancelled';
+          }
+
+          const segPlay = await this.playBlob(
+            messageId,
+            segEntry.blob,
+            requestToken,
+            mode,
+            { keepPlayingStateOnEnd: !isLastStep }
+          );
+          outcome = await segPlay.completionPromise;
+          if (outcome !== 'ended' || requestToken !== this.requestCounter) {
+            return outcome;
+          }
+        }
+
+        if (requestToken === this.requestCounter) {
+          this.updateState({
+            loadingMessageId: null,
+            playingMessageId: null,
+            pausedMessageId: null,
+            ...(this.state.sequenceActive ? {} : { activeMode: null }),
+          });
+        }
+        return 'ended';
+      } finally {
+        cleanupController();
+      }
+    })();
+
+    return {
+      action: 'playing',
+      fromCache: allCached,
+      appliedTone: firstEntry.resolution || resolution,
+      deliveryPlan,
       completionPromise,
     };
   }
@@ -1091,6 +1539,14 @@ export class FishAudioService {
         ? options.autoToneEnabled
         : storedSettings.autoEmotionEnabled !== false;
 
+    const effectiveInlineCues =
+      typeof options.inlineVocalCuesEnabled === 'boolean'
+        ? options.inlineVocalCuesEnabled
+        : storedSettings.inlineVocalCuesEnabled !== false;
+
+    const manualNorm = options.toneOverride?.trim().toLowerCase();
+    const hasManualToneOverride = Boolean(manualNorm && manualNorm !== 'auto');
+
     const prepared = prepareFishAudioDialogue({
       dialogueText: options.text,
       speaker: options.speaker,
@@ -1105,6 +1561,7 @@ export class FishAudioService {
       relationshipHints: options.relationshipHints,
       model: effectiveModel,
       autoToneEnabled: effectiveAutoTone,
+      inlineVocalCuesEnabled: effectiveInlineCues,
       manualToneOverride: options.toneOverride,
     });
 
@@ -1127,6 +1584,9 @@ export class FishAudioService {
     return {
       storedSettings,
       effectiveModel,
+      effectiveAutoTone,
+      effectiveInlineCues,
+      hasManualToneOverride,
       prepared,
       referenceId,
     };
@@ -1144,6 +1604,9 @@ export class FishAudioService {
       typeof options.autoToneEnabled === 'boolean'
         ? options.autoToneEnabled
         : storedSettings.autoEmotionEnabled !== false;
+
+    const manualNorm = options.toneOverride?.trim().toLowerCase();
+    const hasManualToneOverride = Boolean(manualNorm && manualNorm !== 'auto');
 
     const prepared = prepareFishAudioNarration({
       narrationText: options.narrationText,
@@ -1167,6 +1630,8 @@ export class FishAudioService {
     return {
       storedSettings,
       effectiveModel,
+      effectiveAutoTone,
+      hasManualToneOverride,
       prepared,
       referenceId,
     };
@@ -1174,13 +1639,19 @@ export class FishAudioService {
 
   /**
    * Resolves a FishAudioSequenceItem into its canonical synthesis descriptor (voice, model,
-   * directed text, fingerprint, enabled flag, and player-dialogue boundary check) without
-   * triggering any network request or playback side effects.
+   * directed text, delivery plan, fingerprint, enabled flag, and player-dialogue boundary check)
+   * without triggering any network request or playback side effects.
    */
   resolveClipDescriptor(item: FishAudioSequenceItem): ResolvedClipDescriptor {
     if (item.mode === 'narrative') {
-      const { storedSettings, effectiveModel, prepared, referenceId } =
-        this.resolveNarrationClipParams(item);
+      const {
+        storedSettings,
+        effectiveModel,
+        effectiveAutoTone,
+        hasManualToneOverride,
+        prepared,
+        referenceId,
+      } = this.resolveNarrationClipParams(item);
       const fingerprint = buildAudioClipFingerprint({
         mode: 'narrative',
         model: effectiveModel,
@@ -1197,13 +1668,25 @@ export class FishAudioService {
         ttsDirectedText: prepared.ttsText,
         fingerprint,
         resolution: prepared.resolution,
+        hasPlayableAudio: Boolean(prepared.cleanSpokenText),
+        autoToneEnabled: effectiveAutoTone,
+        inlineVocalCuesEnabled: false,
+        hasManualToneOverride,
         enabled: Boolean(item.forcePlay || storedSettings.narrativeTtsEnabled !== false),
         isPlayerDialogue: false,
       };
     }
 
-    const { storedSettings, effectiveModel, prepared, referenceId } =
-      this.resolveDialogueClipParams(item);
+    const {
+      storedSettings,
+      effectiveModel,
+      effectiveAutoTone,
+      effectiveInlineCues,
+      hasManualToneOverride,
+      prepared,
+      referenceId,
+    } = this.resolveDialogueClipParams(item);
+    const hasSpeechStep = prepared.deliveryPlan.steps.some((s) => s.kind === 'speech');
     const fingerprint = buildAudioClipFingerprint({
       mode: 'dialogue',
       model: effectiveModel,
@@ -1220,26 +1703,55 @@ export class FishAudioService {
       ttsDirectedText: prepared.ttsText,
       fingerprint,
       resolution: prepared.resolution,
+      deliveryPlan: prepared.deliveryPlan,
+      hasPlayableAudio: Boolean(prepared.cleanSpokenText) || hasSpeechStep,
+      autoToneEnabled: effectiveAutoTone,
+      inlineVocalCuesEnabled: effectiveInlineCues,
+      hasManualToneOverride,
       enabled: Boolean(item.forcePlay || storedSettings.dialogueTtsEnabled !== false),
       isPlayerDialogue: Boolean(item.isProtagonist),
     };
   }
 
   /**
-   * Returns true if the exact clip (matching beat/text/voice/model) is already cached and ready
-   * for immediate zero-delay playback.
+   * Returns true if the exact clip (including ALL speech segments of a multi-segment delivery plan)
+   * is already cached and ready for immediate zero-delay playback.
    */
   isClipPrepared(item: FishAudioSequenceItem): boolean {
     const desc = this.resolveClipDescriptor(item);
-    if (desc.isPlayerDialogue || !desc.enabled || !desc.cleanSpokenText) {
+    if (desc.isPlayerDialogue || !desc.enabled || !desc.hasPlayableAudio) {
       return false;
+    }
+    const speechSteps =
+      desc.deliveryPlan?.steps.filter((s): s is TtsSpeechStep => s.kind === 'speech') || [];
+    if (speechSteps.length > 1) {
+      return speechSteps.every((step) =>
+        this.audioCache.has(
+          buildAudioClipFingerprint({
+            mode: desc.mode,
+            model: desc.model,
+            voiceId: desc.voiceId,
+            ttsDirectedText: step.ttsText,
+          })
+        )
+      );
+    }
+    if (speechSteps.length === 1) {
+      return this.audioCache.has(
+        buildAudioClipFingerprint({
+          mode: desc.mode,
+          model: desc.model,
+          voiceId: desc.voiceId,
+          ttsDirectedText: speechSteps[0].ttsText,
+        })
+      );
     }
     return this.audioCache.has(desc.fingerprint);
   }
 
   /**
    * Prepares (synthesizes and caches) audio for an upcoming narration or NPC dialogue clip
-   * WITHOUT interrupting currently playing audio.
+   * (including all segments of a multi-segment delivery plan) WITHOUT interrupting active audio.
    * Strictly refuses player dialogue (never sends player speech to Fish Audio TTS).
    */
   async prepareClip(
@@ -1253,17 +1765,90 @@ export class FishAudioService {
     if (!desc.enabled) {
       return { status: 'disabled', fromCache: false };
     }
-    if (!desc.cleanSpokenText) {
+    if (!desc.hasPlayableAudio) {
       return { status: 'empty', fromCache: false };
     }
 
-    const cached = this.getCachedEntry(desc.fingerprint);
+    const speechSteps =
+      desc.deliveryPlan?.steps.filter((s): s is TtsSpeechStep => s.kind === 'speech') || [];
+
+    if (speechSteps.length > 1) {
+      let allCached = true;
+      for (const step of speechSteps) {
+        const fp = buildAudioClipFingerprint({
+          mode: desc.mode,
+          model: desc.model,
+          voiceId: desc.voiceId,
+          ttsDirectedText: step.ttsText,
+        });
+        if (!this.getCachedEntry(fp)) {
+          allCached = false;
+        }
+      }
+      if (allCached) {
+        return {
+          status: 'ready',
+          fromCache: true,
+          fingerprint: desc.fingerprint,
+          voiceId: desc.voiceId,
+          model: desc.model,
+          resolution: desc.resolution,
+        };
+      }
+      if (options?.signal?.aborted) {
+        return { status: 'aborted', fromCache: false };
+      }
+      try {
+        await Promise.all(
+          speechSteps.map((step) =>
+            this.fetchSynthesizedBlob({
+              mode: desc.mode,
+              messageId: item.messageId,
+              speaker: desc.speaker,
+              ttsDirectedText: step.ttsText,
+              referenceId: desc.voiceId,
+              effectiveModel: desc.model,
+              resolution: step.resolution,
+              autoToneEnabled: desc.autoToneEnabled,
+              inlineVocalCuesEnabled: desc.inlineVocalCuesEnabled,
+              hasManualToneOverride: desc.hasManualToneOverride,
+              apiKey: item.apiKey,
+              signal: options?.signal,
+              timeoutMs: options?.timeoutMs,
+            })
+          )
+        );
+        return {
+          status: 'ready',
+          fromCache: false,
+          fingerprint: desc.fingerprint,
+          voiceId: desc.voiceId,
+          model: desc.model,
+          resolution: desc.resolution,
+        };
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || options?.signal?.aborted) {
+          return { status: 'aborted', fromCache: false };
+        }
+        throw err;
+      }
+    }
+
+    const singleText = speechSteps.length === 1 ? speechSteps[0].ttsText : desc.ttsDirectedText;
+    const singleFp = buildAudioClipFingerprint({
+      mode: desc.mode,
+      model: desc.model,
+      voiceId: desc.voiceId,
+      ttsDirectedText: singleText,
+    });
+
+    const cached = this.getCachedEntry(singleFp);
     if (cached) {
-      this.messageIdToFingerprint.set(item.messageId, desc.fingerprint);
+      this.messageIdToFingerprint.set(item.messageId, singleFp);
       return {
         status: 'ready',
         fromCache: true,
-        fingerprint: desc.fingerprint,
+        fingerprint: singleFp,
         voiceId: desc.voiceId,
         model: desc.model,
         resolution: cached.resolution || desc.resolution,
@@ -1279,10 +1864,13 @@ export class FishAudioService {
         mode: desc.mode,
         messageId: item.messageId,
         speaker: desc.speaker,
-        ttsDirectedText: desc.ttsDirectedText,
+        ttsDirectedText: singleText,
         referenceId: desc.voiceId,
         effectiveModel: desc.model,
         resolution: desc.resolution,
+        autoToneEnabled: desc.autoToneEnabled,
+        inlineVocalCuesEnabled: desc.inlineVocalCuesEnabled,
+        hasManualToneOverride: desc.hasManualToneOverride,
         apiKey: item.apiKey,
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
@@ -1306,7 +1894,7 @@ export class FishAudioService {
   /**
    * Plays an eligible narration or NPC dialogue clip immediately from cache if already prepared,
    * or synthesizes (sharing any in-flight preparation request) and plays it, returning a
-   * completionPromise that settles when playback ends, is cancelled, or errors.
+   * completionPromise that settles when ALL segments & pauses end, are cancelled, or error.
    * Strictly refuses player dialogue (never triggers a TTS request for the player).
    */
   async playPreparedOrSynthesizeClip(
@@ -1317,7 +1905,7 @@ export class FishAudioService {
     if (desc.isPlayerDialogue) {
       return { action: 'skipped_player_boundary', fromCache: false };
     }
-    if (!desc.enabled || !desc.cleanSpokenText) {
+    if (!desc.enabled || !desc.hasPlayableAudio) {
       return { action: 'disabled', fromCache: false };
     }
 
@@ -1329,6 +1917,10 @@ export class FishAudioService {
       referenceId: desc.voiceId,
       effectiveModel: desc.model,
       resolution: desc.resolution,
+      deliveryPlan: desc.deliveryPlan,
+      autoToneEnabled: desc.autoToneEnabled,
+      inlineVocalCuesEnabled: desc.inlineVocalCuesEnabled,
+      hasManualToneOverride: desc.hasManualToneOverride,
       apiKey: item.apiKey,
       cancelSequence: true,
       signal: options?.signal,
@@ -1339,22 +1931,27 @@ export class FishAudioService {
       action: res.action,
       fromCache: res.fromCache,
       appliedTone: res.appliedTone,
+      deliveryPlan: res.deliveryPlan,
       completionPromise: res.completionPromise,
     };
   }
 
   /**
    * Plays or stops dialogue audio for `messageId`.
-   * - Reads saved character voice mappings, fallback ID, and model dynamically from localStorage.
+   * - Reads saved character voice mappings, fallback ID, model, and delivery toggles dynamically.
    * - Clicking while `messageId` is playing stops it immediately.
    * - Clicking while `messageId` is paused resumes it seamlessly.
    * - Clicking on a different line immediately stops the previous line.
-   * - Reuses cached MP3 Blob on repeated clicks for the same messageId + text + voice + model.
+   * - Reuses cached MP3 Blob(s) on repeated clicks when voice, model, and emotional delivery match.
    * - Never triggers TTS for player/protagonist dialogue.
    */
   async togglePlayDialogue(
     options: PlayDialogueOptions
-  ): Promise<{ action: 'playing' | 'stopped' | 'disabled'; appliedTone?: TtsToneResolution }> {
+  ): Promise<{
+    action: 'playing' | 'stopped' | 'disabled';
+    appliedTone?: TtsToneResolution;
+    deliveryPlan?: TtsDeliveryPlan;
+  }> {
     const { messageId } = options;
 
     if (options.isProtagonist) {
@@ -1374,14 +1971,24 @@ export class FishAudioService {
       return { action: 'playing' };
     }
 
-    const { storedSettings, effectiveModel, prepared, referenceId } =
-      this.resolveDialogueClipParams(options);
+    const {
+      storedSettings,
+      effectiveModel,
+      effectiveAutoTone,
+      effectiveInlineCues,
+      hasManualToneOverride,
+      prepared,
+      referenceId,
+    } = this.resolveDialogueClipParams(options);
 
     if (!options.forcePlay && storedSettings.dialogueTtsEnabled === false) {
       return { action: 'disabled' };
     }
 
-    if (!prepared.cleanSpokenText) {
+    const hasPlayableSpeech =
+      Boolean(prepared.cleanSpokenText) ||
+      prepared.deliveryPlan.steps.some((s) => s.kind === 'speech');
+    if (!hasPlayableSpeech) {
       throw new FishAudioTtsError('No spoken dialogue text found in this beat.', {
         isAuthOrCreditError: false,
         isNetworkError: false,
@@ -1396,11 +2003,19 @@ export class FishAudioService {
       referenceId,
       effectiveModel,
       resolution: prepared.resolution,
+      deliveryPlan: prepared.deliveryPlan,
+      autoToneEnabled: effectiveAutoTone,
+      inlineVocalCuesEnabled: effectiveInlineCues,
+      hasManualToneOverride,
       apiKey: options.apiKey,
       cancelSequence: true,
     });
 
-    return { action: res.action, appliedTone: res.appliedTone };
+    return {
+      action: res.action,
+      appliedTone: res.appliedTone,
+      deliveryPlan: res.deliveryPlan,
+    };
   }
 
   /**
@@ -1409,7 +2024,11 @@ export class FishAudioService {
    */
   async playDialogue(
     options: PlayDialogueOptions
-  ): Promise<{ action: 'playing' | 'stopped' | 'disabled'; appliedTone?: TtsToneResolution }> {
+  ): Promise<{
+    action: 'playing' | 'stopped' | 'disabled';
+    appliedTone?: TtsToneResolution;
+    deliveryPlan?: TtsDeliveryPlan;
+  }> {
     if (options.isProtagonist) {
       return { action: 'disabled' };
     }
@@ -1417,14 +2036,24 @@ export class FishAudioService {
       await this.resume();
       return { action: 'playing' };
     }
-    const { storedSettings, effectiveModel, prepared, referenceId } =
-      this.resolveDialogueClipParams(options);
+    const {
+      storedSettings,
+      effectiveModel,
+      effectiveAutoTone,
+      effectiveInlineCues,
+      hasManualToneOverride,
+      prepared,
+      referenceId,
+    } = this.resolveDialogueClipParams(options);
 
     if (!options.forcePlay && storedSettings.dialogueTtsEnabled === false) {
       return { action: 'disabled' };
     }
 
-    if (!prepared.cleanSpokenText) {
+    const hasPlayableSpeech =
+      Boolean(prepared.cleanSpokenText) ||
+      prepared.deliveryPlan.steps.some((s) => s.kind === 'speech');
+    if (!hasPlayableSpeech) {
       throw new FishAudioTtsError('No spoken dialogue text found in this beat.', {
         isAuthOrCreditError: false,
         isNetworkError: false,
@@ -1439,11 +2068,19 @@ export class FishAudioService {
       referenceId,
       effectiveModel,
       resolution: prepared.resolution,
+      deliveryPlan: prepared.deliveryPlan,
+      autoToneEnabled: effectiveAutoTone,
+      inlineVocalCuesEnabled: effectiveInlineCues,
+      hasManualToneOverride,
       apiKey: options.apiKey,
       cancelSequence: true,
     });
 
-    return { action: res.action, appliedTone: res.appliedTone };
+    return {
+      action: res.action,
+      appliedTone: res.appliedTone,
+      deliveryPlan: res.deliveryPlan,
+    };
   }
 
   /**
@@ -1458,8 +2095,14 @@ export class FishAudioService {
       return { action: 'playing' };
     }
 
-    const { storedSettings, effectiveModel, prepared, referenceId } =
-      this.resolveNarrationClipParams(options);
+    const {
+      storedSettings,
+      effectiveModel,
+      effectiveAutoTone,
+      hasManualToneOverride,
+      prepared,
+      referenceId,
+    } = this.resolveNarrationClipParams(options);
 
     if (!options.forcePlay && storedSettings.narrativeTtsEnabled === false) {
       return { action: 'disabled' };
@@ -1480,6 +2123,9 @@ export class FishAudioService {
       referenceId,
       effectiveModel,
       resolution: prepared.resolution,
+      autoToneEnabled: effectiveAutoTone,
+      inlineVocalCuesEnabled: false,
+      hasManualToneOverride,
       apiKey: options.apiKey,
       cancelSequence: true,
     });
@@ -1511,15 +2157,9 @@ export class FishAudioService {
     this.stop();
     const mySeqToken = ++this.sequenceToken;
 
-    const storedSettings = this.loadSettingsFn();
     const playable = items.filter((item) => {
-      if (item.mode === 'narrative') {
-        if (!item.forcePlay && storedSettings.narrativeTtsEnabled === false) return false;
-        return Boolean(stripMarkdownForNarrationTts(item.narrationText).trim());
-      }
-      if (item.isProtagonist) return false;
-      if (!item.forcePlay && storedSettings.dialogueTtsEnabled === false) return false;
-      return Boolean(stripStageDirectionsForTts(item.text).trim());
+      const desc = this.resolveClipDescriptor(item);
+      return !desc.isPlayerDialogue && desc.enabled && desc.hasPlayableAudio;
     });
 
     if (playable.length === 0) {
@@ -1552,8 +2192,13 @@ export class FishAudioService {
         };
 
         if (item.mode === 'narrative') {
-          const { effectiveModel, prepared, referenceId } =
-            this.resolveNarrationClipParams(item);
+          const {
+            effectiveModel,
+            effectiveAutoTone,
+            hasManualToneOverride,
+            prepared,
+            referenceId,
+          } = this.resolveNarrationClipParams(item);
           playResult = await this.synthesizeAndPlayClip({
             mode: 'narrative',
             messageId: item.messageId,
@@ -1562,12 +2207,21 @@ export class FishAudioService {
             referenceId,
             effectiveModel,
             resolution: prepared.resolution,
+            autoToneEnabled: effectiveAutoTone,
+            inlineVocalCuesEnabled: false,
+            hasManualToneOverride,
             apiKey: item.apiKey,
             cancelSequence: false,
           });
         } else {
-          const { effectiveModel, prepared, referenceId } =
-            this.resolveDialogueClipParams(item);
+          const {
+            effectiveModel,
+            effectiveAutoTone,
+            effectiveInlineCues,
+            hasManualToneOverride,
+            prepared,
+            referenceId,
+          } = this.resolveDialogueClipParams(item);
           playResult = await this.synthesizeAndPlayClip({
             mode: 'dialogue',
             messageId: item.messageId,
@@ -1576,6 +2230,10 @@ export class FishAudioService {
             referenceId,
             effectiveModel,
             resolution: prepared.resolution,
+            deliveryPlan: prepared.deliveryPlan,
+            autoToneEnabled: effectiveAutoTone,
+            inlineVocalCuesEnabled: effectiveInlineCues,
+            hasManualToneOverride,
             apiKey: item.apiKey,
             cancelSequence: false,
           });

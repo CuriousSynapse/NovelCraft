@@ -11,8 +11,6 @@ import {
   StoryPlayVisualSettings,
   StoryTurn,
 } from '../../types/vn';
-import { prettifyAssetName } from '../../services/assetMatcher';
-import { isGenericLocationPlaceholder } from '../../services/sceneTransitionService';
 import { AutoPlaybackStatus } from '../../services/autoStoryPlaybackService';
 import {
   blurAudioControlElement,
@@ -34,7 +32,6 @@ import {
   History,
   Layers,
   Library,
-  MapPin,
   Maximize2,
   Pencil,
   Play,
@@ -64,7 +61,7 @@ export interface StoryPlayToolbarProps {
   effectiveBackgroundId: string;
   currentTurn: StoryTurn;
   authoritativeLocation?: BookAuthoritativeLocationState | null;
-  onOpenLocationModal: () => void;
+  onOpenLocationModal?: () => void;
   hasUsableBible: boolean;
   onOpenStoryBible: () => void;
   memoryRecoveredCount: number;
@@ -184,29 +181,6 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
 
   const activeBookTitle =
     activeBook?.title || activeStory?.title || 'Unified Storyline';
-
-  const resolvedLocationLabel =
-    authoritativeLocation?.physicalLocationName ||
-    effectiveLocationName ||
-    currentBackground?.name ||
-    (effectiveBackgroundId && !isGenericLocationPlaceholder(effectiveBackgroundId)
-      ? prettifyAssetName(effectiveBackgroundId)
-      : 'Location');
-
-  const isMissingLocationBackground =
-    !currentBackground &&
-    Boolean(effectiveBackgroundId) &&
-    !isGenericLocationPlaceholder(effectiveBackgroundId);
-
-  const isManualLocationOverride = Boolean(
-    authoritativeLocation?.overrideActive ?? currentTurn.manualLocationOverride
-  );
-  const unmatchedDest = authoritativeLocation?.unmatchedDestination || null;
-  const isUncertainOrInTransit = Boolean(
-    !unmatchedDest &&
-      (authoritativeLocation?.pendingJourney ||
-        authoritativeLocation?.lastDecision?.detectionStatus === 'uncertain')
-  );
 
   const providerLabel =
     aiConfig.provider === 'deepseek' ? 'DeepSeek API' : 'Gemini 4 Hydrogen';
@@ -457,56 +431,6 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
               </span>
             </button>
           )}
-
-          {/* Current Physical Location */}
-          <button
-            type="button"
-            onClick={onOpenLocationModal}
-            className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 min-w-0 max-w-[260px] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 ${
-              unmatchedDest
-                ? 'bg-orange-500/15 hover:bg-orange-500/25 text-orange-200 border border-orange-500/40'
-                : isMissingLocationBackground
-                ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200'
-                : isManualLocationOverride
-                ? 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-500/35'
-                : 'bg-slate-800/60 hover:bg-slate-800 text-slate-200'
-            }`}
-            title={
-              unmatchedDest
-                ? `Location: ${resolvedLocationLabel} · Detected "${unmatchedDest.locationName}" has no registered background — Click to assign or update`
-                : isUncertainOrInTransit && authoritativeLocation?.pendingJourney
-                ? `Location: ${resolvedLocationLabel} · In transit toward ${authoritativeLocation.pendingJourney.destinationName} — Click to inspect`
-                : isManualLocationOverride
-                ? `Authoritative location: ${resolvedLocationLabel} (Manual override — persists until a validated physical transition) — Click to inspect or change`
-                : `Authoritative location: ${resolvedLocationLabel} — Click to inspect detection status, switch variants, or change location`
-            }
-          >
-            <MapPin
-              className={`w-3.5 h-3.5 shrink-0 ${
-                unmatchedDest
-                  ? 'text-orange-400'
-                  : isManualLocationOverride && !isMissingLocationBackground
-                  ? 'text-cyan-400'
-                  : 'text-amber-400'
-              }`}
-            />
-            <span className="truncate">{resolvedLocationLabel}</span>
-            {unmatchedDest && (
-              <span className="px-1 py-0.5 rounded bg-orange-500/25 text-orange-200 text-[10px] font-semibold shrink-0">
-                Unmatched
-              </span>
-            )}
-            {!unmatchedDest && isUncertainOrInTransit && (
-              <span className="px-1 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[10px] font-semibold shrink-0">
-                In Transit
-              </span>
-            )}
-            {!unmatchedDest && !isUncertainOrInTransit && isManualLocationOverride && (
-              <span className="px-1 py-0.5 rounded bg-cyan-500/25 text-cyan-200 text-[10px] font-semibold shrink-0">
-                Manual
-              </span>
-            )}
-          </button>
         </div>
 
         {/* Right Side: Group B (Story Knowledge & Continuity) + Group C (Tools Menu) */}
@@ -954,8 +878,8 @@ export const StoryPlayToolbar: React.FC<StoryPlayToolbarProps> = ({
                       className="h-7 px-2 bg-slate-950 border border-slate-700 rounded-md text-[11px] text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 cursor-pointer max-w-[145px]"
                     >
                       <option value="">Choose preset...</option>
-                      <option value="draco_confrontation">Confrontation with Draco</option>
-                      <option value="great_hall_banquet">Great Hall Feast with Ron</option>
+                      <option value="tense_exchange">Tense Exchange</option>
+                      <option value="tavern_gathering">Evening Gathering</option>
                     </select>
                   </div>
                 </div>

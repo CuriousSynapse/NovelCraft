@@ -2,9 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Ban,
   Check,
+  Compass,
   Image as ImageIcon,
   Layers,
   Loader2,
+  Lock,
+  MapPin,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -41,6 +44,14 @@ interface InteractionSceneCorrectionControlProps {
   onSelectManualAsset: (interaction: InteractionAsset) => void;
   onSelectNoInteraction: () => void;
   onDisableManualOverride: () => void;
+  // Scene Location Change integration (shared across Normal Play & Full Screen Play)
+  resolvedLocationLabel?: string;
+  locationVariantLabel?: string;
+  isManualLocationOverride?: boolean;
+  isMissingLocationBackground?: boolean;
+  unmatchedDestinationName?: string | null;
+  pendingJourneyDestinationName?: string | null;
+  onOpenLocationModal?: () => void;
 }
 
 const InteractionThumbnail: React.FC<{ interaction: InteractionAsset }> = ({ interaction }) => {
@@ -97,6 +108,13 @@ export const InteractionSceneCorrectionControl: React.FC<InteractionSceneCorrect
   onSelectManualAsset,
   onSelectNoInteraction,
   onDisableManualOverride,
+  resolvedLocationLabel,
+  locationVariantLabel,
+  isManualLocationOverride = false,
+  isMissingLocationBackground = false,
+  unmatchedDestinationName = null,
+  pendingJourneyDestinationName = null,
+  onOpenLocationModal,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -145,6 +163,17 @@ export const InteractionSceneCorrectionControl: React.FC<InteractionSceneCorrect
     ? 'Automatic'
     : 'Automatic (None)';
 
+  const displayLocationName = resolvedLocationLabel?.trim() || 'Location';
+  const hasLocationControl = Boolean(onOpenLocationModal);
+
+  const locationTooltip = unmatchedDestinationName
+    ? `Location: ${displayLocationName} · Detected "${unmatchedDestinationName}" has no registered background — Click to change or assign`
+    : pendingJourneyDestinationName
+    ? `Location: ${displayLocationName} · In transit toward ${pendingJourneyDestinationName} — Click to inspect or change`
+    : isManualLocationOverride
+    ? `Authoritative location: ${displayLocationName} (Manual override active) — Click to change location`
+    : `Current scene location: ${displayLocationName} — Click to change location or switch background variant`;
+
   return (
     <div
       ref={containerRef}
@@ -153,56 +182,109 @@ export const InteractionSceneCorrectionControl: React.FC<InteractionSceneCorrect
       onMouseDown={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      <button
-        type="button"
-        data-testid="interaction-scene-correction-btn"
-        aria-expanded={isOpen}
-        aria-haspopup="dialog"
-        title={
-          isManualActive
-            ? 'Scene correction active (manual override) — click to adjust or resume automatic detection'
-            : 'Adjust interaction scene asset (Detect again or choose manually)'
-        }
-        onClick={(e) => {
-          e.stopPropagation();
-          setIsOpen((prev) => !prev);
-        }}
-        className={`inline-flex items-center gap-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer select-none ${
-          isFocusMode ? 'px-2.5 py-1' : 'px-2.5 py-1.5 shadow-md backdrop-blur-sm'
-        } ${
-          isManualActive
-            ? 'bg-amber-950/85 border-amber-500/70 text-amber-200 hover:bg-amber-900/85'
-            : activeInteraction
-            ? 'bg-slate-950/80 border-emerald-500/50 text-slate-100 hover:border-emerald-400/80'
-            : 'bg-slate-950/75 border-slate-700/70 text-slate-200 hover:border-slate-500 hover:text-white'
-        }`}
-      >
-        {isRunning ? (
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
-        ) : (
-          <Layers
-            className={`w-3.5 h-3.5 ${
-              isManualActive
-                ? 'text-amber-400'
-                : activeInteraction
-                ? 'text-emerald-400'
-                : 'text-slate-400'
+      <div className="inline-flex items-center gap-1.5">
+        {hasLocationControl && (
+          <button
+            type="button"
+            data-testid="scene-location-trigger-btn"
+            aria-label={`Change scene location: ${displayLocationName}`}
+            title={locationTooltip}
+            onClick={(e) => {
+              e.stopPropagation();
+              setIsOpen(false);
+              onOpenLocationModal?.();
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer select-none min-w-0 ${
+              isFocusMode
+                ? 'px-2.5 py-1 max-w-[190px]'
+                : 'px-2.5 py-1.5 max-w-[230px] shadow-md backdrop-blur-sm'
+            } ${
+              unmatchedDestinationName
+                ? 'bg-orange-950/85 border-orange-500/65 text-orange-200 hover:bg-orange-900/85'
+                : isMissingLocationBackground
+                ? 'bg-amber-950/85 border-amber-500/60 text-amber-200 hover:bg-amber-900/85'
+                : isManualLocationOverride
+                ? 'bg-cyan-950/85 border-cyan-500/60 text-cyan-200 hover:bg-cyan-900/85'
+                : 'bg-slate-950/80 border-slate-700/75 text-slate-200 hover:border-amber-500/55 hover:text-amber-100'
             }`}
-          />
+          >
+            <MapPin
+              className={`w-3.5 h-3.5 shrink-0 ${
+                unmatchedDestinationName
+                  ? 'text-orange-400'
+                  : isManualLocationOverride && !isMissingLocationBackground
+                  ? 'text-cyan-400'
+                  : 'text-amber-400'
+              }`}
+            />
+            <span className="truncate">{displayLocationName}</span>
+            {unmatchedDestinationName ? (
+              <span className="px-1 py-0.5 rounded bg-orange-500/25 text-orange-200 text-[9px] font-semibold shrink-0">
+                Unmatched
+              </span>
+            ) : pendingJourneyDestinationName ? (
+              <span className="px-1 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[9px] font-semibold shrink-0">
+                Transit
+              </span>
+            ) : isManualLocationOverride ? (
+              <span className="px-1 py-0.5 rounded bg-cyan-500/25 text-cyan-200 text-[9px] font-semibold shrink-0">
+                Manual
+              </span>
+            ) : null}
+          </button>
         )}
-        <span>Scene</span>
-        {isManualActive && (
-          <span
-            className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
-            aria-label="Manual override active"
-          />
-        )}
-      </button>
+
+        <button
+          type="button"
+          data-testid="interaction-scene-correction-btn"
+          aria-expanded={isOpen}
+          aria-haspopup="dialog"
+          title={
+            isManualActive
+              ? 'Scene controls (manual interaction override active) — click to adjust scene location or interaction asset'
+              : 'Scene controls — change location or adjust interaction scene asset'
+          }
+          onClick={(e) => {
+            e.stopPropagation();
+            setIsOpen((prev) => !prev);
+          }}
+          className={`inline-flex items-center gap-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer select-none ${
+            isFocusMode ? 'px-2.5 py-1' : 'px-2.5 py-1.5 shadow-md backdrop-blur-sm'
+          } ${
+            isManualActive
+              ? 'bg-amber-950/85 border-amber-500/70 text-amber-200 hover:bg-amber-900/85'
+              : activeInteraction
+              ? 'bg-slate-950/80 border-emerald-500/50 text-slate-100 hover:border-emerald-400/80'
+              : 'bg-slate-950/75 border-slate-700/70 text-slate-200 hover:border-slate-500 hover:text-white'
+          }`}
+        >
+          {isRunning ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+          ) : (
+            <Layers
+              className={`w-3.5 h-3.5 ${
+                isManualActive
+                  ? 'text-amber-400'
+                  : activeInteraction
+                  ? 'text-emerald-400'
+                  : 'text-slate-400'
+              }`}
+            />
+          )}
+          <span>Scene</span>
+          {isManualActive && (
+            <span
+              className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+              aria-label="Manual override active"
+            />
+          )}
+        </button>
+      </div>
 
       {isOpen && (
         <div
           role="dialog"
-          aria-label="Interaction Scene Correction"
+          aria-label="Scene and Location Controls"
           data-testid="interaction-scene-correction-popover"
           className="absolute right-0 top-full mt-2 w-[21rem] max-w-[90vw] rounded-xl bg-slate-950/95 backdrop-blur-md border border-slate-700/80 shadow-2xl text-slate-100 z-[80] overflow-hidden"
         >
@@ -212,7 +294,7 @@ export const InteractionSceneCorrectionControl: React.FC<InteractionSceneCorrect
               <div className="flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span className="text-xs font-semibold text-slate-100 truncate">
-                  Scene Asset Control
+                  Scene Controls
                 </span>
               </div>
               <p className="text-[10px] text-slate-400 truncate mt-0.5">
@@ -223,12 +305,69 @@ export const InteractionSceneCorrectionControl: React.FC<InteractionSceneCorrect
             <button
               type="button"
               onClick={() => setIsOpen(false)}
-              aria-label="Close scene asset control"
+              aria-label="Close scene controls"
               className="p-1 rounded-md text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {/* Scene Location Change Section */}
+          {hasLocationControl && (
+            <div
+              data-testid="scene-popover-location-section"
+              className="px-3.5 py-2.5 border-b border-slate-800/80 bg-slate-900/35 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[10px] uppercase tracking-wider font-semibold text-slate-400 block">
+                    Current Location
+                  </span>
+                  <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                    <MapPin
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        unmatchedDestinationName
+                          ? 'text-orange-400'
+                          : isManualLocationOverride
+                          ? 'text-cyan-400'
+                          : 'text-amber-400'
+                      }`}
+                    />
+                    <span className="text-xs font-semibold text-slate-100 truncate">
+                      {displayLocationName}
+                    </span>
+                    {isManualLocationOverride && (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-cyan-950/80 border border-cyan-700/60 text-[9px] font-semibold text-cyan-200 shrink-0">
+                        <Lock className="w-2.5 h-2.5" />
+                        Manual
+                      </span>
+                    )}
+                  </div>
+                  {(locationVariantLabel || unmatchedDestinationName || pendingJourneyDestinationName) && (
+                    <p className="text-[10px] text-slate-400 truncate mt-0.5">
+                      {unmatchedDestinationName
+                        ? `Unmatched destination: ${unmatchedDestinationName}`
+                        : pendingJourneyDestinationName
+                        ? `In transit toward ${pendingJourneyDestinationName}`
+                        : `Variant: ${locationVariantLabel}`}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid="scene-popover-change-location-btn"
+                  onClick={() => {
+                    setIsOpen(false);
+                    onOpenLocationModal?.();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/45 text-amber-200 text-[11px] font-semibold transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                >
+                  <Compass className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Change Location</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Primary Actions: Detect Again + Disable Manual Override */}
           <div className="p-3 border-b border-slate-800/80 space-y-2">

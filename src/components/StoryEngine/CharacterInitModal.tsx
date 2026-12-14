@@ -385,7 +385,7 @@ export const CharacterInitModal: React.FC<CharacterInitModalProps> = ({
                     value={role}
                     onChange={(e) => setRole(e.target.value)}
                     className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-indigo-400"
-                    placeholder="e.g., Ravenclaw student"
+                    placeholder="e.g., Guild archivist, Academy student"
                   />
                 </div>
                 <div>

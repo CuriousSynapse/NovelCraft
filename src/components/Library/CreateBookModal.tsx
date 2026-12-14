@@ -25,25 +25,27 @@ import {
 
 interface CreateBookModalProps {
   existingBooks: BookRecord[];
+  initialTab?: 'optionA' | 'optionB' | 'optionC';
   onBookCreated: (book: BookRecord) => void;
   onClose: () => void;
 }
 
 const GRADIENT_PRESETS = [
-  { id: 'emerald', label: 'Slytherin Emerald', class: 'from-emerald-950 via-slate-900 to-amber-950' },
-  { id: 'indigo', label: 'Midnight Arcana', class: 'from-indigo-950 via-slate-900 to-purple-950' },
-  { id: 'ruby', label: 'Gryffindor Crimson', class: 'from-red-950 via-slate-900 to-amber-900' },
-  { id: 'sapphire', label: 'Ravenclaw Azure', class: 'from-blue-950 via-slate-900 to-cyan-950' },
-  { id: 'amber', label: 'Hufflepuff Amber', class: 'from-amber-950 via-slate-900 to-stone-900' },
+  { id: 'emerald', label: 'Forest Emerald', class: 'from-emerald-950 via-slate-900 to-amber-950' },
+  { id: 'indigo', label: 'Midnight Indigo', class: 'from-indigo-950 via-slate-900 to-purple-950' },
+  { id: 'ruby', label: 'Velvet Crimson', class: 'from-red-950 via-slate-900 to-amber-900' },
+  { id: 'sapphire', label: 'Deep Sapphire', class: 'from-blue-950 via-slate-900 to-cyan-950' },
+  { id: 'amber', label: 'Burnished Amber', class: 'from-amber-950 via-slate-900 to-stone-900' },
   { id: 'obsidian', label: 'Dark Obsidian', class: 'from-slate-950 via-zinc-900 to-neutral-950' },
 ];
 
 export const CreateBookModal: React.FC<CreateBookModalProps> = ({
   existingBooks,
+  initialTab = 'optionA',
   onBookCreated,
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<'optionA' | 'optionB' | 'optionC'>('optionA');
+  const [activeTab, setActiveTab] = useState<'optionA' | 'optionB' | 'optionC'>(initialTab);
 
   // Option A State
   const [titleA, setTitleA] = useState('');
@@ -84,7 +86,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
   const [deepseekFile, setDeepseekFile] = useState<File | null>(null);
   const [bibleFile, setBibleFile] = useState<File | null>(null);
   const [rawTitleC, setRawTitleC] = useState('');
-  const [rawUniverseC, setRawUniverseC] = useState('Harry Potter');
+  const [rawUniverseC, setRawUniverseC] = useState('');
 
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -282,7 +284,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
           hasStoryBible: !!storyBibleText,
           storyBiblePolicy: 'optional',
           characterIds: parsedStory.detectedCharacters || [],
-          backgroundIds: ['hospital_wing'],
+          backgroundIds: [],
           narrativeSettings: {
             pov: 'second_person',
             writingStyle: 'Choice-driven roleplay, atmospheric prose',
@@ -432,7 +434,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
                     type="text"
                     value={universeA}
                     onChange={(e) => setUniverseA(e.target.value)}
-                    placeholder="e.g. Original Fantasy, Hogwarts, Cyberpunk"
+                    placeholder="e.g. Original Fantasy, Sci-Fi Colony, Historical Mystery"
                     className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-slate-100 text-sm focus:outline-none focus:border-amber-500"
                   />
                 </div>
@@ -655,7 +657,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
                   required
                   value={titleB}
                   onChange={(e) => setTitleB(e.target.value)}
-                  placeholder="e.g. The Grey Line: Part II - Shadows of Borgin"
+                  placeholder="e.g. Chronicles of the Silver Sanctum: Part II"
                   className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-slate-100 text-sm focus:outline-none focus:border-amber-500"
                 />
               </div>
@@ -714,7 +716,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
                     />
                     <div>
                       <span className="font-semibold text-slate-100">Inherit Continuity Rules</span>
-                      <p className="text-slate-400 text-[11px]">Enforces consistent Hogwarts/universe rules in AI prompts.</p>
+                      <p className="text-slate-400 text-[11px]">Enforces consistent world and story continuity rules in AI prompts.</p>
                     </div>
                   </label>
 
@@ -727,7 +729,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
                     />
                     <div>
                       <span className="font-semibold text-slate-100">Inherit Character Fact Profiles</span>
-                      <p className="text-slate-400 text-[11px]">Keeps established character backgrounds, wand details, and personalities.</p>
+                      <p className="text-slate-400 text-[11px]">Keeps established character backgrounds, traits, and personalities.</p>
                     </div>
                   </label>
 
@@ -888,7 +890,7 @@ export const CreateBookModal: React.FC<CreateBookModalProps> = ({
                     />
                     <input
                       type="text"
-                      placeholder="Universe (e.g. Harry Potter)"
+                      placeholder="Universe / Setting (e.g. Original Fantasy)"
                       value={rawUniverseC}
                       onChange={(e) => setRawUniverseC(e.target.value)}
                       className="px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-xs text-slate-100"

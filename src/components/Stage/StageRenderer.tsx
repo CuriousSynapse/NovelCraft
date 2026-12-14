@@ -25,6 +25,11 @@ import {
   detectSceneOutfitContext,
   shouldIgnoreLegacyStaleOutfit,
 } from '../../services/characterOutfitService';
+import {
+  classifyLocationIndoorOutdoor,
+  resolveBookSeason,
+  resolveSeasonalOutfitAndOuterwear,
+} from '../../services/seasonalOutfitService';
 import type { StageRenderSnapshot } from '../../services/beatSceneSyncService';
 import { FallbackBackground } from '../common/FallbackBackground';
 import { FallbackSprite } from '../common/FallbackSprite';
@@ -254,12 +259,21 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     .map((c) => `${c.characterId}_${c.characterName || ''}_${c.expression}_${c.outfitId || ''}`)
     .join('|');
 
-  const ageStateKey = `${activeBook?.id || 'global'}:${(characters || [])
+  const stageSeasonInfo = resolveBookSeason({ book: activeBook });
+  const stageLocationEnv = classifyLocationIndoorOutdoor({
+    background,
+    sceneEnvironment,
+    locationName,
+    locationDescription,
+    backgroundId: background?.id || backgroundId,
+  });
+
+  const ageStateKey = `${activeBook?.id || 'global'}:${stageSeasonInfo.season || 'none'}:${stageLocationEnv.environment}:${(characters || [])
     .map((c) => {
       const charDef = resolveCharacterAsset(c.characterId, c.characterName, allCharacters);
       if (!charDef) return `${c.characterId}:missing`;
       const bookState = getBookCharacterAgeState(activeBook, charDef, allBooks);
-      return `${charDef.id}:${bookState.ageStatus}:${bookState.currentAge ?? 'na'}:${bookState.currentAppearanceAge ?? 'na'}:${bookState.activeAppearanceId || ''}:${bookState.activeOutfitId || ''}:${bookState.ageProgressionPolicy}`;
+      return `${charDef.id}:${bookState.ageStatus}:${bookState.currentAge ?? 'na'}:${bookState.currentAppearanceAge ?? 'na'}:${bookState.activeAppearanceId || ''}:${bookState.activeOutfitId || ''}:${bookState.outfitState?.source || ''}:${bookState.ageProgressionPolicy}`;
     })
     .join('|')}`;
 
@@ -272,7 +286,80 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     weekday: activeBook?.timeEngine?.currentWeekday,
   });
 
-  // Load character sprite URLs using book-specific age + appearance variant resolution + alias matching
+  const resolvePlacementSeasonalAndSprite = (
+    charDef: CharacterAsset | null | undefined,
+    charPlacement: SceneCharacterPlacement
+  ) => {
+    if (!charDef) {
+      return {
+        seasonal: null,
+        resolved: resolveCharacterSpriteForStage(
+          charDef,
+          charPlacement.expression,
+          charPlacement.outfitId,
+          { book: activeBook, allBooks }
+        ),
+      };
+    }
+
+    const bookState = getBookCharacterAgeState(activeBook, charDef, allBooks);
+    const ignoreLegacyStale = shouldIgnoreLegacyStaleOutfit(
+      charDef,
+      activeBook,
+      stageOutfitSignals,
+      allBooks
+    );
+
+    let currentOutfitId: string | undefined;
+    let currentOutfitSource: BookRecord['characterAgeStates'] extends infer _
+      ? typeof bookState.outfitState extends infer O
+        ? O extends { source: infer S }
+          ? S
+          : undefined
+        : undefined
+      : undefined;
+
+    if (charPlacement.outfitId && charPlacement.outfitId !== DEFAULT_OUTFIT_SENTINEL) {
+      currentOutfitId = charPlacement.outfitId;
+      if (bookState.activeOutfitId === charPlacement.outfitId && bookState.outfitState?.source) {
+        currentOutfitSource = bookState.outfitState.source;
+      } else {
+        currentOutfitSource = 'contextual';
+      }
+    } else if (
+      charPlacement.outfitId !== DEFAULT_OUTFIT_SENTINEL &&
+      !ignoreLegacyStale &&
+      bookState.activeOutfitId
+    ) {
+      currentOutfitId = bookState.activeOutfitId;
+      currentOutfitSource = bookState.outfitState?.source || 'contextual';
+    } else {
+      currentOutfitId = undefined;
+      currentOutfitSource = 'default';
+    }
+
+    const seasonal = resolveSeasonalOutfitAndOuterwear({
+      character: charDef,
+      activeBook,
+      allBooks,
+      season: stageSeasonInfo.season,
+      locationEnvironment: stageLocationEnv.environment,
+      currentOutfitId,
+      currentOutfitSource,
+    });
+
+    const effectiveOutfitReq = seasonal.effectiveOutfitId ?? DEFAULT_OUTFIT_SENTINEL;
+    const resolved: ResolvedCharacterSprite = resolveCharacterSpriteForStage(
+      charDef,
+      charPlacement.expression,
+      effectiveOutfitReq,
+      { book: activeBook, allBooks }
+    );
+
+    return { seasonal, resolved };
+  };
+
+  // Load character sprite URLs and optional winter outdoor outerwear overlay URLs
   useEffect(() => {
     let isMounted = true;
     const loadSprites = async () => {
@@ -286,24 +373,13 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
         );
         if (!charDef) continue;
 
-        const effectiveOutfitReq =
-          charPlacement.outfitId ||
-          (shouldIgnoreLegacyStaleOutfit(charDef, activeBook, stageOutfitSignals, allBooks)
-            ? DEFAULT_OUTFIT_SENTINEL
-            : undefined);
-
-        const resolved: ResolvedCharacterSprite = resolveCharacterSpriteForStage(
-          charDef,
-          charPlacement.expression,
-          effectiveOutfitReq,
-          { book: activeBook, allBooks }
-        );
+        const { seasonal, resolved } = resolvePlacementSeasonalAndSprite(charDef, charPlacement);
 
         if (resolved.status === 'resolved' && resolved.imageBlobId) {
           try {
             const url = await assetRepository.getBlobUrl(resolved.imageBlobId);
             if (url) {
-              const key = `${charPlacement.characterId}_${charPlacement.expression}_${charPlacement.outfitId || ''}_${resolved.displayAppearanceAge ?? ''}_${resolved.displayAppearanceVariantId || ''}`;
+              const key = `${charPlacement.characterId}_${charPlacement.expression}_${resolved.outfitUsed || ''}_${resolved.displayAppearanceAge ?? ''}_${resolved.displayAppearanceVariantId || ''}`;
               urls[key] = url;
             } else {
               failed.push(
@@ -314,6 +390,31 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
             failed.push(
               `Failed to load sprite blob "${resolved.imageBlobId}" for ${charDef.name}.`
             );
+          }
+        }
+
+        // Load optional layered winter outdoor outerwear blobs (ONLY active in winter + outdoor)
+        if (seasonal?.winterOuterwear.active) {
+          const { jacketBlobId, scarfBlobId } = seasonal.winterOuterwear;
+          if (jacketBlobId) {
+            try {
+              const jacketUrl = await assetRepository.getBlobUrl(jacketBlobId);
+              if (jacketUrl) {
+                urls[`outerwear_jacket_${jacketBlobId}`] = jacketUrl;
+              }
+            } catch {
+              // Optional overlay — never break base sprite
+            }
+          }
+          if (scarfBlobId) {
+            try {
+              const scarfUrl = await assetRepository.getBlobUrl(scarfBlobId);
+              if (scarfUrl) {
+                urls[`outerwear_scarf_${scarfBlobId}`] = scarfUrl;
+              }
+            } catch {
+              // Optional overlay — never break base sprite
+            }
           }
         }
       }
@@ -336,7 +437,20 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [characterKey, ageStateKey, allCharacters, activeBook, allBooks, background?.id, backgroundId, locationName]);
+  }, [
+    characterKey,
+    ageStateKey,
+    allCharacters,
+    activeBook,
+    allBooks,
+    background?.id,
+    background?.environment,
+    backgroundId,
+    locationName,
+    sceneEnvironment,
+    stageSeasonInfo.season,
+    stageLocationEnv.environment,
+  ]);
 
   // Window-level pointer move/up listeners:
   // - Move ONLY updates { x, y } canvas coordinates (scale is untouched)
@@ -502,20 +616,13 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
               placement.characterName,
               allCharacters
             );
-            const effectiveOutfitReq =
-              placement.outfitId ||
-              (shouldIgnoreLegacyStaleOutfit(charDef, activeBook, stageOutfitSignals, allBooks)
-                ? DEFAULT_OUTFIT_SENTINEL
-                : undefined);
-            const resolvedAgeInfo = resolveCharacterSpriteForStage(
+            const { seasonal, resolved: resolvedAgeInfo } = resolvePlacementSeasonalAndSprite(
               charDef,
-              placement.expression,
-              effectiveOutfitReq,
-              { book: activeBook, allBooks }
+              placement
             );
             const scale = clampStageScale(placement.scale ?? 1.0);
             const stageLayout = getCharacterStageLayout(placement, scale);
-            const spriteKey = `${placement.characterId}_${placement.expression}_${placement.outfitId || ''}_${resolvedAgeInfo.displayAppearanceAge ?? ''}_${resolvedAgeInfo.displayAppearanceVariantId || ''}`;
+            const spriteKey = `${placement.characterId}_${placement.expression}_${resolvedAgeInfo.outfitUsed || ''}_${resolvedAgeInfo.displayAppearanceAge ?? ''}_${resolvedAgeInfo.displayAppearanceVariantId || ''}`;
             const hasSpriteUrl = Boolean(charDef && spriteUrls[spriteKey] && resolvedAgeInfo.status === 'resolved');
             return {
               characterId: placement.characterId,
@@ -525,6 +632,17 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
               y: stageLayout.y,
               isSpeaking: Boolean(placement.isSpeaking),
               spriteStatus: hasSpriteUrl ? 'resolved' : 'silhouette',
+              outfitId: resolvedAgeInfo.outfitUsed,
+              outfitSource: seasonal?.effectiveSource,
+              season: stageSeasonInfo.season,
+              locationEnvironment: stageLocationEnv.environment,
+              winterOuterwear: seasonal
+                ? {
+                    active: seasonal.winterOuterwear.active,
+                    jacket: Boolean(seasonal.winterOuterwear.jacketBlobId),
+                    scarf: Boolean(seasonal.winterOuterwear.scarfBlobId),
+                  }
+                : undefined,
             };
           });
 
@@ -555,6 +673,7 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
   }, [
     background?.id,
     background?.blobId,
+    background?.environment,
     backgroundId,
     bgUrl,
     bgState.failed,
@@ -569,6 +688,9 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
     allBooks,
     spriteUrls,
     failedSpriteNotes,
+    sceneEnvironment,
+    stageSeasonInfo.season,
+    stageLocationEnv.environment,
   ]);
 
   useEffect(() => {
@@ -783,21 +905,22 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
             placement.characterName,
             allCharacters
           );
-          const effectiveOutfitReq =
-            placement.outfitId ||
-            (shouldIgnoreLegacyStaleOutfit(charDef, activeBook, stageOutfitSignals, allBooks)
-              ? DEFAULT_OUTFIT_SENTINEL
-              : undefined);
-          const resolvedAgeInfo = resolveCharacterSpriteForStage(
+          const { seasonal, resolved: resolvedAgeInfo } = resolvePlacementSeasonalAndSprite(
             charDef,
-            placement.expression,
-            effectiveOutfitReq,
-            { book: activeBook, allBooks }
+            placement
           );
           const scale = clampStageScale(placement.scale ?? 1.0);
           const stageLayout = getCharacterStageLayout(placement, scale);
-          const spriteKey = `${placement.characterId}_${placement.expression}_${placement.outfitId || ''}_${resolvedAgeInfo.displayAppearanceAge ?? ''}_${resolvedAgeInfo.displayAppearanceVariantId || ''}`;
+          const spriteKey = `${placement.characterId}_${placement.expression}_${resolvedAgeInfo.outfitUsed || ''}_${resolvedAgeInfo.displayAppearanceAge ?? ''}_${resolvedAgeInfo.displayAppearanceVariantId || ''}`;
           const spriteUrl = spriteUrls[spriteKey];
+          const winterJacketUrl =
+            seasonal?.winterOuterwear.active && seasonal.winterOuterwear.jacketBlobId
+              ? spriteUrls[`outerwear_jacket_${seasonal.winterOuterwear.jacketBlobId}`] || null
+              : null;
+          const winterScarfUrl =
+            seasonal?.winterOuterwear.active && seasonal.winterOuterwear.scarfBlobId
+              ? spriteUrls[`outerwear_scarf_${seasonal.winterOuterwear.scarfBlobId}`] || null
+              : null;
           const isSelected = selectedCharIndex === index;
           const isSpeaking = placement.isSpeaking;
           const isActivelyInteracting = activeInteractionIndex === index;
@@ -839,6 +962,11 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                 data-char-x={stageLayout.x}
                 data-char-y={stageLayout.y}
                 data-char-scale={scale}
+                data-season={stageSeasonInfo.season || ''}
+                data-location-env={stageLocationEnv.environment}
+                data-outfit-source={seasonal?.effectiveSource || ''}
+                data-winter-jacket={winterJacketUrl ? 'true' : 'false'}
+                data-winter-scarf={winterScarfUrl ? 'true' : 'false'}
                 className={`absolute top-0 left-0 h-[78%] w-auto max-w-none flex items-end justify-center ${
                   isActivelyInteracting
                     ? 'transition-none'
@@ -863,12 +991,32 @@ export const StageRenderer: React.FC<StageRendererProps> = ({
                 }}
               >
                 {charDef && spriteUrl && resolvedAgeInfo.status === 'resolved' ? (
-                  <img
-                    src={spriteUrl}
-                    alt={`${displayName} - ${resolvedAgeInfo.expressionUsed || placement.expression}`}
-                    className="h-full max-h-full w-auto max-w-none shrink-0 object-contain select-none pointer-events-none drop-shadow-xl"
-                    draggable={false}
-                  />
+                  <div className="relative h-full w-auto flex items-end justify-center select-none pointer-events-none">
+                    <img
+                      src={spriteUrl}
+                      alt={`${displayName} - ${resolvedAgeInfo.expressionUsed || placement.expression}`}
+                      className="h-full max-h-full w-auto max-w-none shrink-0 object-contain select-none pointer-events-none drop-shadow-xl"
+                      draggable={false}
+                    />
+                    {winterJacketUrl && (
+                      <img
+                        src={winterJacketUrl}
+                        alt={`${displayName} - ${seasonal?.winterOuterwear.jacket?.label || 'Winter Jacket'}`}
+                        data-outerwear-layer="jacket"
+                        className="absolute inset-0 h-full w-full object-contain select-none pointer-events-none z-[1]"
+                        draggable={false}
+                      />
+                    )}
+                    {winterScarfUrl && (
+                      <img
+                        src={winterScarfUrl}
+                        alt={`${displayName} - ${seasonal?.winterOuterwear.scarf?.label || 'Winter Scarf'}`}
+                        data-outerwear-layer="scarf"
+                        className="absolute inset-0 h-full w-full object-contain select-none pointer-events-none z-[2]"
+                        draggable={false}
+                      />
+                    )}
+                  </div>
                 ) : (
                   <FallbackSprite
                     characterId={placement.characterId}

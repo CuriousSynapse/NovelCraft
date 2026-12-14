@@ -1929,7 +1929,7 @@ export const SceneEditor: React.FC<SceneEditorProps> = ({
                         });
                       }
                     }}
-                    placeholder="e.g. Draco"
+                    placeholder="e.g. Elena"
                     className="w-full px-2.5 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100 font-serif font-bold"
                   />
                 </div>

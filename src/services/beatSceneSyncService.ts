@@ -1222,6 +1222,15 @@ export interface StageRenderSnapshot {
     y: number;
     isSpeaking: boolean;
     spriteStatus: 'resolved' | 'silhouette' | 'interaction_replaced';
+    outfitId?: string;
+    outfitSource?: string;
+    season?: string | null;
+    locationEnvironment?: 'indoor' | 'outdoor';
+    winterOuterwear?: {
+      active: boolean;
+      jacket: boolean;
+      scarf: boolean;
+    };
   }>;
   failedAssets: string[];
 }

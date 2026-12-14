@@ -2739,12 +2739,21 @@ export function retrieveRelevantMemoryForPrompt(params: {
   const eventLedgerSummary = buildEventLedgerStats(memory?.eventLedger || []);
 
   if (!memory) {
+    const activeSceneLocFallback =
+      params.currentScene?.name &&
+      params.currentScene.name !== 'Runtime Scene' &&
+      params.currentScene.name !== 'Current Story Scene'
+        ? params.currentScene.name
+        : undefined;
     const timelineBlock = buildAuthoritativeTimelinePromptSection({
       timeline: resolvedTimeline,
       storyMemory: null,
       timeEngine: effectiveTimeEngine,
+      authoritativeLocation: params.activeBook?.authoritativeLocation,
+      activeSceneLocation: activeSceneLocFallback,
       scheduleContext,
       eventLedger: [],
+      plannedEvents: params.activeBook?.plannedEvents,
     });
     const identity = extractPlayerIdentityContext(
       params.ctx.playerCharacterProfile as any,
@@ -3311,8 +3320,11 @@ export function retrieveRelevantMemoryForPrompt(params: {
     timeline: resolvedTimeline,
     storyMemory: memory,
     timeEngine: effectiveTimeEngine,
+    authoritativeLocation: params.activeBook?.authoritativeLocation,
+    activeSceneLocation: activePhysicalLocation,
     scheduleContext,
     eventLedger: memory.eventLedger,
+    plannedEvents: params.activeBook?.plannedEvents,
   });
 
   if (totalCount === 0 && knowledgeSections.length === 0 && recentLocTransitions.length === 0) {

@@ -1664,13 +1664,28 @@ export async function executeStoryProgression(
       createdAt: authoritativeScene?.createdAt || Date.now(),
       updatedAt: Date.now(),
     };
+    const effectiveBookForPrompt =
+      effectiveBook && resolvedAuthLoc
+        ? {
+            ...effectiveBook,
+            authoritativeLocation: resolvedAuthLoc,
+            ...(effectiveBook.timeEngine && currentLocationName
+              ? {
+                  timeEngine: {
+                    ...effectiveBook.timeEngine,
+                    currentLocation: currentLocationName,
+                  },
+                }
+              : {}),
+          }
+        : effectiveBook;
     const memoryRetrieval = retrieveRelevantMemoryForPrompt({
       storyMemory: ensuredMemoryResult.memory,
       currentScene: runtimeScene,
       playerAction: actionText,
       history: synchronousHistory,
       ctx: resolverCtx,
-      activeBook: effectiveBook,
+      activeBook: effectiveBookForPrompt,
       story: activeStory,
     });
 
@@ -1698,6 +1713,10 @@ export async function executeStoryProgression(
       storyBibleText: activeStoryBibleText,
       gameBibleText,
       storyMemory: ensuredMemoryResult.memory,
+      bookCanonRules: activeStory?.extractedContinuityRules,
+      characterProfiles: activeStory?.extractedCharacterProfiles,
+      storySoFarSummary: combinedStorySummary,
+      bookId: effectiveBook?.id || activeStory?.id,
     });
 
     const resolvedInteractions = Array.isArray(params.interactions)
@@ -1751,7 +1770,8 @@ export async function executeStoryProgression(
       storyBibleText: activeStoryBibleText,
       characterProfiles: injectStoryBible ? activeStory?.extractedCharacterProfiles : undefined,
       storySoFarSummary: combinedStorySummary,
-      continuityRules: injectStoryBible ? activeStory?.extractedContinuityRules : undefined,
+      // Always supply explicit book-specific Canon Facts & Rules even when raw Story Bible text is empty or policy is 'none'
+      continuityRules: activeStory?.extractedContinuityRules,
       gameBibleText,
       playerCharacterProfile,
       onTelemetry: (telemetry) => {
@@ -2061,18 +2081,58 @@ export async function executeStoryProgression(
       }
     }
 
-    // Pre-commit Canon Validation: detect contradictions against retrieved/universe canon,
-    // honor book-specific AU overrides, auto-correct unambiguous strict-canon errors,
-    // and pause for user review when contradictions are ambiguous or in flexible mode.
-    const canonValidation = validateTurnAgainstCanon({
+    // Pre-commit Canon Validation: detect contradictions against retrieved/universe canon
+    // AND explicit Book Canon Facts & Rules / AU Overrides, auto-correct unambiguous strict-canon errors,
+    // attempt 1 targeted regeneration for relationship/Canon Fact denials, and pause for user review if unresolved.
+    let canonValidation = validateTurnAgainstCanon({
       turn: nextTurn,
       collection: resolvedCanon.collection,
       bookConfig: resolvedCanon.config,
       storyBibleText: activeStoryBibleText,
       gameBibleText,
       storyMemory: ensuredMemoryResult.memory,
+      bookCanonRules: activeStory?.extractedContinuityRules,
+      playerAction: actionText,
+      recentHistory: synchronousHistory,
       autoCorrectUnambiguous: params.autoCorrectCanonOverride,
     });
+
+    if (canonValidation.correctionFeedback && resolvedCanon.config.adherenceMode !== 'flexible_canon') {
+      try {
+        emitPhase('generating');
+        const canonRegenRaw = await generateTurn({
+          ...baseGenerateParams,
+          requestId: `${requestId}_canonfix`,
+          isRetry: true,
+          continuityCorrectionFeedback: [
+            baseGenerateParams.continuityCorrectionFeedback,
+            canonValidation.correctionFeedback,
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+        });
+        if (!isRequestActive()) {
+          return { status: 'stale' };
+        }
+        emitPhase('parsing');
+        const validatedCanonRegen = validateGeneratedTurn(canonRegenRaw);
+        nextTurn = validatedCanonRegen;
+        canonValidation = validateTurnAgainstCanon({
+          turn: nextTurn,
+          collection: resolvedCanon.collection,
+          bookConfig: resolvedCanon.config,
+          storyBibleText: activeStoryBibleText,
+          gameBibleText,
+          storyMemory: ensuredMemoryResult.memory,
+          bookCanonRules: activeStory?.extractedContinuityRules,
+          playerAction: actionText,
+          recentHistory: synchronousHistory,
+          autoCorrectUnambiguous: params.autoCorrectCanonOverride,
+        });
+      } catch {
+        // Keep original turn & canonValidation report if targeted regeneration fails
+      }
+    }
 
     nextTurn = canonValidation.validatedTurn;
     const baseDiag = nextTurn.diagnostics || {
@@ -2091,7 +2151,7 @@ export async function executeStoryProgression(
       includedStoryBible: Boolean(activeStoryBibleText),
       storyBibleLength: (activeStoryBibleText || '').length,
       includedSummary: Boolean(combinedStorySummary),
-      includedRulesCount: injectStoryBible ? activeStory?.extractedContinuityRules?.length || 0 : 0,
+      includedRulesCount: activeStory?.extractedContinuityRules?.length || 0,
       includedCharacterProfilesCount: injectStoryBible
         ? activeStory?.extractedCharacterProfiles?.length || 0
         : 0,
@@ -2148,6 +2208,7 @@ export async function executeStoryProgression(
           (canonRetrieval.enabled ? canonRetrieval.effectiveDeviations.length : 0),
         canonContradictionsDetected: canonValidation.report.contradictions.length,
         canonAutoCorrectedCount: canonValidation.report.autoCorrectedCount,
+        canonFactsReport: baseDiag.canonFactsReport ?? canonRetrieval.canonFactsReport,
         ...(nextTurn.activeInteraction?.interactionId
           ? { activeInteractionId: nextTurn.activeInteraction.interactionId }
           : {}),

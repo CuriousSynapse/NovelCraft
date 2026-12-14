@@ -223,7 +223,7 @@ export const CharacterCreationStudio: React.FC<CharacterCreationStudioProps> = (
     const finalName = effectiveCharacterName || 'Protagonist';
     const parsedAttributes = extractStructuredAttributesFromText(profileText);
     const startingScene =
-      gameConfig?.startingSceneName || 'One Month Before Hogwarts Begins — The Owl Post';
+      gameConfig?.startingSceneName || 'Chapter 1 — Entering the Story';
 
     try {
       setIsSaving(true);
@@ -275,19 +275,19 @@ export const CharacterCreationStudio: React.FC<CharacterCreationStudioProps> = (
       const updatedContinuation = {
         lastSpeaker: 'Narrator',
         lastDialogue: '',
-        narration: `${startingScene}\n\nLetters from Hogwarts School of Witchcraft and Wizardry arrive by owl post. The parchment envelope is addressed to ${playerProfile.name}.`,
-        backgroundId: story.continuationPoint?.backgroundId || 'bedroom_night',
+        narration: `${startingScene}\n\nYour story begins. ${playerProfile.name} steps into ${book.title || 'the world'}, ready to meet the cast and shape what happens next.`,
+        backgroundId: story.continuationPoint?.backgroundId || '',
         characters: [],
         choices: [
           {
             id: 'c1',
-            text: 'Break the Wax Seal & Read the Letter',
-            promptHint: `Open the Hogwarts acceptance letter delivered to ${playerProfile.name} and read the contents.`,
+            text: 'Begin the Opening Scene',
+            promptHint: `Begin the opening scene of ${book.title || 'the story'} with ${playerProfile.name} entering the world.`,
           },
           {
             id: 'c2',
-            text: 'Inspect the Owl & Envelope Carefully',
-            promptHint: `Examine the emerald ink and heavy parchment addressed to ${playerProfile.name} before opening.`,
+            text: 'Observe the Surroundings First',
+            promptHint: `Describe the setting and atmosphere around ${playerProfile.name} before taking action.`,
           },
         ],
       };
@@ -304,7 +304,7 @@ export const CharacterCreationStudio: React.FC<CharacterCreationStudioProps> = (
         ...book,
         playerCharacterProfile: playerProfile,
         initializationWorkflow: completedWorkflow,
-        currentChapter: book.currentChapter || 'The Owl Post',
+        currentChapter: book.currentChapter || 'Chapter 1',
         updatedAt: Date.now(),
       };
 
@@ -361,7 +361,7 @@ export const CharacterCreationStudio: React.FC<CharacterCreationStudioProps> = (
             <p className="text-xs sm:text-[13px] text-slate-200 leading-relaxed">
               Upload or paste a <code className="font-mono text-amber-300">.txt</code> character profile. For best story integration, your description should at least include:{' '}
               <strong className="text-amber-300">
-                Name, Hogwarts House, Blood Status / Background, Wand (wood, core, length), Patronus, Personality Traits, Appearance, and Relationships / Backstory
+                Name, Role / Affiliation, Background, Signature Skills or Gear, Personality Traits, Appearance, and Relationships / Backstory
               </strong>
               .
             </p>
@@ -494,7 +494,7 @@ export const CharacterCreationStudio: React.FC<CharacterCreationStudioProps> = (
             rows={11}
             value={profileText}
             onChange={(e) => handleTextChange(e.target.value)}
-            placeholder={`Paste or type your character details here, or drop a .txt file above...\n\nExample:\nName: Lyra Blackwood\nHogwarts House: Slytherin\nBlood Status / Background: Pure-blood\nWand: 11½ inches, Black Walnut, Dragon Heartstring\nPatronus: Silver Fox\nPersonality Traits: Quietly observant, dry wit\nAppearance: Dark auburn hair, grey-green eyes\nRelationships / Backstory: ...`}
+            placeholder={`Paste or type your character details here, or drop a .txt or .md file above...\n\nExample:\nName: Lyra Vance\nRole / Affiliation: Junior Archivist\nBackground: Raised in a quiet coastal town\nSignature Gear / Skills: Brass astrolabe, cipher notes\nPersonality Traits: Quietly observant, dry wit\nAppearance: Dark auburn hair, grey-green eyes\nRelationships / Backstory: ...`}
             className="w-full px-3.5 py-3 bg-slate-950 border border-slate-700 focus:border-amber-500 rounded-xl text-xs sm:text-[13px] text-slate-100 font-mono leading-relaxed focus:outline-none resize-y"
           />
         </div>

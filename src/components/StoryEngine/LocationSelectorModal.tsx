@@ -309,7 +309,7 @@ export const LocationSelectorModal: React.FC<LocationSelectorModalProps> = ({
 
     const resolved = createCustomLocationTarget(rawInput, directory);
     if (!resolved) {
-      setInlineNotice('Enter a specific location name such as "Hogwarts Library" or "Hogsmeade".');
+      setInlineNotice('Enter a specific location name such as "Grand Library" or "Harbor Market".');
       return;
     }
     if (resolved.isCurrent) {
@@ -629,7 +629,7 @@ export const LocationSelectorModal: React.FC<LocationSelectorModalProps> = ({
                 searchQuery.trim() &&
                 !areLocationsEquivalent(searchQuery.trim(), directory.currentLocation.name)
                   ? `e.g. ${searchQuery.trim()}`
-                  : 'Enter any destination (e.g., Hogwarts Library, Room of Requirement)...'
+                  : 'Enter any destination (e.g., Grand Library, Harbor Market)...'
               }
               className="flex-1 px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
             />

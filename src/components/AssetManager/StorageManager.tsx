@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { assetRepository } from '../../services/storage/assetRepository';
-import { forceSeedStarterPack } from '../../services/seedData';
 import { BookRecord } from '../../types/vn';
 import { WorkspaceBackupPanel } from '../Backup/WorkspaceBackupPanel';
 import {
@@ -98,21 +97,6 @@ export const StorageManager: React.FC<StorageManagerProps> = ({ books = [], onRe
       setErrorMessage(err.message || 'Import failed. Check that the file is a valid .novelcraft JSON file.');
     } finally {
       setIsImporting(false);
-    }
-  };
-
-  const handleRestoreStarterPack = async () => {
-    if (!confirm('This will seed the default Hogwarts starter pack (Draco, Hermione, Ron & scenes). Continue?')) {
-      return;
-    }
-    setErrorMessage(null);
-    try {
-      await forceSeedStarterPack();
-      await onRefresh();
-      await loadStorageStats();
-      setStatusMessage('Default starter pack restored successfully!');
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Failed to restore seed pack');
     }
   };
 
@@ -306,14 +290,7 @@ export const StorageManager: React.FC<StorageManagerProps> = ({ books = [], onRe
           </div>
         </div>
 
-        <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <button
-            onClick={handleRestoreStarterPack}
-            className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs rounded-lg border border-slate-700 flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5 text-amber-400" />
-            Restore Default Hogwarts Starter Pack
-          </button>
+        <div className="pt-3 border-t border-slate-800 flex flex-wrap items-center justify-end gap-3">
           <button
             onClick={handleClearAll}
             className="px-3.5 py-1.5 bg-red-950/40 hover:bg-red-900/50 text-red-300 text-xs rounded-lg border border-red-800/50 flex items-center gap-1.5 cursor-pointer"

@@ -15,6 +15,9 @@ import {
   PromptSizeBreakdown,
   MinimalDiagnosticResult,
   AiDirectionConfig,
+  AiDirectionAssemblyReport,
+  AssembledPromptSnapshot,
+  PromptSectionSnapshot,
   StoryMemoryState,
   StoryTimelineSnapshot,
   TurnMemoryUpdatePayload,
@@ -37,12 +40,23 @@ import {
   buildDialogueSuggestionGroundingSection,
   resolveAuthoritativeStoryTimeline,
 } from './storyContinuityEngine';
-import { CanonRetrievalResult } from './canonKnowledgeService';
 import {
-  compileAiDirectionItems,
+  CanonRetrievalResult,
+  retrieveRelevantCanonForPrompt,
+} from './canonKnowledgeService';
+import { CANON_SOURCE_OF_TRUTH_HIERARCHY_BLOCK } from './canonFactsAuthority';
+import {
+  assembleAiDirectionsForTurn,
   describeActiveAiDirectionScopes,
+  estimateTokenCount,
   formatAiDirectionPromptSection,
 } from './aiDirectionService';
+import {
+  EXPRESSIVE_VOICE_AND_VOCAL_CUES_RULES,
+  NATURAL_DIALOGUE_CRAFT_RULES,
+  buildActiveAiDirectionSystemBlock,
+  buildSharedNarrativeStyleInstruction,
+} from './dialogueStyleService';
 import {
   normalizeAssetSlug,
   prettifyAssetName,
@@ -172,9 +186,6 @@ export class AiOrchestrator {
       timeoutOverrides,
     } = params;
 
-    const aiDirectionSection = formatAiDirectionPromptSection(aiDirection);
-    const aiDirectionItems = compileAiDirectionItems(aiDirection);
-
     const timeouts = resolveTimeoutConfig(aiConfig, timeoutOverrides);
     const boundedHistory = boundedHistorySlice(history || [], 36, 1600, 20000);
     const normalizedPlayerAction = (playerAction || '').replace(/\s+/g, ' ').trim();
@@ -240,9 +251,12 @@ export class AiOrchestrator {
 
     const memoryRetrieval: MemoryRetrievalResult | undefined =
       params.memoryRetrieval ||
-      (params.storyMemory
+      (params.storyMemory ||
+      activeBook?.timeEngine ||
+      activeBook?.scheduleConfig ||
+      (activeBook?.plannedEvents && activeBook.plannedEvents.length > 0)
         ? retrieveRelevantMemoryForPrompt({
-            storyMemory: params.storyMemory,
+            storyMemory: params.storyMemory || null,
             currentScene,
             playerAction,
             history: priorHistory,
@@ -257,7 +271,28 @@ export class AiOrchestrator {
           })
         : undefined);
     const storyMemoryPrompt = memoryRetrieval?.promptSection || '';
-    const canonRetrieval = params.canonRetrieval;
+    const canonRetrieval: CanonRetrievalResult | undefined =
+      params.canonRetrieval ||
+      (continuityRules && continuityRules.length > 0
+        ? retrieveRelevantCanonForPrompt({
+            collection: null,
+            bookConfig: {
+              enabled: true,
+              adherenceMode: 'strict_canon',
+              deviations: activeBook?.canonSettings?.deviations || [],
+            },
+            currentScene,
+            playerAction,
+            history: priorHistory,
+            storyBibleText,
+            gameBibleText,
+            storyMemory: params.storyMemory || null,
+            bookCanonRules: continuityRules,
+            characterProfiles,
+            storySoFarSummary,
+            bookId: activeBook?.id,
+          })
+        : undefined);
     const canonKnowledgePrompt = canonRetrieval?.promptSection || '';
     const resolvedTimeline =
       memoryRetrieval?.timelineSnapshot ||
@@ -294,6 +329,22 @@ export class AiOrchestrator {
     });
     const dialogueSuggestionPrompt = dialogueGrounding.promptSection;
     const continuityCorrectionFeedback = params.continuityCorrectionFeedback?.trim() || undefined;
+
+    // Deterministic 3-layer AI Direction assembly (Core -> System only; Contextual + Temporary -> User only; zero duplication)
+    const aiDirectionReport: AiDirectionAssemblyReport = assembleAiDirectionsForTurn({
+      config: aiDirection,
+      sceneContext: {
+        currentScene,
+        characters,
+        locationName: resolvedLocForGrounding,
+        playerAction: normalizedPlayerAction || CONTINUE_SCENE_CANONICAL_TEXT,
+        recentHistory: priorHistory,
+      },
+    });
+    const aiDirectionCoreSection = aiDirectionReport.coreBlock;
+    const aiDirectionDynamicSection = aiDirectionReport.dynamicBlock;
+    const aiDirectionCombinedSection = aiDirectionReport.combinedBlock;
+    const aiDirectionItems = aiDirectionReport.included.map((item) => item.content);
 
     const promptPreview = [
       `[AI Provider]: ${provider.toUpperCase()} (${modelName})`,
@@ -375,13 +426,16 @@ export class AiOrchestrator {
       historyChars: estimatedHistoryChars,
       sceneChars: JSON.stringify(currentScene?.characters || []).length + (currentScene?.backgroundId?.length || 12),
       playerActionChars: (playerAction || 'Continue the scene').length,
-      aiDirectionChars: aiDirectionSection.length,
+      aiDirectionChars: aiDirectionCombinedSection.length,
+      aiDirectionCoreChars: aiDirectionCoreSection.length,
+      aiDirectionDynamicChars: aiDirectionDynamicSection.length,
       storyMemoryChars: storyMemoryPrompt.length,
       canonKnowledgeChars: canonKnowledgePrompt.length,
       continuityContextChars:
         dialogueSuggestionPrompt.length + (continuityCorrectionFeedback?.length || 0),
       ...(interactionAssetsChars > 0 ? { interactionAssetsChars } : {}),
       totalPromptChars: 0,
+      estimatedAiDirectionTokens: aiDirectionReport.estimatedTokens.activeTotal,
     };
     clientPromptBreakdown.totalPromptChars =
       clientPromptBreakdown.systemChars +
@@ -398,6 +452,9 @@ export class AiOrchestrator {
       (clientPromptBreakdown.canonKnowledgeChars || 0) +
       (clientPromptBreakdown.continuityContextChars || 0) +
       (clientPromptBreakdown.interactionAssetsChars || 0);
+    clientPromptBreakdown.estimatedTotalPromptTokens = Math.ceil(
+      clientPromptBreakdown.totalPromptChars / 3.85
+    );
 
     const diagnostics: AiRequestDiagnostics = {
       requestId,
@@ -425,6 +482,7 @@ export class AiOrchestrator {
       lastPlayerAction: playerAction || CONTINUE_SCENE_CANONICAL_TEXT,
       promptChars: clientPromptBreakdown.totalPromptChars,
       promptBreakdown: clientPromptBreakdown,
+      aiDirectionReport,
       continuityContextChars: clientPromptBreakdown.continuityContextChars,
       continuityTimelineSnapshot: resolvedTimeline,
       dialogueSuggestionContext: dialogueGrounding.diagnosticContext,
@@ -439,12 +497,17 @@ export class AiOrchestrator {
             omittedMemoriesCount: memoryRetrieval.omittedMemories.length,
           }
         : {}),
-      ...(canonRetrieval && canonRetrieval.enabled
+      ...(canonRetrieval
         ? {
-            retrievedCanonCount: canonRetrieval.retrievedEntries.length,
-            canonEntitiesRetrieved: canonRetrieval.retrievedEntries.map((e) => e.canonicalName),
+            retrievedCanonCount: canonRetrieval.enabled ? canonRetrieval.retrievedEntries.length : 0,
+            canonEntitiesRetrieved: canonRetrieval.enabled
+              ? canonRetrieval.retrievedEntries.map((e) => e.canonicalName)
+              : [],
             canonSectionChars: canonKnowledgePrompt.length,
-            canonAuOverridesAppliedCount: canonRetrieval.effectiveDeviations.length,
+            canonAuOverridesAppliedCount: canonRetrieval.enabled
+              ? canonRetrieval.effectiveDeviations.length
+              : 0,
+            canonFactsReport: canonRetrieval.canonFactsReport,
           }
         : {}),
       promptPreview,
@@ -492,7 +555,9 @@ export class AiOrchestrator {
         continuationDirective: resolvedContinuationDirective,
         playerActionId: params.playerActionId,
         isRetry: Boolean(params.isRetry),
-        aiDirectionText: aiDirectionSection || undefined,
+        aiDirectionCoreText: aiDirectionCoreSection || undefined,
+        aiDirectionDynamicText: aiDirectionDynamicSection || undefined,
+        aiDirectionReport,
         premise: aiConfig?.storyPremise,
         storyBibleText,
         characterProfiles,
@@ -546,7 +611,9 @@ export class AiOrchestrator {
         playerAction: resolvedPlayerActionText,
         playerActionKind: resolvedCanonicalAction.kind,
         continuationDirective: resolvedContinuationDirective,
-        aiDirectionText: aiDirectionSection || undefined,
+        aiDirectionCoreText: aiDirectionCoreSection || undefined,
+        aiDirectionDynamicText: aiDirectionDynamicSection || undefined,
+        aiDirectionReport,
         premise: aiConfig?.storyPremise,
         storyBibleText,
         characterProfiles,
@@ -621,7 +688,8 @@ export class AiOrchestrator {
         .map((t) => [t.narration, t.dialogue].filter(Boolean).join(' ').trim())
         .filter(Boolean)
         .join(' ');
-      const aiDirectionTextForEval = formatAiDirectionPromptSection(params.aiDirection);
+      const aiDirectionTextForEval =
+        aiDirectionCombinedSection || formatAiDirectionPromptSection(params.aiDirection);
 
       const sanitizedTurn = this.resolveAndSanitizeTurn(
         apiResult.rawTurn,
@@ -757,6 +825,9 @@ export class AiOrchestrator {
     playerActionKind?: PlayerActionKind;
     continuationDirective?: string;
     aiDirectionText?: string;
+    aiDirectionCoreText?: string;
+    aiDirectionDynamicText?: string;
+    aiDirectionReport?: AiDirectionAssemblyReport;
     premise?: string;
     storyBibleText?: string;
     characterProfiles?: any[];
@@ -839,6 +910,10 @@ export class AiOrchestrator {
             locationTransitionTarget: params.locationTransitionTarget,
             locationTransitionPrompt,
           }
+        : {}),
+      ...(params.aiDirectionCoreText ? { aiDirectionCoreText: params.aiDirectionCoreText } : {}),
+      ...(params.aiDirectionDynamicText
+        ? { aiDirectionDynamicText: params.aiDirectionDynamicText }
         : {}),
       ...(params.aiDirectionText ? { aiDirectionText: params.aiDirectionText } : {}),
       storyPremise: params.premise,
@@ -946,11 +1021,105 @@ export class AiOrchestrator {
         ? rawData.dialogue
         : rawData.content || '';
 
+    const fallbackGeminiSnapshot: AssembledPromptSnapshot = {
+      provider: 'gemini',
+      model: rawData._diagnostics?.model || params.baseDiagnostics.model,
+      systemPromptChars:
+        rawData._diagnostics?.promptBreakdown?.systemChars ??
+        params.promptBreakdown.systemChars + (params.aiDirectionCoreText?.length || 0),
+      systemPromptTokensEst: estimateTokenCount(
+        'x'.repeat(
+          rawData._diagnostics?.promptBreakdown?.systemChars ??
+            params.promptBreakdown.systemChars + (params.aiDirectionCoreText?.length || 0)
+        )
+      ),
+      userPromptChars: Math.max(
+        0,
+        (rawData._diagnostics?.promptChars ?? params.promptBreakdown.totalPromptChars) -
+          (rawData._diagnostics?.promptBreakdown?.systemChars ??
+            params.promptBreakdown.systemChars)
+      ),
+      userPromptTokensEst: Math.ceil(
+        Math.max(
+          0,
+          (rawData._diagnostics?.promptChars ?? params.promptBreakdown.totalPromptChars) -
+            (rawData._diagnostics?.promptBreakdown?.systemChars ??
+              params.promptBreakdown.systemChars)
+        ) / 3.85
+      ),
+      historyChars:
+        rawData._diagnostics?.promptBreakdown?.historyChars ??
+        params.promptBreakdown.historyChars,
+      historyTokensEst: Math.ceil(
+        (rawData._diagnostics?.promptBreakdown?.historyChars ??
+          params.promptBreakdown.historyChars) / 3.85
+      ),
+      totalPromptChars: rawData._diagnostics?.promptChars ?? params.promptBreakdown.totalPromptChars,
+      totalPromptTokensEst: Math.ceil(
+        (rawData._diagnostics?.promptChars ?? params.promptBreakdown.totalPromptChars) / 3.85
+      ),
+      sections: [
+        {
+          key: 'system',
+          label: 'System Instructions & Asset Registry',
+          chars:
+            rawData._diagnostics?.promptBreakdown?.systemChars ??
+            params.promptBreakdown.systemChars,
+          estimatedTokens: Math.ceil(
+            (rawData._diagnostics?.promptBreakdown?.systemChars ??
+              params.promptBreakdown.systemChars) / 3.85
+          ),
+          placement: 'system',
+        },
+        ...(params.aiDirectionCoreText
+          ? [
+              {
+                key: 'aiDirectionCore',
+                label: 'AI Direction — Layer A (Core)',
+                chars: params.aiDirectionCoreText.length,
+                estimatedTokens: estimateTokenCount(params.aiDirectionCoreText),
+                placement: 'system' as const,
+              },
+            ]
+          : []),
+        ...(params.canonKnowledgePrompt
+          ? [
+              {
+                key: 'canon_facts',
+                label: 'Canon Facts & Book Authority',
+                chars: params.canonKnowledgePrompt.length,
+                estimatedTokens: estimateTokenCount(params.canonKnowledgePrompt),
+                placement: 'user' as const,
+              },
+            ]
+          : []),
+        ...(params.aiDirectionDynamicText
+          ? [
+              {
+                key: 'aiDirectionDynamic',
+                label: 'AI Direction — Layer B/C (Contextual & Temporary)',
+                chars: params.aiDirectionDynamicText.length,
+                estimatedTokens: estimateTokenCount(params.aiDirectionDynamicText),
+                placement: 'user' as const,
+              },
+            ]
+          : []),
+      ],
+      aiDirectionCorePlacedInSystem: Boolean(params.aiDirectionCoreText),
+      aiDirectionDynamicPlacedInUser: Boolean(params.aiDirectionDynamicText),
+      aiDirectionDuplicatedInPrompt: false,
+      systemPrefixStableForCaching: true,
+    };
+
     return {
       rawTurn: rawData,
       diagnostics: {
         ...diagnostics,
         ...(rawData._diagnostics || {}),
+        aiDirectionReport: params.aiDirectionReport,
+        canonFactsReport: params.canonRetrieval?.canonFactsReport,
+        assembledPromptSnapshot:
+          rawData._diagnostics?.assembledPromptSnapshot || fallbackGeminiSnapshot,
         providerResponsePreview:
           rawData._diagnostics?.providerResponsePreview || String(previewSource).slice(0, 100),
       },
@@ -1029,6 +1198,9 @@ export class AiOrchestrator {
     playerActionId?: string;
     isRetry?: boolean;
     aiDirectionText?: string;
+    aiDirectionCoreText?: string;
+    aiDirectionDynamicText?: string;
+    aiDirectionReport?: AiDirectionAssemblyReport;
     premise?: string;
     storyBibleText?: string;
     characterProfiles?: any[];
@@ -1083,32 +1255,13 @@ export class AiOrchestrator {
 
     const narrativeMode = params.narrativeMode || 'novel_roleplay';
 
-    let narrativeStylePrompt = '';
-    if (narrativeMode === 'interactive_dialogue') {
-      narrativeStylePrompt = `MODE: Interactive Dialogue
-- Generate concise exchanges with frequent response opportunities for the player.`;
-    } else if (narrativeMode === 'free_flow') {
-      narrativeStylePrompt = `MODE: Free-flowing Roleplay
-- Provide extended continuous storytelling.
-- Minimize interruptions and do not force multiple-choice menus. Let the scene unfold smoothly until the player chooses to intervene.`;
-    } else {
-      narrativeStylePrompt = `MODE: Novel-style Roleplay (DEFAULT)
-- You are the narrative engine of an immersive, long-running interactive novel.
-- Continue the existing story with rich, immersive prose across multiple paragraphs.
-- Do NOT treat every character sentence as the end of a turn.
-- When the player makes a decision, develop its consequences naturally. Write multiple paragraphs of narration, dialogue, character reactions, and interactions where appropriate.
-- Allow characters to interact with one another independently of the player. Do not make every character wait for the player to initiate every conversation.
-- Preserve established character personalities, motivations, relationships, memories, and previous events.
-- Avoid rushing through emotional moments.
-- Do not artificially shorten responses to one or two sentences.
-- The player should feel as though they are participating in a real novel rather than clicking through isolated dialogue exchanges.
-
-DECISION POINTS & CHOICES:
-- Do NOT automatically generate choices after every single response.
-- Only present choices when the scene reaches a meaningful decision point (e.g. a pivotal dilemma, a direct question asked of the player that requires a decision, or a major fork in the narrative).
-- When a decision point is reached, generate 3 to 5 contextually relevant choices.
-- If the scene is developing naturally or in ongoing dialogue without requiring a forced decision, return an empty choices list: [].`;
-    }
+    const narrativeStylePrompt = buildSharedNarrativeStyleInstruction(narrativeMode);
+    // Layer A (Core Directions ONLY) goes into stable System Prompt for DeepSeek KV prefix caching.
+    // Layer B (Contextual) + Layer C (Temporary) go into User Prompt ONLY — zero duplication.
+    const activeAiDirectionSystemBlock =
+      params.aiDirectionCoreText !== undefined
+        ? params.aiDirectionCoreText.trim()
+        : buildActiveAiDirectionSystemBlock(params.aiDirectionText);
 
     const playerProfileSection = formatPlayerProfilePromptSection(params.playerCharacterProfile);
 
@@ -1130,10 +1283,18 @@ DECISION POINTS & CHOICES:
 PRIORITY ORDER (STRICT HIERARCHY):
 1. System and application safety rules and strict JSON formatting constraints.
 2. GAME BIBLE rules and mandatory gameplay constraints.
-3. Imported STORY BIBLE, established canon, and continuity rules have absolute narrative authority. Do not contradict established facts, relationship statuses, or world rules.
+3. Explicit BOOK-SPECIFIC CANON FACTS, CONFIRMED BOOK AU OVERRIDES, and imported STORY BIBLE continuity rules have absolute narrative authority. Do not contradict established facts, romantic feelings, relationship statuses, motivations, identities, affiliations, or world rules.
 4. Established character personalities, voices, memories, and relationships.
 5. The prior conversation turns, CURRENT SCENE, and PLAYER ACTION define where the story directly continues without restarting or replaying the plot. Treat every prior conversation message as COMPLETED, IMMUTABLE CANON that already happened — NEVER replay an earlier scene, NEVER repeat dialogue already spoken, and NEVER re-ask questions the player or any character has already answered (such as names, backgrounds, or settled facts).
-6. ADDITIONAL PLAYER DIRECTION (if provided) is supplementary out-of-character guidance for style, pacing, and interpretation of THIS response ONLY. Never confuse it with the protagonist's in-game action, and if any direction conflicts with priorities 1–4, preserve the higher-priority rule/canon and satisfy the direction only as far as possible without contradicting it. Prior assistant turns in message history show readable story beats for context; YOUR response MUST strictly be valid JSON ONLY matching the schema below.
+6. ADDITIONAL PLAYER DIRECTION (if provided) is HIGH-PRIORITY out-of-character guidance for writing style, dialogue delivery, tone, pacing, and scene direction. Actively follow it on every turn (including Continue Scene) and let it override default stylistic habits or the phrasing style of earlier conversation turns. Never confuse it with the protagonist's in-game action; only defer if a specific instruction directly contradicts priorities 1–4, in which case preserve the higher-priority rule/canon while still honoring every non-conflicting part of the direction. Prior assistant turns in message history show readable story beats for context; YOUR response MUST strictly be valid JSON ONLY matching the schema below.
+
+${CANON_SOURCE_OF_TRUTH_HIERARCHY_BLOCK}
+
+${NATURAL_DIALOGUE_CRAFT_RULES}
+
+${EXPRESSIVE_VOICE_AND_VOCAL_CUES_RULES}${
+      activeAiDirectionSystemBlock ? `\n\n${activeAiDirectionSystemBlock}` : ''
+    }
 ${
   playerProfileSection
     ? `\nPLAYER CHARACTER IDENTITY (TREAT AS AUTHORITATIVE CANON — characters must accurately address and react to the protagonist's name, Hogwarts house, wand, appearance, blood status, and backstory):\n${playerProfileSection
@@ -1141,9 +1302,7 @@ ${
         .slice(0, 4500)}\n`
     : ''
 }
-${narrativeStylePrompt}${
-      params.dialogueSuggestionPrompt ? `\n\n${params.dialogueSuggestionPrompt}` : ''
-    }
+${narrativeStylePrompt}
 
 SCENE & CHARACTER ASSET RULES:
 - Registered Physical Locations & Visual Variants:
@@ -1162,7 +1321,7 @@ ${
 - CONTEXTUAL OUTFITS (STRICT): Each character's "outfits" list shows their available appearances and when to wear them. Keep characters in their "default" outfit during normal classes, corridors, meals, or unrelated scenes. Only switch to a specific outfit (e.g., Quidditch uniform) via "outfitUpdates" (or character "outfitId") when the current scene/narrative genuinely establishes that activity, and revert to "default" as soon as that activity ends. Never invent outfit IDs.${interactionContextBlock ? `\n${interactionContextBlock}` : ''}${interactionRulesBlock ? `\n${interactionRulesBlock}` : ''}
 
 EMOTIONAL STATE VS. FACIAL EXPRESSION RULES (STRICT):
-- Distinguish INTERNAL EMOTIONAL STATE ("emotion": e.g. "happy", "amused", "grinning", "smiling", "laughing", "smirking", "frustrated", "sad", "nervous", "embarrassed", "angry", "curious", "confident", "confused", "neutral") from VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed available expressions).
+- Distinguish INTERNAL EMOTIONAL STATE ("emotion": e.g. "relieved", "sincere", "vulnerable", "tender", "affectionate", "happy", "excited", "amused", "playful", "sarcastic", "disappointed", "sad", "exhausted", "angry", "restrained anger", "frustrated", "irritated", "nervous", "anxious", "hesitant", "shy", "embarrassed", "surprised", "curious", "confident", "neutral", or mixed like "relieved, slightly embarrassed") from VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed available expressions).
 - Match facial actions accurately: NEVER map a grin or smile to "raised_eyebrow" or "laughing", and NEVER map a raised eyebrow to "grinning" or "happy". If the narrative describes a grin, smile, laugh, or raised eyebrow, choose that character's exact matching expression (or "neutral" if unavailable).
 - Evaluate EACH character's emotion and facial expression strictly from THAT SPECIFIC CHARACTER's own dialogue, facial actions, and personality — NEVER copy overall scene tension, humor, or another character's laughter/anxiety onto a bystander or the protagonist.
 - Calm, rational, analytical, or matter-of-fact explanations MUST use "neutral" (or a composed/thoughtful/confident expression if available for that character) — NEVER "uncertain", "worried", or "confused".
@@ -1292,6 +1451,7 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
 - APPLICATION OWNS TIME & SCHEDULES: You do NOT invent dates, weekdays, or timetable classes. If no meaningful fictional time passed in this turn, set "timeProposal.action": "none" (or omit). Never advance the day for chapter/scene changes alone.
 - If the story explicitly depicts minutes/hours passing, arriving at a class/meal/sleep, or a multi-day skip, propose it in "timeProposal" with honest "confidence" ("vague" for ambiguous cues like "later").
 - When an actual scheduled class or activity is attended, missed, cancelled, or rescheduled in-scene, report it in "scheduleUpdates". Never report future plans as already "attended".
+- PLANNED FUTURE EVENTS ARE PLAYER-MANAGED: Never invent, reschedule, cancel, delete, or auto-complete items in the player's Planned Events list; only reference them naturally in dialogue/narration when contextually relevant.
 - Only populate "memoryUpdates" entries for genuinely NEW facts/events/agreements or EXPLICIT status changes established in THIS turn (omit or keep arrays empty if nothing changed; NEVER invent or hallucinate deals).
 - Strictly distinguish an unaccepted proposal ("status": "proposed") from an explicitly accepted deal ("status": "active").
 - When the protagonist actively attends or participates in a lesson/class (e.g. Charms, Potions, Transfiguration, DADA, Herbology), record a "class_attendance" event with "subjectName" and "location".
@@ -1305,15 +1465,26 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
       ? `=== 0. GAME BIBLE & OPERATIONAL INSTRUCTIONS ===\n${params.gameBibleText.slice(0, 6000)}\n\n`
       : '';
 
-    const storyBibleSection = params.storyBibleText
-      ? `=== 1. STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ===\n${params.storyBibleText.slice(
-          0,
-          6000
-        )}\n${(params.continuityRules || [])
-          .slice(0, 30)
-          .map((r) => `- ${r}`)
-          .join('\n')}\n\n`
-      : '';
+    const canonKnowledgeSection = params.canonKnowledgePrompt || '';
+    const canonSectionAlreadyHasBookRules = canonKnowledgeSection.includes(
+      '[BOOK-SPECIFIC CANON FACTS & RULES'
+    );
+    const cleanedContinuityRules = (params.continuityRules || [])
+      .map((r) => String(r || '').trim())
+      .filter(Boolean);
+    const standaloneRulesText =
+      !canonSectionAlreadyHasBookRules && cleanedContinuityRules.length > 0
+        ? `Explicit Book Canon Facts & Continuity Rules:\n${cleanedContinuityRules
+            .map((r) => `- ${r}`)
+            .join('\n')}`
+        : '';
+
+    const storyBibleSection =
+      params.storyBibleText || standaloneRulesText
+        ? `=== 1. STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ===\n${
+            params.storyBibleText ? `${params.storyBibleText.slice(0, 6000)}\n` : ''
+          }${standaloneRulesText ? `${standaloneRulesText}\n` : ''}\n`
+        : '';
 
     const profilesSection =
       params.characterProfiles && params.characterProfiles.length > 0
@@ -1333,7 +1504,6 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
       : '';
 
     const storyMemorySection = params.storyMemoryPrompt || '';
-    const canonKnowledgeSection = params.canonKnowledgePrompt || '';
 
     const priorMessages = this.buildDeepSeekPriorMessages(params.history);
 
@@ -1360,7 +1530,7 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
         : ''
     }${
       params.manualLocationOverride
-        ? `\nManual Location Lock: Active (user verified this physical location — keep "sceneUpdate.transition": false unless characters physically travel elsewhere).`
+        ? `\nManual Location Lock: Active (user manually corrected/verified this physical location — treat "${resolvedSceneLocName}" as the authoritative current setting, ignore outdated earlier locations in prior conversation history, keep "sceneUpdate.transition": false unless characters physically travel to and arrive at a new location, and NEVER treat mentioning, remembering, or imagining another place as a physical location change).`
         : ''
     }\nCharacters: ${JSON.stringify(params.currentScene?.characters || [])}\n\n`;
 
@@ -1378,7 +1548,15 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
           currentBackgroundId: params.currentScene?.backgroundId,
         })}`
       : '';
-    const aiDirectionChunk = params.aiDirectionText ? `\n\n${params.aiDirectionText}` : '';
+    // Only Layer B (Contextual) & Layer C (Temporary) are placed in the user message — Layer A Core is already in System Prompt (zero duplication)
+    const dynamicAiDirectionBody =
+      params.aiDirectionDynamicText !== undefined
+        ? params.aiDirectionDynamicText.trim()
+        : params.aiDirectionCoreText !== undefined
+        ? ''
+        : (params.aiDirectionText || '').trim();
+    const hasAnyActiveDirection = Boolean(activeAiDirectionSystemBlock || dynamicAiDirectionBody);
+    const aiDirectionChunk = dynamicAiDirectionBody ? `\n\n${dynamicAiDirectionBody}` : '';
     const dialogueSuggestionChunk = params.dialogueSuggestionPrompt
       ? `\n\n${params.dialogueSuggestionPrompt}`
       : '';
@@ -1388,7 +1566,11 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
     const repetitionCorrectionChunk = params.repetitionCorrectionFeedback
       ? `\n\n${params.repetitionCorrectionFeedback}`
       : '';
-    const jsonOutputReminder = `\n\n[CONTINUATION DIRECTIVE]: Honor AUTHORITATIVE STORY TIMELINE, completed classes/milestones, active agreements, promises, settled facts, character knowledge boundaries, and player dialogue suggestion perspective rules above. Advance the scene chronologically immediately after the latest completed turn and PLAYER ACTION above without repeating prior narration or dialogue. Respond ONLY with a single valid JSON object matching the required schema.`;
+    const jsonOutputReminder = `\n\n[CONTINUATION DIRECTIVE]: Honor AUTHORITATIVE STORY TIMELINE, completed classes/milestones, active agreements, promises, settled facts, character knowledge boundaries, NATURAL CONVERSATIONAL DIALOGUE RULES (keep spoken dialogue direct, natural, and human—no cryptic speeches or "It's not X, it's Y" formulas—while preserving each character's distinct voice),${
+      hasAnyActiveDirection
+        ? ' ACTIVE PLAYER DIRECTION (actively apply every non-conflicting Core, Contextual, and Temporary instruction above),'
+        : ''
+    } and player dialogue suggestion perspective rules above. Advance the scene chronologically immediately after the latest completed turn and PLAYER ACTION above without repeating prior narration or dialogue. Respond ONLY with a single valid JSON object matching the required schema.`;
 
     const playerProfilePromptChunk = playerProfileSection ? `${playerProfileSection.slice(0, 4500)}\n\n` : '';
     const userPrompt = `${gameBibleSection}${playerProfilePromptChunk}${storyBibleSection}${canonKnowledgeSection}${profilesSection}${storySoFarSection}${storyMemorySection}${recentConversationSection}${currentSceneSection}${playerActionSection}${continuationDirectiveChunk}${locationTransitionDirective}${aiDirectionChunk}${dialogueSuggestionChunk}${correctionChunk}${repetitionCorrectionChunk}${jsonOutputReminder}`;
@@ -1412,6 +1594,13 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
     ];
 
     const historyCharCount = priorMessages.reduce((sum, m) => sum + m.content.length, 0);
+    const totalAiDirectionChars =
+      activeAiDirectionSystemBlock.length + dynamicAiDirectionBody.length;
+    const totalDeepSeekChars = messages.reduce((sum, m) => sum + m.content.length, 0);
+    const totalDeepSeekTokensEst = messages.reduce(
+      (sum, m) => sum + estimateTokenCount(m.content),
+      0
+    );
     const deepSeekPromptBreakdown: PromptSizeBreakdown = {
       systemChars: systemPrompt.length,
       gameBibleChars: gameBibleSection.length,
@@ -1422,13 +1611,145 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
       historyChars: historyCharCount + recentConversationSection.length,
       sceneChars: currentSceneSection.length,
       playerActionChars: playerActionSection.length,
-      aiDirectionChars: params.aiDirectionText ? params.aiDirectionText.length : 0,
+      aiDirectionChars: totalAiDirectionChars,
+      aiDirectionCoreChars: activeAiDirectionSystemBlock.length,
+      aiDirectionDynamicChars: dynamicAiDirectionBody.length,
       storyMemoryChars: storyMemorySection.length,
       canonKnowledgeChars: canonKnowledgeSection.length,
       continuityContextChars:
         (params.dialogueSuggestionPrompt?.length || 0) +
         (params.continuityCorrectionFeedback?.length || 0),
-      totalPromptChars: messages.reduce((sum, m) => sum + m.content.length, 0),
+      totalPromptChars: totalDeepSeekChars,
+      estimatedTotalPromptTokens: totalDeepSeekTokensEst,
+      estimatedAiDirectionTokens:
+        estimateTokenCount(activeAiDirectionSystemBlock) +
+        estimateTokenCount(dynamicAiDirectionBody),
+    };
+    const deepSeekSections: PromptSectionSnapshot[] = [
+      {
+        key: 'system_core',
+        label: 'System Prompt & Asset Rules',
+        chars: Math.max(0, systemPrompt.length - activeAiDirectionSystemBlock.length),
+        estimatedTokens: Math.max(
+          0,
+          estimateTokenCount(systemPrompt) - estimateTokenCount(activeAiDirectionSystemBlock)
+        ),
+        placement: 'system',
+      },
+      ...(activeAiDirectionSystemBlock
+        ? [
+            {
+              key: 'ai_direction_core',
+              label: 'AI Direction — Layer A (Core)',
+              chars: activeAiDirectionSystemBlock.length,
+              estimatedTokens: estimateTokenCount(activeAiDirectionSystemBlock),
+              placement: 'system' as const,
+            },
+          ]
+        : []),
+      ...(historyCharCount > 0
+        ? [
+            {
+              key: 'history',
+              label: 'Conversation History Turns',
+              chars: historyCharCount,
+              estimatedTokens: normalizedPriorMessages.reduce(
+                (s, m) => s + estimateTokenCount(m.content),
+                0
+              ),
+              placement: 'history' as const,
+            },
+          ]
+        : []),
+      ...(gameBibleSection
+        ? [
+            {
+              key: 'game_bible',
+              label: 'Game Bible',
+              chars: gameBibleSection.length,
+              estimatedTokens: estimateTokenCount(gameBibleSection),
+              placement: 'user' as const,
+            },
+          ]
+        : []),
+      ...(storyBibleSection
+        ? [
+            {
+              key: 'story_bible',
+              label: 'Story Bible & Continuity Rules',
+              chars: storyBibleSection.length,
+              estimatedTokens: estimateTokenCount(storyBibleSection),
+              placement: 'user' as const,
+            },
+          ]
+        : []),
+      ...(canonKnowledgeSection
+        ? [
+            {
+              key: 'canon_facts',
+              label: 'Canon Facts & Book Authority',
+              chars: canonKnowledgeSection.length,
+              estimatedTokens: estimateTokenCount(canonKnowledgeSection),
+              placement: 'user' as const,
+            },
+          ]
+        : []),
+      ...(storyMemorySection
+        ? [
+            {
+              key: 'story_memory',
+              label: 'Story Memory & Timeline',
+              chars: storyMemorySection.length,
+              estimatedTokens: estimateTokenCount(storyMemorySection),
+              placement: 'user' as const,
+            },
+          ]
+        : []),
+      ...(dynamicAiDirectionBody
+        ? [
+            {
+              key: 'ai_direction_dynamic',
+              label: 'AI Direction — Layer B/C (Contextual & Temporary)',
+              chars: dynamicAiDirectionBody.length,
+              estimatedTokens: estimateTokenCount(dynamicAiDirectionBody),
+              placement: 'user' as const,
+            },
+          ]
+        : []),
+      {
+        key: 'scene_action',
+        label: 'Current Scene, Action & Output Directives',
+        chars:
+          currentSceneSection.length +
+          playerActionSection.length +
+          continuationDirectiveChunk.length +
+          dialogueSuggestionChunk.length +
+          jsonOutputReminder.length,
+        estimatedTokens: estimateTokenCount(
+          `${currentSceneSection}${playerActionSection}${continuationDirectiveChunk}${dialogueSuggestionChunk}${jsonOutputReminder}`
+        ),
+        placement: 'user',
+      },
+    ];
+    const deepSeekPromptSnapshot: AssembledPromptSnapshot = {
+      provider: 'deepseek',
+      model: params.model,
+      systemPromptChars: systemPrompt.length,
+      systemPromptTokensEst: estimateTokenCount(systemPrompt),
+      userPromptChars: userPrompt.length,
+      userPromptTokensEst: estimateTokenCount(userPrompt),
+      historyChars: historyCharCount,
+      historyTokensEst: normalizedPriorMessages.reduce(
+        (s, m) => s + estimateTokenCount(m.content),
+        0
+      ),
+      totalPromptChars: totalDeepSeekChars,
+      totalPromptTokensEst: totalDeepSeekTokensEst,
+      sections: deepSeekSections,
+      aiDirectionCorePlacedInSystem: Boolean(activeAiDirectionSystemBlock),
+      aiDirectionDynamicPlacedInUser: Boolean(dynamicAiDirectionBody),
+      aiDirectionDuplicatedInPrompt: false,
+      systemPrefixStableForCaching: true,
     };
     const promptChars = deepSeekPromptBreakdown.totalPromptChars;
     const requestPrepDurationMs = Math.max(0, Date.now() - params.prepStartedAt);
@@ -1563,6 +1884,7 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
         ...(rawData._diagnostics || {}),
         ...(params.playerActionId ? { playerActionId: params.playerActionId } : {}),
         isRetry: Boolean(params.isRetry),
+        canonFactsReport: params.canonRetrieval?.canonFactsReport,
         messagesSentCount: messages.length,
         historyTurnsCount: params.history.length,
         includedTurnIds: params.includedTurnIds,
@@ -1570,6 +1892,8 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
         rawResponsePreview: redactSensitiveDetails(String(rawPreviewSource)).slice(0, 450),
         promptChars: rawData._diagnostics?.promptChars || promptChars,
         promptBreakdown: rawData._diagnostics?.promptBreakdown || deepSeekPromptBreakdown,
+        aiDirectionReport: params.aiDirectionReport,
+        assembledPromptSnapshot: deepSeekPromptSnapshot,
         providerResponsePreview:
           rawData._diagnostics?.providerResponsePreview || fallbackPreview,
       },
@@ -1871,6 +2195,13 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
       }
     }
 
+    const resolvedOutfitBgAsset =
+      backgrounds.find((b) => b.id === targetBgId) || null;
+    const resolvedOutfitSceneEnv =
+      targetBgId && currentScene?.backgroundId === targetBgId
+        ? currentScene.environment
+        : undefined;
+
     const outfitDecisionsByCharId = new Map<string, TurnOutfitDecisionRecord>();
     const evaluateOutfitForChar = (
       char: CharacterAsset,
@@ -1885,6 +2216,11 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
         fullTurnNarrative: fullTurnNarrativeText,
         aiProposal: aiOutfitProposalByCharId.get(char.id) || null,
         turnOutfitHint: slotOutfitHint,
+        background: resolvedOutfitBgAsset,
+        sceneEnvironment: resolvedOutfitSceneEnv,
+        locationName: resolvedLocationName || undefined,
+        locationDescription: rawLocationDescription,
+        backgroundId: targetBgId,
       });
       outfitDecisionsByCharId.set(char.id, decision);
       return decision;
@@ -2714,23 +3050,33 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
    * Pre-packaged simulation responses for zero-API testing.
    */
   static getPresetSimulationTurn(presetId: string, backgrounds: BackgroundAsset[], characters: CharacterAsset[]): StoryTurn {
-    const defaultBg = backgrounds[0]?.id || 'bedroom_night';
-    const defaultChar = characters[0]?.id || 'draco';
+    const defaultBg = backgrounds[0]?.id || '';
+    const secondBg = backgrounds[1]?.id || defaultBg;
+    const primaryChar = characters[0];
+    const secondaryChar = characters[1];
+    const primaryName = primaryChar?.name || 'Companion';
+    const secondaryName = secondaryChar?.name || 'Traveler';
 
-    if (presetId === 'draco_confrontation') {
+    if (presetId === 'tense_exchange') {
       return this.resolveAndSanitizeTurn(
         {
-          backgroundId: 'bedroom_night',
+          backgroundId: defaultBg,
           characters: [
-            { characterId: 'draco', expression: 'uncertain', position: 'right', isSpeaking: true },
-            { characterId: 'hermione', expression: 'angry', position: 'left', isSpeaking: false },
+            ...(primaryChar
+              ? [{ characterId: primaryChar.id, expression: 'uncertain' as const, position: 'right' as const, isSpeaking: true }]
+              : []),
+            ...(secondaryChar
+              ? [{ characterId: secondaryChar.id, expression: 'angry' as const, position: 'left' as const, isSpeaking: false }]
+              : []),
           ],
-          speaker: 'Draco',
-          dialogue: "You think you have everything calculated, Granger. But you don't understand the risks here.",
-          narration: 'The green emerald curtains sway slightly as he turns his back toward the glowing hearth.',
+          speaker: primaryName,
+          dialogue:
+            "You think you have every variable accounted for, don't you? You still haven't seen what waits behind that door.",
+          narration:
+            'Lantern light flickers along the timber walls as the room falls sharply quiet.',
           choices: [
-            { text: '"Then explain it to me, Draco."', promptHint: 'Ask him to explain honestly' },
-            { text: '"I can handle whatever you think is coming."', promptHint: 'Defy him with confidence' },
+            { text: '"Then tell me the whole truth."', promptHint: 'Ask them to explain honestly' },
+            { text: '"I can handle whatever is waiting."', promptHint: 'Stand your ground with confidence' },
           ],
         },
         backgrounds,
@@ -2738,20 +3084,26 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
       );
     }
 
-    if (presetId === 'great_hall_banquet') {
+    if (presetId === 'tavern_gathering') {
       return this.resolveAndSanitizeTurn(
         {
-          backgroundId: 'great_hall',
+          backgroundId: secondBg,
           characters: [
-            { characterId: 'ron', expression: 'happy', position: 'center', isSpeaking: true },
-            { characterId: 'hermione', expression: 'affectionate', position: 'right', isSpeaking: false },
+            ...(secondaryChar
+              ? [{ characterId: secondaryChar.id, expression: 'happy' as const, position: 'center' as const, isSpeaking: true }]
+              : []),
+            ...(primaryChar
+              ? [{ characterId: primaryChar.id, expression: 'neutral' as const, position: 'right' as const, isSpeaking: false }]
+              : []),
           ],
-          speaker: 'Ron',
-          dialogue: "Look, I grabbed three extra pumpkin pasties before the Slytherins cleared the silver platters!",
-          narration: 'The golden warmth of hundreds of floating candles illuminates the bustling hall.',
+          speaker: secondaryName,
+          dialogue:
+            'I saved us the corner table before the evening crowd arrived — and brought the map you asked for.',
+          narration:
+            'Warm amber light glows across the bustling hall as voices and clinking glasses rise around you.',
           choices: [
-            { text: 'Take a pumpkin pasty and laugh', promptHint: 'Accept pastry with gratitude' },
-            { text: 'Remind him we have exams in the morning', promptHint: 'Be studious like Hermione' },
+            { text: 'Unroll the map and study the route', promptHint: 'Inspect the map closely' },
+            { text: 'Ask who else knows about tonight', promptHint: 'Check for quiet risks' },
           ],
         },
         backgrounds,
@@ -2763,16 +3115,16 @@ MEMORY UPDATES, TIME ENGINE & TEMPORAL ACCURACY RULES (STRICT):
     return this.resolveAndSanitizeTurn(
       {
         backgroundId: defaultBg,
-        characters: [
-          { characterId: defaultChar, expression: 'surprised', position: 'center', isSpeaking: true }
-        ],
-        speaker: 'Draco',
-        dialogue: "Did you hear that sound coming from down the corridor?",
-        narration: 'Silence falls over the room. The shadows stretch across the stone floor.',
+        characters: primaryChar
+          ? [{ characterId: primaryChar.id, expression: 'surprised', position: 'center', isSpeaking: true }]
+          : [],
+        speaker: primaryChar ? primaryName : 'Narrator',
+        dialogue: 'Did you hear that sound coming from down the corridor?',
+        narration: 'Silence settles over the room as long shadows stretch across the floor.',
         choices: [
-          { text: 'Draw your wand and investigate', promptHint: 'Check the hallway' },
-          { text: 'Stay put and keep silent', promptHint: 'Hide in the shadows' }
-        ]
+          { text: 'Step closer and investigate', promptHint: 'Check the hallway cautiously' },
+          { text: 'Stay put and listen quietly', promptHint: 'Wait and observe from cover' },
+        ],
       },
       backgrounds,
       characters

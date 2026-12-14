@@ -69,12 +69,32 @@ export type OutfitCategory =
   | 'sports_training'
   | 'custom';
 
+export type StorySeason = 'spring' | 'summer' | 'autumn' | 'winter';
+
+export interface CharacterOuterwearLayerAsset {
+  blobId: string;
+  label?: string;
+  mimeType: string;
+  updatedAt: number;
+}
+
+export interface CharacterSeasonalOutfitConfig {
+  /** Optional outfit ID mapped to each season; omitted seasons fall back to outfit.seasons or default outfit */
+  seasonOutfitIds?: Partial<Record<StorySeason, string>>;
+  /** Optional winter outdoor overlay layers (layered over active outfit ONLY in winter + outdoor) */
+  winterOuterwear?: {
+    jacket?: CharacterOuterwearLayerAsset;
+    scarf?: CharacterOuterwearLayerAsset;
+  };
+}
+
 export interface AgeOutfitAsset {
   id: string;
   name: string;
   description?: string;
   category?: OutfitCategory;
   contextTags?: string[];
+  seasons?: StorySeason[];
   isDefault?: boolean;
   expressions: Record<string, CharacterExpression>;
   defaultExpression: string;
@@ -91,6 +111,7 @@ export interface AgeAppearanceVariant {
   outfits?: Record<string, AgeOutfitAsset>;
   defaultOutfitId?: string;
   activeOutfitId?: string;
+  seasonalOutfitConfig?: CharacterSeasonalOutfitConfig;
   createdAt: number;
   updatedAt: number;
 }
@@ -104,6 +125,7 @@ export interface AgeAppearanceEntry {
   outfits?: Record<string, AgeOutfitAsset>;
   defaultOutfitId?: string;
   activeOutfitId?: string;
+  seasonalOutfitConfig?: CharacterSeasonalOutfitConfig;
   defaultVariantId?: string; // Which appearance variant is default for this age
   variants?: Record<string, AgeAppearanceVariant>; // Support multiple appearances per age
   createdAt: number;
@@ -121,6 +143,7 @@ export interface BookDetectedAgeSuggestion {
 
 export type BookOutfitSelectionSource =
   | 'default'
+  | 'seasonal'
   | 'contextual'
   | 'ai_validated'
   | 'manual_override';
@@ -335,6 +358,44 @@ export interface EventLedgerEntry {
   updatedAt: number;
 }
 
+export type PlannedEventStatus = 'planned' | 'completed' | 'cancelled';
+
+export type PlannedEventImportance = 'low' | 'normal' | 'high' | 'critical';
+
+export type PlannedEventReminder = 'none' | 'same_day' | 'day_before' | 'one_hour_before';
+
+export interface PlannedEventRecord {
+  id: string;
+  bookId: string;
+  title: string;
+  /** Canonical fictional date in YYYY-MM-DD format anchored to BookTimeEngineState */
+  date: string;
+  /** Optional 24-hour start time (HH:mm) */
+  startTime?: string;
+  /** Optional 24-hour end time (HH:mm) */
+  endTime?: string;
+  /** Optional physical location */
+  location?: string;
+  /** Optional people/characters involved */
+  participants?: string[];
+  /** Optional description or additional notes */
+  description?: string;
+  /** Optional importance / priority */
+  importance?: PlannedEventImportance;
+  /** Optional reminder preference */
+  reminderPreference?: PlannedEventReminder;
+  /** Explicitly player-managed lifecycle status (never auto-completed by clock or AI) */
+  status: PlannedEventStatus;
+  /** Timestamp when explicitly marked completed by player */
+  completedAt?: number;
+  /** Timestamp when explicitly marked cancelled by player */
+  cancelledAt?: number;
+  /** Linked EventLedgerEntry.id once the player explicitly records a completed event in the Event Ledger */
+  recordedLedgerEntryId?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface TurnTimeProposal {
   action?:
     | 'none'
@@ -416,6 +477,7 @@ export interface CharacterAsset {
   pendingAppearanceStatus?: AgePendingResolutionStatus;
   ageAppearances?: Record<string, AgeAppearanceEntry>; // Keyed by numeric age string e.g. "11", "12"
   appearanceHistory?: AgeAppearanceHistoryEntry[]; // Archived snapshots (never deletes old sprites)
+  seasonalOutfitConfig?: CharacterSeasonalOutfitConfig; // Character-level seasonal & winter outerwear config
   pronounHint?: 'male' | 'female' | 'neutral'; // Optional pronoun for natural age notification text
 
   createdAt?: number;
@@ -966,6 +1028,13 @@ export interface TurnOutfitDecisionRecord {
   aiProposedOutfitId?: string;
   aiProposalAccepted?: boolean;
   aiProposalRejectionReason?: string;
+  season?: StorySeason | null;
+  locationEnvironment?: 'indoor' | 'outdoor';
+  winterOuterwear?: {
+    active: boolean;
+    jacket: boolean;
+    scarf: boolean;
+  };
 }
 
 export type MemoryConfidenceStatus = 'confirmed' | 'inferred' | 'needs_review';
@@ -1494,6 +1563,33 @@ export interface CanonImportRollbackBackup {
 
 export type CanonAdherenceMode = 'strict_canon' | 'flexible_canon' | 'disabled';
 
+export type CanonDeviationProvenance =
+  | 'player_manual'
+  | 'explicit_source_doc'
+  | 'ai_suggested_unconfirmed'
+  | 'imported_book'
+  | 'legacy_unverified';
+
+export type CanonEvidenceSourceType =
+  | 'manual_ui'
+  | 'canon_review_confirmation'
+  | 'story_bible'
+  | 'game_bible'
+  | 'story_memory_fact'
+  | 'story_memory_event'
+  | 'imported_book_package'
+  | 'unknown';
+
+export type CanonEvidenceClassification =
+  | 'explicit_instruction'
+  | 'ordinary_narrative'
+  | 'character_description'
+  | 'dialogue'
+  | 'inference'
+  | 'auto_generated_memory'
+  | 'manual_override'
+  | 'unsupported_inference';
+
 export interface BookCanonDeviation {
   id: string;
   entityId?: string;
@@ -1503,6 +1599,44 @@ export interface BookCanonDeviation {
   bookOverrideValue: string;
   reason?: string;
   createdAt: number;
+  /** Trustworthy provenance showing how this override was authorized */
+  provenance?: CanonDeviationProvenance;
+  /** Specific origin type (manual UI, Story Bible, Game Bible, imported book, etc.) */
+  sourceType?: CanonEvidenceSourceType;
+  /** Human-readable source document or record label */
+  sourceLabel?: string;
+  /** Optional record ID (e.g. Story Memory fact/event ID) */
+  sourceRecordId?: string;
+  /** Exact supporting instruction or quote that established this override */
+  sourceExcerpt?: string;
+  /** Classification of the source text */
+  sourceClassification?: CanonEvidenceClassification;
+  /** Whether explicitly stored on BookCanonConfig or dynamically verified from a source document */
+  storageKind?: 'explicitly_stored' | 'inferred_from_document';
+}
+
+export interface CanonAuSuggestion {
+  id: string;
+  entityId: string;
+  entityName: string;
+  attributeKey: string;
+  canonicalValue: string;
+  suggestedValue: string;
+  sourceType: CanonEvidenceSourceType;
+  sourceLabel: string;
+  sourceRecordId?: string;
+  sourceExcerpt: string;
+  sourceClassification: CanonEvidenceClassification;
+  confidence: 'ambiguous_suggestion' | 'unsupported_legacy_match';
+  explanation: string;
+  wouldHaveTriggeredLegacyDetector?: boolean;
+}
+
+export interface RejectedAuSuggestionRecord {
+  entityName: string;
+  attributeKey: string;
+  suggestedValue: string;
+  rejectedAt: number;
 }
 
 export interface BookCanonConfig {
@@ -1511,7 +1645,81 @@ export interface BookCanonConfig {
   adherenceMode: CanonAdherenceMode;
   enableExternalSearch?: boolean;
   deviations: BookCanonDeviation[];
+  /** Player-rejected AU suggestions or suppressed document matches so they never reappear */
+  rejectedAuSuggestions?: RejectedAuSuggestionRecord[];
   updatedAt?: number;
+}
+
+export type CanonFactSourceKind =
+  | 'book_canon_rule'
+  | 'book_au_override'
+  | 'universe_canon_entry'
+  | 'story_bible_extracted';
+
+export type CanonAuthorityTier = 1 | 2 | 3 | 4 | 5;
+
+export interface CanonFactAuditItem {
+  id: string;
+  label: string;
+  factText: string;
+  sourceKind: CanonFactSourceKind;
+  authorityTier: CanonAuthorityTier;
+  included: boolean;
+  inclusionReason?: string;
+  exclusionReason?: string;
+  truncated?: boolean;
+  originalChars?: number;
+  sentChars?: number;
+  matchedEntities?: string[];
+  attributeKey?: string;
+  provenance?: string;
+}
+
+export type CanonConflictSourceKind =
+  | 'story_memory_fact'
+  | 'story_memory_relationship'
+  | 'story_memory_event'
+  | 'conversation_history'
+  | 'character_profile'
+  | 'story_summary';
+
+export interface CanonFactConflictItem {
+  id: string;
+  canonFactId: string;
+  canonFactLabel: string;
+  canonFactText: string;
+  conflictSource: CanonConflictSourceKind;
+  conflictSourceLabel: string;
+  conflictSourceId?: string;
+  conflictExcerpt: string;
+  explanation: string;
+  resolutionDirective: string;
+}
+
+export interface CanonFactsAssemblyReport {
+  assembledAt: number;
+  bookId?: string;
+  collectionName?: string;
+  adherenceMode: CanonAdherenceMode;
+  totalLoadedCount: number;
+  loadedCounts: {
+    bookCanonRules: number;
+    bookAuOverrides: number;
+    universeEntries: number;
+  };
+  includedCount: number;
+  excludedCount: number;
+  included: CanonFactAuditItem[];
+  excluded: CanonFactAuditItem[];
+  anyTruncated: boolean;
+  anySummarized: boolean;
+  truncationNotes: string[];
+  conflicts: CanonFactConflictItem[];
+  promptSectionChars: number;
+  estimatedTokens: number;
+  promptSectionText: string;
+  authorityHierarchyApplied: boolean;
+  providerParitySignature: string;
 }
 
 export interface CanonContradictionItem {
@@ -1557,12 +1765,26 @@ export interface SerializedCharacterExpression extends Omit<CharacterExpression,
   base64Data: string;
 }
 
+export interface SerializedCharacterOuterwearLayerAsset
+  extends Omit<CharacterOuterwearLayerAsset, 'blobId'> {
+  base64Data: string;
+}
+
+export interface SerializedCharacterSeasonalOutfitConfig {
+  seasonOutfitIds?: Partial<Record<StorySeason, string>>;
+  winterOuterwear?: {
+    jacket?: SerializedCharacterOuterwearLayerAsset;
+    scarf?: SerializedCharacterOuterwearLayerAsset;
+  };
+}
+
 export interface SerializedAgeOutfitAsset {
   id: string;
   name: string;
   description?: string;
   category?: OutfitCategory;
   contextTags?: string[];
+  seasons?: StorySeason[];
   isDefault?: boolean;
   expressions: Record<string, SerializedCharacterExpression>;
   defaultExpression: string;
@@ -1579,6 +1801,7 @@ export interface SerializedAgeAppearanceVariant {
   outfits?: Record<string, SerializedAgeOutfitAsset>;
   defaultOutfitId?: string;
   activeOutfitId?: string;
+  seasonalOutfitConfig?: SerializedCharacterSeasonalOutfitConfig;
   createdAt: number;
   updatedAt: number;
 }
@@ -1592,6 +1815,7 @@ export interface SerializedAgeAppearanceEntry {
   outfits?: Record<string, SerializedAgeOutfitAsset>;
   defaultOutfitId?: string;
   activeOutfitId?: string;
+  seasonalOutfitConfig?: SerializedCharacterSeasonalOutfitConfig;
   defaultVariantId?: string;
   variants?: Record<string, SerializedAgeAppearanceVariant>;
   createdAt: number;
@@ -1611,10 +1835,14 @@ export interface SerializedAgeAppearanceHistoryEntry {
 }
 
 export interface SerializedCharacterExport
-  extends Omit<CharacterAsset, 'expressions' | 'ageAppearances' | 'appearanceHistory'> {
+  extends Omit<
+    CharacterAsset,
+    'expressions' | 'ageAppearances' | 'appearanceHistory' | 'seasonalOutfitConfig'
+  > {
   expressions: Record<string, SerializedCharacterExpression>;
   ageAppearances?: Record<string, SerializedAgeAppearanceEntry>;
   appearanceHistory?: SerializedAgeAppearanceHistoryEntry[];
+  seasonalOutfitConfig?: SerializedCharacterSeasonalOutfitConfig;
 }
 
 export interface ExportPackage {
@@ -1767,11 +1995,15 @@ export interface PromptSizeBreakdown {
   sceneChars: number;
   playerActionChars: number;
   aiDirectionChars?: number;
+  aiDirectionCoreChars?: number;
+  aiDirectionDynamicChars?: number;
   storyMemoryChars?: number;
   canonKnowledgeChars?: number;
   continuityContextChars?: number;
   interactionAssetsChars?: number;
   totalPromptChars: number;
+  estimatedTotalPromptTokens?: number;
+  estimatedAiDirectionTokens?: number;
 }
 
 export interface ChunkTimingMetrics {
@@ -1961,8 +2193,12 @@ export interface AiRequestDiagnostics {
   canonContradictionsDetected?: number;
   canonAutoCorrectedCount?: number;
   canonAuOverridesAppliedCount?: number;
+  canonFactsReport?: CanonFactsAssemblyReport;
   activeInteractionId?: string;
   interactionDecision?: TurnInteractionDecisionRecord;
+  aiDirectionReport?: AiDirectionAssemblyReport;
+  providerUsage?: ProviderUsageMetrics;
+  assembledPromptSnapshot?: AssembledPromptSnapshot;
   failureCategory?: AiFailureCategory;
   failureState?: AiFailureState;
   errorDetails?: string; // Safe, key-redacted error explanation
@@ -2164,15 +2400,173 @@ export interface NarrativeSettings {
 
 export type AiDirectionScope = 'this_turn' | 'until_disabled';
 
+export type AiDirectionCategory =
+  | 'story_narrative'
+  | 'character_behavior'
+  | 'world_continuity'
+  | 'writing_preferences'
+  | 'custom_instructions'
+  | 'temporary_directions';
+
+export type AiDirectionPriority = 'normal' | 'important' | 'critical';
+
+export type AiDirectionInstructionScope = 'book_global' | 'characters' | 'temporary';
+
+export type AiDirectionAssemblyLayer = 'core' | 'contextual' | 'temporary';
+
+export type AiDirectionExclusionReason =
+  | 'disabled'
+  | 'persistent_paused'
+  | 'character_not_in_scene'
+  | 'context_not_matched'
+  | 'expired_turns'
+  | 'expired_time'
+  | 'empty_content'
+  | 'duplicate_content';
+
+export interface AiDirectionInstruction {
+  id: string;
+  title: string;
+  content: string;
+  category: AiDirectionCategory;
+  enabled: boolean;
+  priority: AiDirectionPriority;
+  scope: AiDirectionInstructionScope;
+  characterIds?: string[];
+  characterNames?: string[];
+  contextKeywords?: string[];
+  turnLimit?: number | null;
+  remainingTurns?: number | null;
+  expiresAt?: number | null;
+  order: number;
+  createdAt: number;
+  updatedAt: number;
+  migratedFromLegacy?: boolean;
+}
+
 export interface AiDirectionPreset {
   id: string;
   label: string;
   instruction: string;
+  category?: AiDirectionCategory;
+  priority?: AiDirectionPriority;
+}
+
+export interface AiDirectionIncludedItem {
+  id: string;
+  title: string;
+  content: string;
+  category: AiDirectionCategory;
+  priority: AiDirectionPriority;
+  scope: AiDirectionInstructionScope;
+  layer: AiDirectionAssemblyLayer;
+  source: 'preset' | 'structured' | 'legacy_custom';
+  reason: string;
+  estimatedTokens: number;
+  remainingTurns?: number | null;
+  expiresAt?: number | null;
+  matchedCharacters?: string[];
+  matchedKeywords?: string[];
+}
+
+export interface AiDirectionExcludedItem {
+  id: string;
+  title: string;
+  contentPreview: string;
+  category: AiDirectionCategory;
+  priority: AiDirectionPriority;
+  scope: AiDirectionInstructionScope;
+  source: 'preset' | 'structured' | 'legacy_custom';
+  reasonCode: AiDirectionExclusionReason;
+  reason: string;
+  estimatedTokens: number;
+  characterNames?: string[];
+  remainingTurns?: number | null;
+  expiresAt?: number | null;
+}
+
+export interface AiDirectionAssemblyReport {
+  assembledAt: number;
+  coreBlock: string;
+  dynamicBlock: string;
+  combinedBlock: string;
+  included: AiDirectionIncludedItem[];
+  excluded: AiDirectionExcludedItem[];
+  layerCounts: {
+    core: number;
+    contextual: number;
+    temporary: number;
+  };
+  estimatedTokens: {
+    core: number;
+    contextual: number;
+    temporary: number;
+    activeTotal: number;
+    fullSetTotal: number;
+    legacyDuplicatedTotal: number;
+    tokensSavedVsFull: number;
+    percentSavedVsFull: number;
+    tokensSavedVsLegacy: number;
+    percentSavedVsLegacy: number;
+  };
+  chars: {
+    core: number;
+    dynamic: number;
+    activeTotal: number;
+    fullSetTotal: number;
+  };
+  sceneContextUsed: {
+    locationName?: string;
+    presentCharacters: string[];
+    mentionedCharacters: string[];
+  };
+}
+
+export interface ProviderUsageMetrics {
+  provider: 'gemini' | 'deepseek';
+  model: string;
+  promptTokens?: number;
+  cachedPromptTokens?: number;
+  uncachedPromptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  cacheSupported: boolean;
+  cacheHit: boolean;
+  cacheStatusLabel: string;
+  measuredByProvider: boolean;
+}
+
+export interface PromptSectionSnapshot {
+  key: string;
+  label: string;
+  chars: number;
+  estimatedTokens: number;
+  placement: 'system' | 'history' | 'user';
+}
+
+export interface AssembledPromptSnapshot {
+  provider: 'gemini' | 'deepseek';
+  model: string;
+  systemPromptChars: number;
+  systemPromptTokensEst: number;
+  userPromptChars: number;
+  userPromptTokensEst: number;
+  historyChars: number;
+  historyTokensEst: number;
+  totalPromptChars: number;
+  totalPromptTokensEst: number;
+  sections: PromptSectionSnapshot[];
+  aiDirectionCorePlacedInSystem: boolean;
+  aiDirectionDynamicPlacedInUser: boolean;
+  aiDirectionDuplicatedInPrompt: boolean;
+  systemPrefixStableForCaching: boolean;
 }
 
 export interface TemporaryAiDirectionState {
   selectedPresetIds: string[];
   customInstruction: string;
+  instructions?: AiDirectionInstruction[];
+  schemaVersion?: number;
   updatedAt?: number;
 }
 
@@ -2180,6 +2574,8 @@ export interface PersistentAiDirectionState {
   enabled: boolean;
   selectedPresetIds: string[];
   customInstruction: string;
+  instructions?: AiDirectionInstruction[];
+  schemaVersion?: number;
   updatedAt?: number;
 }
 
@@ -2252,6 +2648,8 @@ export interface BookRecord {
   // Authoritative Time Engine clock & Schedule Engine weekly timetable (per book)
   timeEngine?: BookTimeEngineState;
   scheduleConfig?: BookScheduleConfig;
+  // Player-managed book-specific planned future events (strictly separate from weekly timetable and Event Ledger)
+  plannedEvents?: PlannedEventRecord[];
 
   // Book-specific character age & appearance resolution states (strictly isolated per book)
   characterAgeStates?: Record<string, BookCharacterAgeState>;
@@ -2320,6 +2718,8 @@ export interface BookExportPackage {
   diaryEntries?: DiaryEntry[];
   customFonts?: SerializedCustomFontExport[];
   diaryBackgroundBase64?: string;
+  /** Explicit top-level copy of book-specific planned events for export/import resilience */
+  plannedEvents?: PlannedEventRecord[];
 }
 
 export interface WorkspaceBackupCounts {

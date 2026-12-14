@@ -17,6 +17,7 @@ import {
   DiaryEntry,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
+import { sanitizeBookForCloud } from './syncSecretSanitizer';
 import { StoryImporterService } from './storyImporter';
 import {
   isBackgroundAccessibleToBook,
@@ -50,6 +51,10 @@ import {
   serializeCustomFontForExport,
 } from './customFontService';
 import { DEFAULT_PARCHMENT_BLOB_ID } from './diaryTimelineService';
+import {
+  getPlannedEventsForBook,
+  normalizePlannedEventsForBook,
+} from './plannedEventsService';
 
 export interface CreateOptionAParams {
   title: string;
@@ -500,7 +505,7 @@ export class BookManagerService {
         continuationPoint: {
           lastSpeaker: 'Narrator',
           lastDialogue: 'Resumed story...',
-          backgroundId: 'hospital_wing',
+          backgroundId: sourceBook.backgroundIds?.[0] || '',
           characters: [],
         },
       };
@@ -526,6 +531,20 @@ export class BookManagerService {
       characterAgeStates: sourceBook.characterAgeStates
         ? JSON.parse(JSON.stringify(sourceBook.characterAgeStates))
         : undefined,
+      ...(sourceBook.canonSettings
+        ? {
+            canonSettings: JSON.parse(JSON.stringify(sourceBook.canonSettings)),
+          }
+        : {}),
+      ...(sourceBook.plannedEvents?.length
+        ? {
+            plannedEvents: normalizePlannedEventsForBook(
+              sourceBook.plannedEvents,
+              newBookId,
+              sourceBook.storyTimeline?.currentStoryYear
+            ),
+          }
+        : {}),
     };
 
     await repo.saveImportedStory(newStory);
@@ -627,11 +646,16 @@ export class BookManagerService {
       diaryBackgroundBase64 = await blobToBase64Universal(bgBlob);
     }
 
+    const plannedEvents = getPlannedEventsForBook(book);
+    const bookWithEvents: BookRecord =
+      plannedEvents.length > 0 ? { ...book, plannedEvents } : book;
+    const exportedBook: BookRecord = sanitizeBookForCloud(bookWithEvents);
+
     return {
       version: 1,
       type: 'novelcraft_book_package',
       exportedAt: new Date().toISOString(),
-      book,
+      book: exportedBook,
       story,
       backgrounds: packagedBgs,
       characters: packagedChars,
@@ -640,6 +664,7 @@ export class BookManagerService {
       ...(diaryEntries.length > 0 ? { diaryEntries } : {}),
       ...(customFonts.length > 0 ? { customFonts } : {}),
       ...(diaryBackgroundBase64 ? { diaryBackgroundBase64 } : {}),
+      ...(plannedEvents.length > 0 ? { plannedEvents } : {}),
     };
   }
 
@@ -739,11 +764,15 @@ export class BookManagerService {
             ])
           );
 
-          // Non-destructively deserialize missing ageAppearances/variants into matchedExisting without overwriting existing entries
+          // Non-destructively deserialize missing ageAppearances/variants & seasonal config into matchedExisting
           let mergedAgeAppearances = matchedExisting.ageAppearances
             ? { ...matchedExisting.ageAppearances }
             : undefined;
-          if (char.ageAppearances && Object.keys(char.ageAppearances).length > 0) {
+          let mergedSeasonalConfig = matchedExisting.seasonalOutfitConfig;
+          if (
+            (char.ageAppearances && Object.keys(char.ageAppearances).length > 0) ||
+            char.seasonalOutfitConfig
+          ) {
             const incomingDeserialized = await deserializeCharacterFromImport(
               char,
               matchedExisting.id,
@@ -751,6 +780,18 @@ export class BookManagerService {
               repo,
               base64ToBlobUniversal
             );
+            if (incomingDeserialized.seasonalOutfitConfig) {
+              mergedSeasonalConfig = {
+                seasonOutfitIds: {
+                  ...(incomingDeserialized.seasonalOutfitConfig.seasonOutfitIds || {}),
+                  ...(matchedExisting.seasonalOutfitConfig?.seasonOutfitIds || {}),
+                },
+                winterOuterwear: {
+                  ...(incomingDeserialized.seasonalOutfitConfig.winterOuterwear || {}),
+                  ...(matchedExisting.seasonalOutfitConfig?.winterOuterwear || {}),
+                },
+              };
+            }
             mergedAgeAppearances = mergedAgeAppearances || {};
             for (const [ageKey, incomingEntry] of Object.entries(
               incomingDeserialized.ageAppearances || {}
@@ -758,16 +799,21 @@ export class BookManagerService {
               const existingEntry = mergedAgeAppearances[ageKey];
               if (!existingEntry) {
                 mergedAgeAppearances[ageKey] = incomingEntry;
-              } else if (incomingEntry.variants) {
+              } else {
                 const nextVariants = { ...(existingEntry.variants || {}) };
-                for (const [varId, variant] of Object.entries(incomingEntry.variants)) {
-                  if (!nextVariants[varId]) {
-                    nextVariants[varId] = variant;
+                if (incomingEntry.variants) {
+                  for (const [varId, variant] of Object.entries(incomingEntry.variants)) {
+                    if (!nextVariants[varId]) {
+                      nextVariants[varId] = variant;
+                    }
                   }
                 }
                 mergedAgeAppearances[ageKey] = {
                   ...existingEntry,
-                  variants: nextVariants,
+                  ...(Object.keys(nextVariants).length > 0 ? { variants: nextVariants } : {}),
+                  ...(incomingEntry.seasonalOutfitConfig && !existingEntry.seasonalOutfitConfig
+                    ? { seasonalOutfitConfig: incomingEntry.seasonalOutfitConfig }
+                    : {}),
                 };
               }
             }
@@ -777,6 +823,7 @@ export class BookManagerService {
             ...matchedExisting,
             aliases: mergedAliases,
             ...(mergedAgeAppearances ? { ageAppearances: mergedAgeAppearances } : {}),
+            ...(mergedSeasonalConfig ? { seasonalOutfitConfig: mergedSeasonalConfig } : {}),
             updatedAt: timestamp,
           });
           continue;
@@ -1025,6 +1072,74 @@ export class BookManagerService {
         }
       : undefined;
 
+    const rawImportedPlannedEvents =
+      Array.isArray(pkg.plannedEvents) && pkg.plannedEvents.length > 0
+        ? pkg.plannedEvents
+        : pkg.book.plannedEvents;
+    const restoredPlannedEvents =
+      Array.isArray(rawImportedPlannedEvents) && rawImportedPlannedEvents.length > 0
+        ? normalizePlannedEventsForBook(
+            rawImportedPlannedEvents,
+            bookId,
+            pkg.book.storyTimeline?.currentStoryYear
+          )
+        : undefined;
+
+    const restoredCanonSettings = pkg.book.canonSettings
+      ? {
+          ...pkg.book.canonSettings,
+          deviations: (pkg.book.canonSettings.deviations || []).map((dev) => {
+            const isLegacyUnverified = dev.provenance === 'legacy_unverified';
+            return {
+              ...dev,
+              provenance: isLegacyUnverified
+                ? ('legacy_unverified' as const)
+                : ('imported_book' as const),
+              sourceType: isLegacyUnverified
+                ? dev.sourceType || ('unknown' as const)
+                : ('imported_book_package' as const),
+              sourceLabel: isLegacyUnverified
+                ? dev.sourceLabel || 'Legacy auto-detected entry (unverified)'
+                : `Imported from "${pkg.book.title || 'existing book'}"`,
+              storageKind: dev.storageKind || ('explicitly_stored' as const),
+            };
+          }),
+          ...(Array.isArray(pkg.book.canonSettings.rejectedAuSuggestions) &&
+          pkg.book.canonSettings.rejectedAuSuggestions.length > 0
+            ? {
+                rejectedAuSuggestions: pkg.book.canonSettings.rejectedAuSuggestions.map((r) => ({
+                  ...r,
+                })),
+              }
+            : {}),
+        }
+      : undefined;
+
+    const remappedAiDirection = pkg.book.aiDirection
+      ? {
+          ...pkg.book.aiDirection,
+          ...(pkg.book.aiDirection.persistent
+            ? {
+                persistent: {
+                  ...pkg.book.aiDirection.persistent,
+                  ...(Array.isArray(pkg.book.aiDirection.persistent.instructions)
+                    ? {
+                        instructions: pkg.book.aiDirection.persistent.instructions.map((inst) => ({
+                          ...inst,
+                          ...(Array.isArray(inst.characterIds) && inst.characterIds.length > 0
+                            ? {
+                                characterIds: inst.characterIds.map((cid) => charIdMap[cid] || cid),
+                              }
+                            : {}),
+                        })),
+                      }
+                    : {}),
+                },
+              }
+            : {}),
+        }
+      : undefined;
+
     // Prepare restored book
     const restoredBook: BookRecord = {
       ...pkg.book,
@@ -1045,6 +1160,13 @@ export class BookManagerService {
       ...(remappedDiarySettings !== undefined
         ? { diarySettings: remappedDiarySettings }
         : {}),
+      ...(restoredPlannedEvents !== undefined
+        ? { plannedEvents: restoredPlannedEvents }
+        : {}),
+      ...(restoredCanonSettings !== undefined
+        ? { canonSettings: restoredCanonSettings }
+        : {}),
+      ...(remappedAiDirection !== undefined ? { aiDirection: remappedAiDirection } : {}),
       ...(typeof pkg.book.displayPlayerSprite === 'boolean'
         ? { displayPlayerSprite: pkg.book.displayPlayerSprite }
         : {}),
@@ -1107,7 +1229,7 @@ export class BookManagerService {
    * - Safely cleans up the book's dedicated story record (if not referenced by another book).
    * - Never deletes shared assets or other books.
    * - If the deleted book was the currently active book, safely switches active pointers
-   *   to another existing book (e.g., The Grey Line) and updates storage.
+   *   to the most recently played remaining book and updates storage.
    */
   static async deleteBook(
     bookId: string,
@@ -1139,12 +1261,10 @@ export class BookManagerService {
 
     if (currentActiveBookId === bookId) {
       if (remainingBooks.length > 0) {
-        // Prioritize original "The Grey Line" (Book 1), or first non-copy/imported book, or first remaining book
-        const fallback =
-          remainingBooks.find((b) => b.id === 'book_the_grey_line_1') ||
-          remainingBooks.find((b) => b.title === 'The Grey Line') ||
-          remainingBooks.find((b) => b.title.includes('Grey Line') && !b.title.includes('(Imported)')) ||
-          remainingBooks[0];
+        // Choose the most recently played/updated remaining book
+        const fallback = [...remainingBooks].sort(
+          (a, b) => (b.lastPlayedAt || b.updatedAt || 0) - (a.lastPlayedAt || a.updatedAt || 0)
+        )[0];
         fallbackBookId = fallback.id;
         await repo.setActiveBookId(fallback.id);
         if (fallback.activeStoryId) {

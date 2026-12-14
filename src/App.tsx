@@ -9,7 +9,6 @@ import {
   BookRecord,
 } from './types/vn';
 import { assetRepository } from './services/storage/assetRepository';
-import { checkAndSeedStarterPack } from './services/seedData';
 import { Navbar } from './components/Navigation/Navbar';
 import { StoryEngine } from './components/StoryEngine/StoryEngine';
 import { SceneEditor } from './components/SceneEditor/SceneEditor';
@@ -19,8 +18,22 @@ import { ManageSourcesModal } from './components/Library/ManageSourcesModal';
 import { AiSettingsModal } from './components/Settings/AiSettingsModal';
 import { StoryImportModal } from './components/StoryImport/StoryImportModal';
 import { PersonalDiaryView } from './components/Diary/PersonalDiaryView';
-import { TimelineScheduleWorkspace } from './components/Timeline/TimelineScheduleWorkspace';
-import { RefreshCw, AlertCircle, X } from 'lucide-react';
+import {
+  TimelineScheduleWorkspace,
+  TimelineWorkspaceTab,
+} from './components/Timeline/TimelineScheduleWorkspace';
+import { AccountModal } from './components/Account/AccountModal';
+import { CloudMigrationModal } from './components/Account/CloudMigrationModal';
+import { SyncConflictModal } from './components/Account/SyncConflictModal';
+import { RecoverySnapshotsModal } from './components/Account/RecoverySnapshotsModal';
+import { authService, AuthState } from './services/authService';
+import { syncStateStore } from './services/syncStateStore';
+import { cloudSyncEngine, CloudSyncStatusSnapshot } from './services/cloudSyncEngine';
+import {
+  BackgroundMigrationSnapshot,
+  cloudMigrationManager,
+} from './services/cloudMigrationManager';
+import { RefreshCw, AlertCircle, X, CloudUpload, AlertTriangle } from 'lucide-react';
 import { ImportedSourceRecord } from './types/vn';
 import {
   filterBackgroundsForBook,
@@ -58,6 +71,8 @@ export default function App() {
   const [currentSceneForPlay, setCurrentSceneForPlay] = useState<SceneConfig | null>(null);
   const [playSceneTrigger, setPlaySceneTrigger] = useState<number>(0);
   const [sceneForEditor, setSceneForEditor] = useState<SceneConfig | null>(null);
+  const [timelineInitialTab, setTimelineInitialTab] = useState<TimelineWorkspaceTab>('clock');
+  const [timelineTabNonce, setTimelineTabNonce] = useState<number>(0);
 
   // Books & Active Story
   const [books, setBooks] = useState<BookRecord[]>([]);
@@ -83,7 +98,81 @@ export default function App() {
   const [storagePercent, setStoragePercent] = useState(0);
   const [isAiSettingsOpen, setIsAiSettingsOpen] = useState(false);
   const [isStoryImportOpen, setIsStoryImportOpen] = useState(false);
+  const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
+  const [isMigrationModalOpen, setIsMigrationModalOpen] = useState(false);
+  const [isConflictModalOpen, setIsConflictModalOpen] = useState(false);
+  const [isSnapshotsModalOpen, setIsSnapshotsModalOpen] = useState(false);
+  const [authState, setAuthState] = useState<AuthState>(() => authService.getState());
+  const [syncStatus, setSyncStatus] = useState<CloudSyncStatusSnapshot>(() =>
+    cloudSyncEngine.getStatus()
+  );
+  const [migrationBgState, setMigrationBgState] = useState<BackgroundMigrationSnapshot>(() =>
+    cloudMigrationManager.getState()
+  );
+  const promptedMigrationUserRef = useRef<string | null>(null);
   const [isInitialized, setIsInitialized] = useState(false);
+
+  useEffect(() => {
+    const unsubBus = cloudSyncEngine.attachToGlobalMutationBus();
+    const unsubStatus = cloudSyncEngine.subscribe(setSyncStatus);
+    const unsubMigration = cloudMigrationManager.subscribe(setMigrationBgState);
+    const detachLifecycle = cloudSyncEngine.attachBrowserLifecycleListeners({
+      pollIntervalMs: 60_000,
+    });
+    return () => {
+      unsubBus();
+      unsubStatus();
+      unsubMigration();
+      detachLifecycle();
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = authService.subscribe((nextState) => {
+      setAuthState(nextState);
+      if (nextState.isPasswordRecovery) {
+        setIsAccountModalOpen(true);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  // Sync active user into CloudSyncEngine and offer First-Login Migration once per unmigrated account
+  useEffect(() => {
+    const activeUid =
+      authState.status === 'signed_in' && authState.user ? authState.user.id : null;
+    void cloudSyncEngine.setActiveUser(activeUid).then(() => {
+      if (activeUid) {
+        void cloudSyncEngine.syncNow();
+      }
+    });
+
+    if (activeUid) {
+      void cloudMigrationManager.hydratePersistedState(activeUid);
+    } else {
+      cloudMigrationManager.resetForSignedOut();
+    }
+
+    if (!isInitialized || !activeUid) return;
+    if (promptedMigrationUserRef.current === activeUid) return;
+    promptedMigrationUserRef.current = activeUid;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const meta = await syncStateStore.getAccountSyncMeta(activeUid);
+        if (!cancelled && !meta?.migrationCompletedAt) {
+          setIsMigrationModalOpen(true);
+        }
+      } catch {
+        // Never block local app usage if sync metadata check fails
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isInitialized, authState.status, authState.user]);
 
   // Immersive Focus Mode state (shared single StoryEngine instance)
   const [isFocusMode, setIsFocusMode] = useState(false);
@@ -139,7 +228,14 @@ export default function App() {
   }, [activeView, isFocusMode, exitFocusMode]);
 
   useEffect(() => {
-    const hasAppModal = isAiSettingsOpen || isStoryImportOpen || isManageSourcesOpen;
+    const hasAppModal =
+      isAiSettingsOpen ||
+      isStoryImportOpen ||
+      isManageSourcesOpen ||
+      isAccountModalOpen ||
+      isMigrationModalOpen ||
+      isConflictModalOpen ||
+      isSnapshotsModalOpen;
     const handleKeyDown = (e: KeyboardEvent) => {
       const hasAnyDomModal = Boolean(
         hasAppModal || document.querySelector('[role="dialog"][aria-modal="true"]')
@@ -166,6 +262,10 @@ export default function App() {
     isAiSettingsOpen,
     isStoryImportOpen,
     isManageSourcesOpen,
+    isAccountModalOpen,
+    isMigrationModalOpen,
+    isConflictModalOpen,
+    isSnapshotsModalOpen,
     toggleFocusMode,
     exitFocusMode,
   ]);
@@ -300,18 +400,32 @@ export default function App() {
     }
   }, []);
 
-  // Initial startup: check starter pack, perform idempotent Book 1 migration, and load data
+  useEffect(() => {
+    cloudSyncEngine.setRemoteChangesCallback(reloadData);
+    cloudMigrationManager.setCallbacks({
+      onWorkspaceUpdated: reloadData,
+      onMigrationSettled: async () => {
+        await cloudSyncEngine.refreshStatus();
+      },
+    });
+    return () => {
+      cloudSyncEngine.setRemoteChangesCallback(undefined);
+      cloudMigrationManager.setCallbacks({
+        onWorkspaceUpdated: null,
+        onMigrationSettled: null,
+      });
+    };
+  }, [reloadData]);
+
+  // Initial startup: perform safe idempotent migrations for existing workspaces and load data
   useEffect(() => {
     let isMounted = true;
     const init = async () => {
       try {
-        // 1. Seed assets if fresh instance
-        await checkAndSeedStarterPack();
-
-        // 2. Perform safe pre-migration backup & idempotent migration of HP story to Book 1
+        // 1. Perform safe idempotent migration only if legacy pre-library stories exist (new users start empty)
         await assetRepository.migrateExistingStoryToBook1();
 
-        // 3. Migrate and integrate existing story transcripts into unified sources
+        // 2. Migrate and integrate existing story transcripts into unified sources
         await assetRepository.migrateToUnifiedBookSources();
 
         // 4. Safe idempotent migration for legacy character staging -> global defaults & sparse scene overrides
@@ -661,6 +775,23 @@ export default function App() {
     await assetRepository.saveBook(updatedBook);
   };
 
+  // Atomically persist paired BookRecord + ImportedStoryRecord updates (e.g., recording a completed Planned Event into Event Ledger)
+  const handleUpdateBookAndStory = async (
+    updatedBook: BookRecord,
+    updatedStory: ImportedStoryRecord
+  ) => {
+    await assetRepository.saveImportedStory(updatedStory);
+    await assetRepository.saveBook(updatedBook);
+    setActiveStory(updatedStory);
+    setImportedStories((prev) =>
+      prev.some((s) => s.id === updatedStory.id)
+        ? prev.map((s) => (s.id === updatedStory.id ? updatedStory : s))
+        : [updatedStory, ...prev]
+    );
+    setActiveBook(updatedBook);
+    setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
+  };
+
   // Sync saved/auto-saved scene into App state immediately without forcing a full reload
   const handleSceneSaved = useCallback(
     (savedScene: SceneConfig, updatedBook?: BookRecord | null) => {
@@ -766,6 +897,15 @@ export default function App() {
           onOpenStoryImport={() => (activeBook ? setIsManageSourcesOpen(true) : setIsStoryImportOpen(true))}
           storageUsagePercent={storagePercent}
           activeBookTitle={activeBook?.title}
+          authState={authState}
+          syncStatus={syncStatus}
+          onOpenAccountModal={() => setIsAccountModalOpen(true)}
+          onOpenMigrationModal={() => setIsMigrationModalOpen(true)}
+          onOpenConflictModal={() => setIsConflictModalOpen(true)}
+          onOpenSnapshotsModal={() => setIsSnapshotsModalOpen(true)}
+          onSyncNow={async () => {
+            await cloudSyncEngine.syncNow();
+          }}
         />
       )}
 
@@ -838,10 +978,23 @@ export default function App() {
               setActiveView('editor');
             }}
             onOpenDiary={() => setActiveView('diary')}
+            onOpenPlannedEvents={() => {
+              setTimelineInitialTab('planned');
+              setTimelineTabNonce((n) => n + 1);
+              setActiveView('timeline');
+            }}
             isFocusMode={isFocusMode}
             onToggleFocusMode={toggleFocusMode}
             onExitFocusMode={exitFocusMode}
-            hasExternalModalOpen={isStoryImportOpen || isAiSettingsOpen || isManageSourcesOpen}
+            hasExternalModalOpen={
+              isStoryImportOpen ||
+              isAiSettingsOpen ||
+              isManageSourcesOpen ||
+              isAccountModalOpen ||
+              isMigrationModalOpen ||
+              isConflictModalOpen ||
+              isSnapshotsModalOpen
+            }
           />
         )}
 
@@ -899,6 +1052,10 @@ export default function App() {
             activeBook={activeBook}
             activeStory={activeStory}
             onUpdateBook={handleUpdateActiveBook}
+            onUpdateBookAndStory={handleUpdateBookAndStory}
+            suggestedLocations={bookScopedBackgrounds.map((bg) => bg.name)}
+            initialTab={timelineInitialTab}
+            initialTabNonce={timelineTabNonce}
             onNavigateToBooks={() => setActiveView('books')}
             onNavigateToPlay={() => setActiveView('play')}
           />
@@ -938,6 +1095,107 @@ export default function App() {
             await reloadData();
           }}
           onClose={() => setIsManageSourcesOpen(false)}
+        />
+      )}
+
+      {/* Personal Account & Authentication Modal */}
+      {isAccountModalOpen && (
+        <AccountModal
+          authState={authState}
+          syncStatus={syncStatus}
+          onClose={() => setIsAccountModalOpen(false)}
+          onOpenMigrationModal={() => setIsMigrationModalOpen(true)}
+          onOpenConflictModal={() => setIsConflictModalOpen(true)}
+          onOpenSnapshotsModal={() => setIsSnapshotsModalOpen(true)}
+          onSyncNow={async () => {
+            await cloudSyncEngine.syncNow();
+          }}
+        />
+      )}
+
+      {/* First-Login Cloud Workspace Migration Modal */}
+      {isMigrationModalOpen && authState.status === 'signed_in' && authState.user && (
+        <CloudMigrationModal
+          user={authState.user}
+          onClose={() => {
+            setIsMigrationModalOpen(false);
+            void cloudSyncEngine.refreshStatus();
+          }}
+          onWorkspaceUpdated={async () => {
+            await reloadData();
+            await cloudSyncEngine.refreshStatus();
+          }}
+          onOpenConflictModal={() => setIsConflictModalOpen(true)}
+        />
+      )}
+
+      {/* Unobtrusive Persistent Background Migration Indicator (clickable to reopen modal) */}
+      {!isMigrationModalOpen &&
+        authState.status === 'signed_in' &&
+        authState.user &&
+        migrationBgState.userId === authState.user.id &&
+        (migrationBgState.isRunning ||
+          (migrationBgState.result && !migrationBgState.result.ok)) && (
+          <button
+            type="button"
+            onClick={() => setIsMigrationModalOpen(true)}
+            className={`fixed bottom-4 right-4 z-40 max-w-sm px-3.5 py-2.5 rounded-xl border shadow-2xl backdrop-blur-md text-left flex items-center gap-2.5 transition-colors cursor-pointer ${
+              migrationBgState.isRunning
+                ? 'bg-slate-900/95 hover:bg-slate-800/95 border-amber-500/50 text-amber-100'
+                : 'bg-amber-950/95 hover:bg-amber-900/95 border-amber-600/60 text-amber-100'
+            }`}
+            title="Click to inspect cloud workspace migration"
+          >
+            {migrationBgState.isRunning ? (
+              <RefreshCw className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            )}
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold">
+                <span className="flex items-center gap-1.5 truncate">
+                  <CloudUpload className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>
+                    {migrationBgState.isRunning
+                      ? 'Cloud Migration Running'
+                      : `Migration Needs Attention (${migrationBgState.result?.failures.length || 0} failed)`}
+                  </span>
+                </span>
+                {migrationBgState.isRunning && migrationBgState.progress && (
+                  <span className="font-mono text-amber-300 shrink-0">
+                    {migrationBgState.progress.percent}%
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-300 truncate mt-0.5">
+                {migrationBgState.isRunning
+                  ? migrationBgState.progress?.message || 'Synchronizing workspace...'
+                  : 'Click to view complete error details and retry pending items'}
+              </p>
+            </div>
+          </button>
+        )}
+
+      {/* Non-Destructive Sync Conflict Resolution Modal */}
+      {isConflictModalOpen && authState.status === 'signed_in' && (
+        <SyncConflictModal
+          onClose={() => setIsConflictModalOpen(false)}
+          onResolved={async () => {
+            await reloadData();
+            await cloudSyncEngine.refreshStatus();
+          }}
+        />
+      )}
+
+      {/* Local Workspace Recovery Snapshots Modal */}
+      {isSnapshotsModalOpen && (
+        <RecoverySnapshotsModal
+          userId={authState.status === 'signed_in' && authState.user ? authState.user.id : null}
+          onClose={() => setIsSnapshotsModalOpen(false)}
+          onWorkspaceRestored={async () => {
+            await reloadData();
+            await cloudSyncEngine.refreshStatus();
+          }}
         />
       )}
     </div>

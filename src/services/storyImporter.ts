@@ -884,11 +884,11 @@ export class StoryImporterService {
     detectedCharacters: string[]
   ): string {
     const totalCount = messages.length;
-    const charList = detectedCharacters.slice(0, 4).join(', ') || 'Draco Malfoy';
+    const charList = detectedCharacters.slice(0, 4).join(', ') || 'the main cast';
     const firstMsg = messages[0]?.content.slice(0, 140) || '';
     const lastMsg = messages[messages.length - 1]?.content.slice(0, 140) || '';
 
-    return `Transcript contains ${totalCount} messages involving ${charList}. The story opened with: "${firstMsg}..." and progressed through intense role-play exchanges up to the recent event where: "${lastMsg}...".`;
+    return `Transcript contains ${totalCount} messages involving ${charList}. The story opened with: "${firstMsg}..." and progressed through interactive exchanges up to the recent event where: "${lastMsg}...".`;
   }
 
   /**

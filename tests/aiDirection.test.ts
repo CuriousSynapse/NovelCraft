@@ -883,9 +883,12 @@ async function runTests() {
     assert.strictEqual(deepSeekUrl, '/api/story/deepseek-proxy');
     const dsSysMsg: string = deepSeekBody.messages[0].content;
     const dsUserMsg: string = deepSeekBody.messages[deepSeekBody.messages.length - 1].content;
-    assert.ok(dsUserMsg.includes('=== ADDITIONAL PLAYER DIRECTION FOR THIS GENERATION ==='));
-    assert.ok(dsUserMsg.includes('PERSISTENT: Keep Hogwarts atmosphere moody and grounded.'));
+    // Layer A Core (persistent) lives ONLY in System Prompt (zero duplication in user prompt)
+    assert.ok(dsSysMsg.includes('PERSISTENT: Keep Hogwarts atmosphere moody and grounded.'));
+    assert.ok(!dsUserMsg.includes('PERSISTENT: Keep Hogwarts atmosphere moody and grounded.'));
+    // Layer C Temporary lives ONLY in User Prompt (keeps System Prompt stable for caching)
     assert.ok(dsUserMsg.includes('TEMP: Have Draco pause before answering.'));
+    assert.ok(!dsSysMsg.includes('TEMP: Have Draco pause before answering.'));
     assert.ok(dsSysMsg.includes('2. GAME BIBLE rules and mandatory gameplay constraints.'));
     assert.ok(dsSysMsg.includes('6. ADDITIONAL PLAYER DIRECTION'));
     assert.ok(
@@ -951,15 +954,22 @@ async function runTests() {
 
     assert.strictEqual(geminiUrl, '/api/story/generate');
     assert.strictEqual(geminiBody.playerAction, 'Fiona asks Draco why he came.');
-    const expectedSection = formatAiDirectionPromptSection(activeDirection);
-    assert.strictEqual(
-      geminiBody.aiDirectionText,
-      expectedSection,
-      'Gemini must receive the exact same formatted dual-mode AI Direction section'
+    assert.ok(
+      typeof geminiBody.aiDirectionCoreText === 'string' &&
+        geminiBody.aiDirectionCoreText.includes(
+          'PERSISTENT: Keep Hogwarts atmosphere moody and grounded.'
+        ),
+      'Gemini must receive Layer A Core persistent directions in aiDirectionCoreText'
     );
     assert.ok(
-      dsUserMsg.includes(expectedSection),
-      'DeepSeek must receive the exact same formatted dual-mode AI Direction section'
+      typeof geminiBody.aiDirectionDynamicText === 'string' &&
+        geminiBody.aiDirectionDynamicText.includes('TEMP: Have Draco pause before answering.'),
+      'Gemini must receive Layer C Temporary directions in aiDirectionDynamicText'
+    );
+    assert.ok(
+      dsSysMsg.includes(geminiBody.aiDirectionCoreText) &&
+        dsUserMsg.includes(geminiBody.aiDirectionDynamicText),
+      'DeepSeek and Gemini must receive the exact same assembled Layer A Core and Layer B/C Dynamic blocks'
     );
     assert.ok(
       !JSON.stringify(geminiBody.history).includes('PERSISTENT:'),
@@ -1075,19 +1085,20 @@ async function runTests() {
       'StoryEngine must manage persistent and temporary AI Direction in separate state hooks and handlers'
     );
     assert.ok(
-      selectorSource.includes('data-testid="ai-direction-temporary-input"') &&
-        selectorSource.includes('data-testid="ai-direction-persistent-input"') &&
+      selectorSource.includes('data-testid="ai-direction-add-button"') &&
+        selectorSource.includes('data-testid="ai-direction-search"') &&
         selectorSource.includes('data-testid="ai-direction-persistent-toggle"') &&
-        selectorSource.includes('This turn only') &&
-        selectorSource.includes('Until disabled'),
-      'AiDirectionSelector must expose independent text fields and controls for both modes'
+        selectorSource.includes('data-testid="prompt-inspector-trigger"') &&
+        selectorSource.includes('AI_DIRECTION_CATEGORIES'),
+      'AiDirectionSelector must expose the structured 6-category instruction manager and Prompt Inspector trigger'
     );
     assert.ok(
-      serverSource.includes('aiDirectionText,') &&
-        serverSource.includes('const aiDirectionSection =') &&
+      serverSource.includes('aiDirectionCoreText,') &&
+        serverSource.includes('aiDirectionDynamicText,') &&
         serverSource.includes('6. ADDITIONAL PLAYER DIRECTION (if provided)') &&
-        serverSource.includes('aiDirectionChars: aiDirectionSection.length'),
-      'server.ts /api/story/generate must inject combined aiDirectionSection with 6-tier hierarchy'
+        serverSource.includes('aiDirectionCoreChars: activeAiDirectionSystemBlock.length') &&
+        serverSource.includes('aiDirectionDynamicChars: aiDirectionSection.length'),
+      'server.ts /api/story/generate must inject layered Core/Dynamic AI Direction with 6-tier hierarchy and zero duplication'
     );
     console.log('✓ Case 10 passed: Independent state hooks, UI controls, and server prompt wiring verified');
   }

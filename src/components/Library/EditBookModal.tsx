@@ -10,11 +10,11 @@ interface EditBookModalProps {
 }
 
 const GRADIENT_PRESETS = [
-  { id: 'emerald', label: 'Slytherin Emerald', class: 'from-emerald-950 via-slate-900 to-amber-950' },
-  { id: 'indigo', label: 'Midnight Arcana', class: 'from-indigo-950 via-slate-900 to-purple-950' },
-  { id: 'ruby', label: 'Gryffindor Crimson', class: 'from-red-950 via-slate-900 to-amber-900' },
-  { id: 'sapphire', label: 'Ravenclaw Azure', class: 'from-blue-950 via-slate-900 to-cyan-950' },
-  { id: 'amber', label: 'Hufflepuff Amber', class: 'from-amber-950 via-slate-900 to-stone-900' },
+  { id: 'emerald', label: 'Forest Emerald', class: 'from-emerald-950 via-slate-900 to-amber-950' },
+  { id: 'indigo', label: 'Midnight Indigo', class: 'from-indigo-950 via-slate-900 to-purple-950' },
+  { id: 'ruby', label: 'Velvet Crimson', class: 'from-red-950 via-slate-900 to-amber-900' },
+  { id: 'sapphire', label: 'Deep Sapphire', class: 'from-blue-950 via-slate-900 to-cyan-950' },
+  { id: 'amber', label: 'Burnished Amber', class: 'from-amber-950 via-slate-900 to-stone-900' },
   { id: 'obsidian', label: 'Dark Obsidian', class: 'from-slate-950 via-zinc-900 to-neutral-950' },
 ];
 

@@ -59,12 +59,12 @@ export const StoryImportModal: React.FC<StoryImportModalProps> = ({
   const [storyBibleError, setStoryBibleError] = useState<string | null>(null);
 
   // Editable Preview State
-  const [storyTitle, setStoryTitle] = useState('Imported Harry Potter Story');
+  const [storyTitle, setStoryTitle] = useState('Imported Story');
   const [editableSummary, setEditableSummary] = useState('');
   const [continuationPoint, setContinuationPoint] = useState<StoryContinuationPoint>({
-    lastSpeaker: 'Draco',
+    lastSpeaker: 'Narrator',
     lastDialogue: '...',
-    backgroundId: backgrounds[0]?.id || 'bedroom_night',
+    backgroundId: backgrounds[0]?.id || '',
     characters: [],
   });
 
@@ -342,7 +342,7 @@ export const StoryImportModal: React.FC<StoryImportModalProps> = ({
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 mb-3">
-                JSON exported from your DeepSeek Harry Potter role-play.
+                JSON conversation transcript exported from your interactive story or chat session.
               </p>
 
               {transcriptFile && transcriptData ? (
@@ -719,16 +719,18 @@ export const StoryImportModal: React.FC<StoryImportModalProps> = ({
                     {filtered.map(({ m, idx: origIndex }) => {
                       const isStandardSpeaker = [
                         'Narrator',
-                        'Draco',
-                        'Hermione',
-                        'Ron',
                         'Player',
                         'Unspecified',
                         'Assistant',
                       ].includes(m.speaker);
 
-                      const extraCharacters = (transcriptData.detectedCharacters || []).filter(
-                        (c) => !['Draco', 'Hermione', 'Ron', 'Player', 'Narrator', 'Assistant', 'Unspecified'].includes(c)
+                      const extraCharacters = Array.from(
+                        new Set([
+                          ...(transcriptData.detectedCharacters || []),
+                          ...characters.map((c) => c.name),
+                        ])
+                      ).filter(
+                        (c) => !['Player', 'Narrator', 'Assistant', 'Unspecified'].includes(c)
                       );
 
                       return (
@@ -772,9 +774,6 @@ export const StoryImportModal: React.FC<StoryImportModalProps> = ({
                                   className="px-2 py-1 bg-slate-950 border border-slate-700 rounded text-xs text-amber-300 font-semibold focus:outline-none focus:border-amber-400 cursor-pointer"
                                 >
                                   <option value="Narrator">Narrator (Story Prose)</option>
-                                  <option value="Draco">Draco</option>
-                                  <option value="Hermione">Hermione</option>
-                                  <option value="Ron">Ron</option>
                                   <option value="Player">Player</option>
                                   <option value="Unspecified">Unspecified</option>
                                   <option value="Assistant">Assistant</option>

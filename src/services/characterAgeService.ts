@@ -12,6 +12,8 @@ import {
   BookRecord,
   CharacterAsset,
   CharacterExpression,
+  CharacterOuterwearLayerAsset,
+  CharacterSeasonalOutfitConfig,
   OutfitCategory,
   SerializedAgeAppearanceEntry,
   SerializedAgeAppearanceHistoryEntry,
@@ -19,6 +21,9 @@ import {
   SerializedAgeOutfitAsset,
   SerializedCharacterExport,
   SerializedCharacterExpression,
+  SerializedCharacterOuterwearLayerAsset,
+  SerializedCharacterSeasonalOutfitConfig,
+  StorySeason,
   StoryTimelineConfig,
   StoryTimelineEvent,
 } from '../types/vn';
@@ -448,10 +453,21 @@ export function isBlobReferencedByCharacter(
     if (expr?.blobId === blobId) return true;
   }
 
+  const checkSeasonalConfig = (cfg?: CharacterSeasonalOutfitConfig): boolean => {
+    if (!cfg?.winterOuterwear) return false;
+    return (
+      cfg.winterOuterwear.jacket?.blobId === blobId ||
+      cfg.winterOuterwear.scarf?.blobId === blobId
+    );
+  };
+
+  if (checkSeasonalConfig(char.seasonalOutfitConfig)) return true;
+
   for (const [ageKey, entry] of Object.entries(char.ageAppearances || {})) {
     if (options?.ignoreAge !== undefined && String(options.ignoreAge) === ageKey) {
       continue;
     }
+    if (checkSeasonalConfig(entry.seasonalOutfitConfig)) return true;
     for (const expr of Object.values(entry.expressions || {})) {
       if (expr?.blobId === blobId) return true;
     }
@@ -461,6 +477,7 @@ export function isBlobReferencedByCharacter(
       }
     }
     for (const variant of Object.values(entry.variants || {})) {
+      if (checkSeasonalConfig(variant.seasonalOutfitConfig)) return true;
       for (const expr of Object.values(variant.expressions || {})) {
         if (expr?.blobId === blobId) return true;
       }
@@ -1554,6 +1571,7 @@ export interface SaveAgeAppearanceParams {
     outfitDescription?: string;
     outfitCategory?: OutfitCategory;
     outfitContextTags?: string[];
+    outfitSeasons?: StorySeason[];
     setAsDefault?: boolean;
     expressionSlug: string;
     expressionLabel: string;
@@ -1565,6 +1583,7 @@ export interface SaveAgeAppearanceParams {
     outfitDescription?: string;
     outfitCategory?: OutfitCategory;
     outfitContextTags?: string[];
+    outfitSeasons?: StorySeason[];
     setAsDefault?: boolean;
     expressionSlug: string;
     expressionLabel: string;
@@ -1646,6 +1665,7 @@ export async function saveCharacterAgeAppearance(
         existingEntry.defaultExpression || Object.keys(existingEntry.expressions || {})[0] || 'neutral',
       outfits: existingEntry.outfits ? { ...existingEntry.outfits } : undefined,
       activeOutfitId: existingEntry.activeOutfitId,
+      seasonalOutfitConfig: existingEntry.seasonalOutfitConfig,
       createdAt: existingEntry.createdAt || now,
       updatedAt: existingEntry.updatedAt || now,
     };
@@ -1728,6 +1748,8 @@ export async function saveCharacterAgeAppearance(
         category: ou.outfitCategory ?? prevOutfit?.category,
         contextTags:
           ou.outfitContextTags !== undefined ? ou.outfitContextTags : prevOutfit?.contextTags,
+        seasons:
+          ou.outfitSeasons !== undefined ? ou.outfitSeasons : prevOutfit?.seasons,
         isDefault: shouldSetDefault ? true : prevOutfit?.isDefault,
         createdAt: prevOutfit?.createdAt || now,
         expressions: outfitExprs,
@@ -1765,6 +1787,8 @@ export async function saveCharacterAgeAppearance(
         category: ou.outfitCategory ?? prevOutfit?.category,
         contextTags:
           ou.outfitContextTags !== undefined ? ou.outfitContextTags : prevOutfit?.contextTags,
+        seasons:
+          ou.outfitSeasons !== undefined ? ou.outfitSeasons : prevOutfit?.seasons,
         isDefault: shouldSetDefault ? true : prevOutfit?.isDefault,
         createdAt: prevOutfit?.createdAt || now,
         expressions: outfitExprs,
@@ -1820,6 +1844,7 @@ export async function saveCharacterAgeAppearance(
     outfits: Object.keys(mergedOutfits).length > 0 ? mergedOutfits : undefined,
     defaultOutfitId: nextDefaultOutfitId,
     activeOutfitId: existingVariant?.activeOutfitId,
+    seasonalOutfitConfig: existingVariant?.seasonalOutfitConfig,
     createdAt: existingVariant?.createdAt || now,
     updatedAt: now,
   };
@@ -1840,6 +1865,8 @@ export async function saveCharacterAgeAppearance(
     outfits: primaryVariant.outfits,
     defaultOutfitId: primaryVariant.defaultOutfitId ?? existingEntry?.defaultOutfitId,
     activeOutfitId: existingEntry?.activeOutfitId,
+    seasonalOutfitConfig:
+      primaryVariant.seasonalOutfitConfig ?? existingEntry?.seasonalOutfitConfig,
     defaultVariantId: nextDefaultVariantId,
     variants: normalizedVariants,
     createdAt: existingEntry?.createdAt || now,
@@ -2443,6 +2470,45 @@ export async function serializeCharacterForExport(
     return out;
   };
 
+  const serializeOuterwearLayer = async (
+    layer: CharacterOuterwearLayerAsset | undefined
+  ): Promise<SerializedCharacterOuterwearLayerAsset | undefined> => {
+    if (!layer?.blobId) return undefined;
+    let base64Data = base64Cache.get(layer.blobId);
+    if (!base64Data) {
+      const blob = await repo.getBlob(layer.blobId);
+      if (!blob) return undefined;
+      base64Data = await blobToBase64Fn(blob);
+      base64Cache.set(layer.blobId, base64Data);
+    }
+    const { blobId: _, ...layerMeta } = layer;
+    return { ...layerMeta, base64Data };
+  };
+
+  const serializeSeasonalConfig = async (
+    cfg: CharacterSeasonalOutfitConfig | undefined
+  ): Promise<SerializedCharacterSeasonalOutfitConfig | undefined> => {
+    if (!cfg) return undefined;
+    const jacket = await serializeOuterwearLayer(cfg.winterOuterwear?.jacket);
+    const scarf = await serializeOuterwearLayer(cfg.winterOuterwear?.scarf);
+    const seasonOutfitIds =
+      cfg.seasonOutfitIds && Object.keys(cfg.seasonOutfitIds).length > 0
+        ? { ...cfg.seasonOutfitIds }
+        : undefined;
+    const winterOuterwear =
+      jacket || scarf
+        ? {
+            ...(jacket ? { jacket } : {}),
+            ...(scarf ? { scarf } : {}),
+          }
+        : undefined;
+    if (!seasonOutfitIds && !winterOuterwear) return undefined;
+    return {
+      ...(seasonOutfitIds ? { seasonOutfitIds } : {}),
+      ...(winterOuterwear ? { winterOuterwear } : {}),
+    };
+  };
+
   const serializeOutfits = async (
     outfits: Record<string, AgeOutfitAsset> | undefined
   ): Promise<Record<string, SerializedAgeOutfitAsset> | undefined> => {
@@ -2455,6 +2521,7 @@ export async function serializeCharacterForExport(
         description: outfit.description,
         category: outfit.category,
         contextTags: outfit.contextTags,
+        ...(outfit.seasons && outfit.seasons.length > 0 ? { seasons: outfit.seasons } : {}),
         isDefault: outfit.isDefault,
         createdAt: outfit.createdAt,
         expressions: await serializeExprMap(outfit.expressions),
@@ -2471,6 +2538,7 @@ export async function serializeCharacterForExport(
     if (!variants) return undefined;
     const out: Record<string, SerializedAgeAppearanceVariant> = {};
     for (const [varId, variant] of Object.entries(variants)) {
+      const serializedSeasonal = await serializeSeasonalConfig(variant.seasonalOutfitConfig);
       out[varId] = {
         id: variant.id,
         name: variant.name,
@@ -2480,6 +2548,7 @@ export async function serializeCharacterForExport(
         outfits: await serializeOutfits(variant.outfits),
         defaultOutfitId: variant.defaultOutfitId,
         activeOutfitId: variant.activeOutfitId,
+        ...(serializedSeasonal ? { seasonalOutfitConfig: serializedSeasonal } : {}),
         createdAt: variant.createdAt,
         updatedAt: variant.updatedAt,
       };
@@ -2488,11 +2557,13 @@ export async function serializeCharacterForExport(
   };
 
   const expressions = await serializeExprMap(char.expressions);
+  const serializedCharSeasonal = await serializeSeasonalConfig(char.seasonalOutfitConfig);
 
   let serializedAges: Record<string, SerializedAgeAppearanceEntry> | undefined;
   if (char.ageAppearances && Object.keys(char.ageAppearances).length > 0) {
     serializedAges = {};
     for (const [ageKey, entry] of Object.entries(char.ageAppearances)) {
+      const serializedEntrySeasonal = await serializeSeasonalConfig(entry.seasonalOutfitConfig);
       serializedAges[ageKey] = {
         age: entry.age,
         label: entry.label,
@@ -2502,6 +2573,7 @@ export async function serializeCharacterForExport(
         outfits: await serializeOutfits(entry.outfits),
         defaultOutfitId: entry.defaultOutfitId,
         activeOutfitId: entry.activeOutfitId,
+        ...(serializedEntrySeasonal ? { seasonalOutfitConfig: serializedEntrySeasonal } : {}),
         defaultVariantId: entry.defaultVariantId,
         variants: await serializeVariants(entry.variants),
         createdAt: entry.createdAt,
@@ -2532,6 +2604,7 @@ export async function serializeCharacterForExport(
     expressions: _e,
     ageAppearances: _a,
     appearanceHistory: _h,
+    seasonalOutfitConfig: _s,
     ...charMeta
   } = char;
 
@@ -2540,6 +2613,7 @@ export async function serializeCharacterForExport(
     expressions,
     ...(serializedAges ? { ageAppearances: serializedAges } : {}),
     ...(serializedHistory ? { appearanceHistory: serializedHistory } : {}),
+    ...(serializedCharSeasonal ? { seasonalOutfitConfig: serializedCharSeasonal } : {}),
   };
 }
 
@@ -2585,6 +2659,58 @@ export async function deserializeCharacterFromImport(
     return out;
   };
 
+  const deserializeOuterwearLayer = async (
+    layer: SerializedCharacterOuterwearLayerAsset | undefined,
+    prefix: string
+  ): Promise<CharacterOuterwearLayerAsset | undefined> => {
+    if (!layer?.base64Data) return undefined;
+    const { base64Data, ...layerMeta } = layer;
+    let blobId = importedBlobByContent.get(base64Data);
+    if (!blobId) {
+      seq += 1;
+      blobId = `char_${targetCharId}_${prefix}_${timestamp}_${seq}`;
+      const blob = base64ToBlobFn(base64Data);
+      await repo.saveBlob(blobId, blob);
+      importedBlobByContent.set(base64Data, blobId);
+    }
+    return {
+      ...layerMeta,
+      blobId,
+      updatedAt: layerMeta.updatedAt || timestamp,
+    };
+  };
+
+  const deserializeSeasonalConfig = async (
+    cfg: SerializedCharacterSeasonalOutfitConfig | undefined,
+    prefix: string
+  ): Promise<CharacterSeasonalOutfitConfig | undefined> => {
+    if (!cfg) return undefined;
+    const jacket = await deserializeOuterwearLayer(
+      cfg.winterOuterwear?.jacket,
+      `${prefix}_winter_jacket`
+    );
+    const scarf = await deserializeOuterwearLayer(
+      cfg.winterOuterwear?.scarf,
+      `${prefix}_winter_scarf`
+    );
+    const seasonOutfitIds =
+      cfg.seasonOutfitIds && Object.keys(cfg.seasonOutfitIds).length > 0
+        ? { ...cfg.seasonOutfitIds }
+        : undefined;
+    const winterOuterwear =
+      jacket || scarf
+        ? {
+            ...(jacket ? { jacket } : {}),
+            ...(scarf ? { scarf } : {}),
+          }
+        : undefined;
+    if (!seasonOutfitIds && !winterOuterwear) return undefined;
+    return {
+      ...(seasonOutfitIds ? { seasonOutfitIds } : {}),
+      ...(winterOuterwear ? { winterOuterwear } : {}),
+    };
+  };
+
   const deserializeOutfits = async (
     outfits: Record<string, SerializedAgeOutfitAsset> | undefined,
     prefix: string
@@ -2598,6 +2724,7 @@ export async function deserializeCharacterFromImport(
         description: outfit.description,
         category: outfit.category,
         contextTags: outfit.contextTags,
+        ...(outfit.seasons && outfit.seasons.length > 0 ? { seasons: outfit.seasons } : {}),
         isDefault: outfit.isDefault,
         createdAt: outfit.createdAt,
         expressions: await deserializeExprMap(
@@ -2618,6 +2745,10 @@ export async function deserializeCharacterFromImport(
     if (!variants) return undefined;
     const out: Record<string, AgeAppearanceVariant> = {};
     for (const [varId, variant] of Object.entries(variants)) {
+      const restoredSeasonal = await deserializeSeasonalConfig(
+        variant.seasonalOutfitConfig,
+        `${prefix}_var_${varId}`
+      );
       out[varId] = {
         id: variant.id,
         name: variant.name,
@@ -2630,6 +2761,7 @@ export async function deserializeCharacterFromImport(
         outfits: await deserializeOutfits(variant.outfits, `${prefix}_var_${varId}`),
         defaultOutfitId: variant.defaultOutfitId,
         activeOutfitId: variant.activeOutfitId,
+        ...(restoredSeasonal ? { seasonalOutfitConfig: restoredSeasonal } : {}),
         createdAt: variant.createdAt || timestamp,
         updatedAt: variant.updatedAt || timestamp,
       };
@@ -2638,11 +2770,19 @@ export async function deserializeCharacterFromImport(
   };
 
   const expressions = await deserializeExprMap(serialized.expressions, 'base');
+  const restoredCharSeasonal = await deserializeSeasonalConfig(
+    serialized.seasonalOutfitConfig,
+    'base'
+  );
 
   let restoredAges: Record<string, AgeAppearanceEntry> | undefined;
   if (serialized.ageAppearances && Object.keys(serialized.ageAppearances).length > 0) {
     restoredAges = {};
     for (const [ageKey, entry] of Object.entries(serialized.ageAppearances)) {
+      const restoredEntrySeasonal = await deserializeSeasonalConfig(
+        entry.seasonalOutfitConfig,
+        `age${ageKey}`
+      );
       restoredAges[ageKey] = {
         age: entry.age,
         label: entry.label,
@@ -2652,6 +2792,7 @@ export async function deserializeCharacterFromImport(
         outfits: await deserializeOutfits(entry.outfits, `age${ageKey}`),
         defaultOutfitId: entry.defaultOutfitId,
         activeOutfitId: entry.activeOutfitId,
+        ...(restoredEntrySeasonal ? { seasonalOutfitConfig: restoredEntrySeasonal } : {}),
         defaultVariantId: entry.defaultVariantId,
         variants: await deserializeVariants(entry.variants, `age${ageKey}`),
         createdAt: entry.createdAt || timestamp,
@@ -2686,6 +2827,7 @@ export async function deserializeCharacterFromImport(
     expressions: _e,
     ageAppearances: _a,
     appearanceHistory: _h,
+    seasonalOutfitConfig: _s,
     ...charMeta
   } = serialized;
 
@@ -2697,6 +2839,7 @@ export async function deserializeCharacterFromImport(
       charMeta.defaultExpression || Object.keys(expressions)[0] || '',
     ...(restoredAges ? { ageAppearances: restoredAges } : {}),
     ...(restoredHistory ? { appearanceHistory: restoredHistory } : {}),
+    ...(restoredCharSeasonal ? { seasonalOutfitConfig: restoredCharSeasonal } : {}),
     ...(overrideMeta || {}),
     updatedAt: timestamp,
   };
@@ -3009,6 +3152,7 @@ export async function updateCharacterOutfitMetadata(
     description?: string;
     category?: OutfitCategory;
     contextTags?: string[];
+    seasons?: StorySeason[];
     isDefault?: boolean;
   },
   repo: IAssetRepository = assetRepository
@@ -3047,6 +3191,12 @@ export async function updateCharacterOutfitMetadata(
     description: options.description !== undefined ? options.description : targetOutfit.description,
     category: options.category !== undefined ? options.category : targetOutfit.category,
     contextTags: options.contextTags !== undefined ? options.contextTags : targetOutfit.contextTags,
+    seasons:
+      options.seasons !== undefined
+        ? options.seasons.length > 0
+          ? options.seasons
+          : undefined
+        : targetOutfit.seasons,
     isDefault: options.isDefault !== undefined ? options.isDefault : targetOutfit.isDefault,
     updatedAt: now,
   };
@@ -3137,6 +3287,22 @@ export async function deleteCharacterOutfit(
       ? undefined
       : targetVar?.defaultOutfitId ?? entry.defaultOutfitId;
 
+  const stripOutfitFromSeasonalConfig = (
+    cfg?: CharacterSeasonalOutfitConfig
+  ): CharacterSeasonalOutfitConfig | undefined => {
+    if (!cfg?.seasonOutfitIds) return cfg;
+    const nextMap: Partial<Record<StorySeason, string>> = {};
+    for (const [s, oid] of Object.entries(cfg.seasonOutfitIds) as [StorySeason, string][]) {
+      if (oid && oid !== options.outfitId) {
+        nextMap[s] = oid;
+      }
+    }
+    return {
+      ...cfg,
+      seasonOutfitIds: Object.keys(nextMap).length > 0 ? nextMap : undefined,
+    };
+  };
+
   if (targetVar) {
     nextVariantsMap[targetVarId] = {
       ...targetVar,
@@ -3144,6 +3310,7 @@ export async function deleteCharacterOutfit(
       defaultOutfitId: nextDefaultOutfitId,
       activeOutfitId:
         targetVar.activeOutfitId === options.outfitId ? undefined : targetVar.activeOutfitId,
+      seasonalOutfitConfig: stripOutfitFromSeasonalConfig(targetVar.seasonalOutfitConfig),
       updatedAt: now,
     };
   }
@@ -3157,6 +3324,7 @@ export async function deleteCharacterOutfit(
           defaultOutfitId: nextDefaultOutfitId,
           activeOutfitId:
             entry.activeOutfitId === options.outfitId ? undefined : entry.activeOutfitId,
+          seasonalOutfitConfig: stripOutfitFromSeasonalConfig(entry.seasonalOutfitConfig),
         }
       : {}),
     ...(Object.keys(nextVariantsMap).length > 0 ? { variants: nextVariantsMap } : {}),
@@ -3175,6 +3343,206 @@ export async function deleteCharacterOutfit(
   for (const expr of Object.values(removedOutfit.expressions || {})) {
     if (expr?.blobId && !isBlobReferencedByCharacter(updatedChar, expr.blobId)) {
       await repo.deleteBlob(expr.blobId);
+    }
+  }
+
+  await repo.saveCharacter(updatedChar);
+  return updatedChar;
+}
+
+/**
+ * Updates per-character (or per-age/variant) seasonal outfit assignments and optional
+ * winter outdoor outerwear layers (jacket and/or scarf) cleanly without touching
+ * default outfits or existing sprites.
+ */
+export async function updateCharacterSeasonalOutfitConfig(
+  characterId: string,
+  options: {
+    age?: number;
+    variantId?: string;
+    /** Map of season -> outfitId (pass null/'' to clear and fall back to default outfit) */
+    seasonOutfitUpdates?: Partial<Record<StorySeason, string | null>>;
+    /** Upload a new winter jacket/coat overlay blob, or pass null to remove */
+    winterJacketBlob?: Blob | null;
+    winterJacketLabel?: string;
+    /** Upload a new winter scarf overlay blob, or pass null to remove */
+    winterScarfBlob?: Blob | null;
+    winterScarfLabel?: string;
+  },
+  repo: IAssetRepository = assetRepository
+): Promise<CharacterAsset> {
+  const char = await repo.getCharacter(characterId);
+  if (!char) {
+    throw new Error(`Character "${characterId}" was not found.`);
+  }
+  const now = Date.now();
+  const removedBlobIds: string[] = [];
+
+  const applyConfigUpdate = async (
+    prevCfg: CharacterSeasonalOutfitConfig | undefined,
+    scopePrefix: string
+  ): Promise<CharacterSeasonalOutfitConfig | undefined> => {
+    const nextSeasonIds: Partial<Record<StorySeason, string>> = {
+      ...(prevCfg?.seasonOutfitIds || {}),
+    };
+    if (options.seasonOutfitUpdates) {
+      for (const [s, oid] of Object.entries(options.seasonOutfitUpdates) as [
+        StorySeason,
+        string | null | undefined,
+      ][]) {
+        if (oid === null || oid === '') {
+          delete nextSeasonIds[s];
+        } else if (typeof oid === 'string') {
+          nextSeasonIds[s] = oid;
+        }
+      }
+    }
+
+    let nextJacket = prevCfg?.winterOuterwear?.jacket;
+    if (options.winterJacketBlob === null) {
+      if (nextJacket?.blobId) removedBlobIds.push(nextJacket.blobId);
+      nextJacket = undefined;
+    } else if (options.winterJacketBlob instanceof Blob) {
+      if (nextJacket?.blobId) removedBlobIds.push(nextJacket.blobId);
+      const blobId = `char_${characterId}_${scopePrefix}_winter_jacket_${now}_${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+      await repo.saveBlob(blobId, options.winterJacketBlob);
+      nextJacket = {
+        blobId,
+        label: options.winterJacketLabel || 'Winter Jacket',
+        mimeType: options.winterJacketBlob.type || 'image/png',
+        updatedAt: now,
+      };
+    }
+
+    let nextScarf = prevCfg?.winterOuterwear?.scarf;
+    if (options.winterScarfBlob === null) {
+      if (nextScarf?.blobId) removedBlobIds.push(nextScarf.blobId);
+      nextScarf = undefined;
+    } else if (options.winterScarfBlob instanceof Blob) {
+      if (nextScarf?.blobId) removedBlobIds.push(nextScarf.blobId);
+      const blobId = `char_${characterId}_${scopePrefix}_winter_scarf_${now}_${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+      await repo.saveBlob(blobId, options.winterScarfBlob);
+      nextScarf = {
+        blobId,
+        label: options.winterScarfLabel || 'Winter Scarf',
+        mimeType: options.winterScarfBlob.type || 'image/png',
+        updatedAt: now,
+      };
+    }
+
+    const winterOuterwear =
+      nextJacket || nextScarf
+        ? {
+            ...(nextJacket ? { jacket: nextJacket } : {}),
+            ...(nextScarf ? { scarf: nextScarf } : {}),
+          }
+        : undefined;
+
+    const cleanSeasonIds =
+      Object.keys(nextSeasonIds).length > 0 ? nextSeasonIds : undefined;
+
+    if (!cleanSeasonIds && !winterOuterwear) return undefined;
+    return {
+      ...(cleanSeasonIds ? { seasonOutfitIds: cleanSeasonIds } : {}),
+      ...(winterOuterwear ? { winterOuterwear } : {}),
+    };
+  };
+
+  let updatedChar: CharacterAsset;
+
+  if (typeof options.age === 'number') {
+    const ageKey = String(Math.max(0, Math.floor(options.age)));
+    const entry = char.ageAppearances?.[ageKey];
+    if (!entry) {
+      throw new Error(`Age ${ageKey} appearance was not found for "${char.name}".`);
+    }
+
+    const variants = getAppearanceVariantsForAge(entry);
+    const targetVarId = options.variantId || entry.defaultVariantId || variants[0]?.id || 'default';
+    const nextVariantsMap: Record<string, AgeAppearanceVariant> = { ...(entry.variants || {}) };
+    for (const v of variants) {
+      if (!nextVariantsMap[v.id]) {
+        nextVariantsMap[v.id] = v;
+      }
+    }
+
+    const targetVar = nextVariantsMap[targetVarId];
+    const prevCfg = targetVar?.seasonalOutfitConfig ?? entry.seasonalOutfitConfig;
+    const nextCfg = await applyConfigUpdate(prevCfg, `age${ageKey}_${targetVarId}`);
+
+    const clearedSeasons = Object.entries(options.seasonOutfitUpdates || {})
+      .filter(([, oid]) => oid === null || oid === '')
+      .map(([s]) => s as StorySeason);
+
+    const syncOutfitsForClearedSeasons = (
+      outfitsMap: Record<string, AgeOutfitAsset> | undefined
+    ): Record<string, AgeOutfitAsset> | undefined => {
+      if (!outfitsMap || clearedSeasons.length === 0) return outfitsMap;
+      const nextOutfits: Record<string, AgeOutfitAsset> = {};
+      for (const [oid, outfit] of Object.entries(outfitsMap)) {
+        if (outfit.seasons && outfit.seasons.some((s) => clearedSeasons.includes(s))) {
+          const remaining = outfit.seasons.filter((s) => !clearedSeasons.includes(s));
+          nextOutfits[oid] = {
+            ...outfit,
+            seasons: remaining.length > 0 ? remaining : undefined,
+            updatedAt: now,
+          };
+        } else {
+          nextOutfits[oid] = outfit;
+        }
+      }
+      return nextOutfits;
+    };
+
+    const syncedVarOutfits = syncOutfitsForClearedSeasons(targetVar?.outfits);
+    const syncedEntryOutfits = syncOutfitsForClearedSeasons(entry.outfits);
+
+    if (targetVar) {
+      nextVariantsMap[targetVarId] = {
+        ...targetVar,
+        outfits: syncedVarOutfits,
+        seasonalOutfitConfig: nextCfg,
+        updatedAt: now,
+      };
+    }
+
+    const isDefaultVariant = !entry.defaultVariantId || entry.defaultVariantId === targetVarId;
+    const nextEntry: AgeAppearanceEntry = {
+      ...entry,
+      ...(isDefaultVariant
+        ? {
+            outfits: syncedVarOutfits ?? syncedEntryOutfits,
+            seasonalOutfitConfig: nextCfg,
+          }
+        : {}),
+      ...(Object.keys(nextVariantsMap).length > 0 ? { variants: nextVariantsMap } : {}),
+      updatedAt: now,
+    };
+
+    updatedChar = {
+      ...char,
+      ageAppearances: {
+        ...(char.ageAppearances || {}),
+        [ageKey]: nextEntry,
+      },
+      updatedAt: now,
+    };
+  } else {
+    const nextCfg = await applyConfigUpdate(char.seasonalOutfitConfig, 'base');
+    updatedChar = {
+      ...char,
+      seasonalOutfitConfig: nextCfg,
+      updatedAt: now,
+    };
+  }
+
+  for (const oldBlobId of removedBlobIds) {
+    if (oldBlobId && !isBlobReferencedByCharacter(updatedChar, oldBlobId)) {
+      await repo.deleteBlob(oldBlobId);
     }
   }
 

@@ -806,7 +806,7 @@ export const InteractionLibrary: React.FC<InteractionLibraryProps> = ({
                     onChange={(e) => setFormDescription(e.target.value)}
                     placeholder={
                       formType === 'character_sprite'
-                        ? 'Describe the physical action shown, e.g. Draco wraps his arms around the protagonist in a warm embrace.'
+                        ? 'Describe the physical action shown, e.g. Elena wraps her arms around the protagonist in a warm embrace.'
                         : 'Describe the full scene composition, e.g. Both characters sit side by side beside the lake watching the water at dusk.'
                     }
                     className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 focus:outline-none focus:border-amber-500 resize-none"

@@ -1,5 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { BookRecord, CharacterAsset, CharacterExpression, OutfitCategory } from '../../types/vn';
+import {
+  BookRecord,
+  CharacterAsset,
+  CharacterExpression,
+  OutfitCategory,
+  StorySeason,
+} from '../../types/vn';
 import { assetRepository } from '../../services/storage/assetRepository';
 import {
   findPreviousAppearanceEntry,
@@ -14,6 +20,7 @@ import {
   OUTFIT_CATEGORIES,
   OUTFIT_CATEGORY_LABELS,
 } from '../../services/characterOutfitService';
+import { SEASON_LABELS, STORY_SEASONS } from '../../services/seasonalOutfitService';
 import { Upload, Check, Sparkles, Image as ImageIcon, Shirt, Clock } from 'lucide-react';
 
 interface CharacterAppearanceModalProps {
@@ -27,6 +34,7 @@ interface CharacterAppearanceModalProps {
   initialOutfitName?: string;
   initialOutfitCategory?: OutfitCategory;
   initialOutfitContextTags?: string[];
+  initialOutfitSeasons?: StorySeason[];
   onBookUpdated?: (updatedBook: BookRecord) => Promise<void> | void;
   onSaved: (updatedChar: CharacterAsset, updatedBook?: BookRecord | null) => Promise<void> | void;
   onClose: () => void;
@@ -53,6 +61,7 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
   initialOutfitName,
   initialOutfitCategory,
   initialOutfitContextTags,
+  initialOutfitSeasons,
   onBookUpdated,
   onSaved,
   onClose,
@@ -114,6 +123,7 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
     initialOutfitContextTags ? initialOutfitContextTags.join(', ') : ''
   );
   const [hasEditedTags, setHasEditedTags] = useState<boolean>(Boolean(initialOutfitContextTags?.length));
+  const [outfitSeasons, setOutfitSeasons] = useState<StorySeason[]>(initialOutfitSeasons || []);
   const [setOutfitAsDefault, setSetOutfitAsDefault] = useState<boolean>(false);
   const [equipOutfitInBook, setEquipOutfitInBook] = useState<boolean>(false);
 
@@ -319,6 +329,7 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                 outfitDescription: outfitDescription.trim() || undefined,
                 outfitCategory,
                 outfitContextTags: parsedTags,
+                outfitSeasons: outfitSeasons.length > 0 ? outfitSeasons : undefined,
                 setAsDefault: setOutfitAsDefault,
                 expressionSlug: cleanExprSlug,
                 expressionLabel: expressionLabel.trim() || cleanExprSlug,
@@ -376,6 +387,7 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                 outfitDescription: outfitDescription.trim() || undefined,
                 outfitCategory,
                 outfitContextTags: parsedTags,
+                outfitSeasons: outfitSeasons.length > 0 ? outfitSeasons : undefined,
                 setAsDefault: setOutfitAsDefault,
                 expressionSlug: cleanExprSlug,
                 expressionLabel: expressionLabel.trim() || cleanExprSlug,
@@ -610,7 +622,7 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                   type="text"
                   value={appearanceDescription}
                   onChange={(e) => setAppearanceDescription(e.target.value)}
-                  placeholder="e.g. Taller frame, sharper jawline, second-year Slytherin robes"
+                  placeholder="e.g. Taller frame, sharper jawline, tailored academy coat"
                   className="w-full px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-lg text-xs text-slate-100"
                 />
               </div>
@@ -699,7 +711,7 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                         if (!hasEditedTags) setOutfitContextTagsText(inferred.contextTags.join(', '));
                       }
                     }}
-                    placeholder="Outfit name e.g. Quidditch Uniform, Winter Cloak"
+                    placeholder="Outfit name e.g. Field Uniform, Winter Cloak"
                     className="w-full px-2.5 py-1 bg-slate-800 border border-slate-700 rounded text-xs text-slate-100"
                   />
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
@@ -730,7 +742,7 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                         setOutfitContextTagsText(e.target.value);
                         setHasEditedTags(true);
                       }}
-                      placeholder="Tags: Quidditch practice, match"
+                      placeholder="Tags: training, tournament, outdoor"
                       aria-label="Outfit Context Tags"
                       className="w-full px-2 py-1 bg-slate-800 border border-slate-700 rounded text-[11px] text-slate-100"
                     />
@@ -742,6 +754,36 @@ export const CharacterAppearanceModal: React.FC<CharacterAppearanceModalProps> =
                     placeholder="Optional outfit notes"
                     className="w-full px-2.5 py-1 bg-slate-800 border border-slate-700 rounded text-xs text-slate-100"
                   />
+                  <div className="space-y-1">
+                    <span className="block text-[11px] text-slate-400">
+                      Seasons (Optional — leave unchecked for year-round / non-seasonal)
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {STORY_SEASONS.map((season) => {
+                        const active = outfitSeasons.includes(season);
+                        return (
+                          <button
+                            key={season}
+                            type="button"
+                            onClick={() =>
+                              setOutfitSeasons((prev) =>
+                                prev.includes(season)
+                                  ? prev.filter((s) => s !== season)
+                                  : [...prev, season]
+                              )
+                            }
+                            className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer transition-colors ${
+                              active
+                                ? 'bg-sky-500/20 border-sky-400 text-sky-200 font-medium'
+                                : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {SEASON_LABELS[season]}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <div className="space-y-1 pt-0.5 text-[11px] text-slate-400">
                     <label className="flex items-center gap-2 cursor-pointer">
                       <input

@@ -400,10 +400,17 @@ function sanitizeSettingForBackup(key: string, value: any): any {
 }
 
 function collectCharacterBlobIds(char: CharacterAsset, target: Set<string>): void {
+  const collectSeasonal = (cfg?: CharacterAsset['seasonalOutfitConfig']) => {
+    if (cfg?.winterOuterwear?.jacket?.blobId) target.add(cfg.winterOuterwear.jacket.blobId);
+    if (cfg?.winterOuterwear?.scarf?.blobId) target.add(cfg.winterOuterwear.scarf.blobId);
+  };
+  collectSeasonal(char.seasonalOutfitConfig);
+
   for (const expr of Object.values(char.expressions || {})) {
     if (expr?.blobId) target.add(expr.blobId);
   }
   for (const entry of Object.values(char.ageAppearances || {})) {
+    collectSeasonal(entry.seasonalOutfitConfig);
     for (const expr of Object.values(entry.expressions || {})) {
       if (expr?.blobId) target.add(expr.blobId);
     }
@@ -413,6 +420,7 @@ function collectCharacterBlobIds(char: CharacterAsset, target: Set<string>): voi
       }
     }
     for (const variant of Object.values(entry.variants || {})) {
+      collectSeasonal(variant.seasonalOutfitConfig);
       for (const expr of Object.values(variant.expressions || {})) {
         if (expr?.blobId) target.add(expr.blobId);
       }
@@ -2596,6 +2604,11 @@ export async function restoreFullWorkspaceBackup(
                   ? { autoEmotionEnabled: current.autoEmotionEnabled }
                   : typeof incoming.autoEmotionEnabled === 'boolean'
                   ? { autoEmotionEnabled: incoming.autoEmotionEnabled }
+                  : {}),
+                ...(typeof current.inlineVocalCuesEnabled === 'boolean'
+                  ? { inlineVocalCuesEnabled: current.inlineVocalCuesEnabled }
+                  : typeof incoming.inlineVocalCuesEnabled === 'boolean'
+                  ? { inlineVocalCuesEnabled: incoming.inlineVocalCuesEnabled }
                   : {}),
                 characterVoices: mergedVoices,
               })

@@ -9,6 +9,13 @@ import {
   buildInteractionPromptSection,
   buildInteractionRedetectPrompt,
 } from './src/services/interactionDetectionService';
+import {
+  EXPRESSIVE_VOICE_AND_VOCAL_CUES_RULES,
+  NATURAL_DIALOGUE_CRAFT_RULES,
+  buildActiveAiDirectionSystemBlock,
+  buildSharedNarrativeStyleInstruction,
+} from './src/services/dialogueStyleService';
+import { CANON_SOURCE_OF_TRUTH_HIERARCHY_BLOCK } from './src/services/canonFactsAuthority';
 
 dotenv.config();
 
@@ -652,6 +659,8 @@ async function startServer() {
       locationTransitionTarget,
       locationTransitionPrompt,
       aiDirectionText,
+      aiDirectionCoreText,
+      aiDirectionDynamicText,
       storyPremise,
       storyBibleText,
       characterProfiles,
@@ -796,20 +805,32 @@ async function startServer() {
             .join('\n')}`
       : '';
 
-    // Section 1: Story Bible & Canon
-    const storyBibleSection = storyBibleText
-      ? `=== STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ===\n${String(storyBibleText).slice(
-          0,
-          6000
-        )}${
-          continuityRules && continuityRules.length > 0
-            ? `\nExplicit Continuity Rules:\n${continuityRules
-                .slice(0, 30)
-                .map((r: string) => `- ${r}`)
-                .join('\n')}`
-            : ''
-        }`
-      : '';
+    // Preserve full Canon Facts section (raise ceiling from 3200 -> 24000 so Gemini never truncates Tier 1–2 Canon Facts differently from DeepSeek)
+    const canonKnowledgeSection =
+      typeof canonKnowledgePrompt === 'string' && canonKnowledgePrompt.trim()
+        ? canonKnowledgePrompt.trim().slice(0, 24000)
+        : '';
+
+    const canonSectionAlreadyHasBookRules = canonKnowledgeSection.includes(
+      '[BOOK-SPECIFIC CANON FACTS & RULES'
+    );
+    const cleanedContinuityRules = Array.isArray(continuityRules)
+      ? continuityRules.map((r: unknown) => String(r || '').trim()).filter(Boolean)
+      : [];
+    const standaloneRulesBlock =
+      !canonSectionAlreadyHasBookRules && cleanedContinuityRules.length > 0
+        ? `Explicit Book Canon Facts & Continuity Rules:\n${cleanedContinuityRules
+            .map((r: string) => `- ${r}`)
+            .join('\n')}`
+        : '';
+
+    // Section 1: Story Bible & Canon (NEVER drop continuityRules when raw storyBibleText is empty)
+    const storyBibleSection =
+      storyBibleText || standaloneRulesBlock
+        ? `=== STORY BIBLE (AUTHORITATIVE CANON & CONTINUITY RULES) ===\n${
+            storyBibleText ? String(storyBibleText).slice(0, 6000) : ''
+          }${storyBibleText && standaloneRulesBlock ? '\n' : ''}${standaloneRulesBlock}`
+        : '';
 
     // Section 2: Character Profiles
     const profilesSection =
@@ -832,12 +853,7 @@ async function startServer() {
 
     const storyMemorySection =
       typeof storyMemoryPrompt === 'string' && storyMemoryPrompt.trim()
-        ? storyMemoryPrompt.trim().slice(0, 12000)
-        : '';
-
-    const canonKnowledgeSection =
-      typeof canonKnowledgePrompt === 'string' && canonKnowledgePrompt.trim()
-        ? canonKnowledgePrompt.trim().slice(0, 3200)
+        ? storyMemoryPrompt.trim().slice(0, 14000)
         : '';
 
     const dialogueSuggestionSection =
@@ -905,53 +921,46 @@ async function startServer() {
         ? `=== EXPLICIT PLAYER LOCATION TRANSITION REQUEST ===\nThe player explicitly chose to go to "${String(locationTransitionTarget.destinationName)}" (locationId: "${String(locationTransitionTarget.backgroundId || locationTransitionTarget.destinationId || '')}"). Narrate departing "${currentScene?.name || currentScene?.backgroundId || 'the previous location'}" and physically arriving at "${String(locationTransitionTarget.destinationName)}", emit "sceneUpdate": { "transition": true, "location": "${String(locationTransitionTarget.destinationName)}", "previousLocation": "${currentScene?.name || ''}", "locationId": "${String(locationTransitionTarget.backgroundId || locationTransitionTarget.destinationId || '')}", "reason": "physical_arrival" }, preserve fictional date/time unless travel realistically takes minutes, and do NOT teleport stationary NPCs from the previous location.`
         : '';
 
-    // Section 7: Optional Additional Player Direction (supplementary guidance only, strictly separate from playerAction)
-    const aiDirectionSection =
-      typeof aiDirectionText === 'string' && aiDirectionText.trim()
-        ? aiDirectionText.trim().slice(0, 5200)
+    // Section 7: Layered Additional Player Direction (Layer A Core -> System Prompt ONLY for caching; Layer B/C Dynamic -> User Prompt ONLY; zero duplication)
+    const hasLayeredDirectionPayload =
+      typeof aiDirectionCoreText === 'string' || typeof aiDirectionDynamicText === 'string';
+    const legacyAiDirectionSection =
+      !hasLayeredDirectionPayload && typeof aiDirectionText === 'string' && aiDirectionText.trim()
+        ? aiDirectionText.trim().slice(0, 64_000)
         : '';
+    const activeAiDirectionSystemBlock = hasLayeredDirectionPayload
+      ? typeof aiDirectionCoreText === 'string'
+        ? aiDirectionCoreText.trim().slice(0, 64_000)
+        : ''
+      : buildActiveAiDirectionSystemBlock(legacyAiDirectionSection);
+    const aiDirectionSection = hasLayeredDirectionPayload
+      ? typeof aiDirectionDynamicText === 'string'
+        ? aiDirectionDynamicText.trim().slice(0, 64_000)
+        : ''
+      : legacyAiDirectionSection;
+    const hasAnyActiveAiDirection = Boolean(activeAiDirectionSystemBlock || aiDirectionSection);
+    const narrativeStyleInstruction = buildSharedNarrativeStyleInstruction(narrativeMode);
 
-    let narrativeStyleInstruction = '';
-    if (narrativeMode === 'interactive_dialogue') {
-      narrativeStyleInstruction = `MODE: Interactive Dialogue
-- Generate short, reactive dialogue exchanges.
-- Present prompt opportunities frequently to keep the player tightly involved in conversation pacing.`;
-    } else if (narrativeMode === 'free_flow') {
-      narrativeStyleInstruction = `MODE: Free-flowing Roleplay
-- Provide continuous, uninterrupted novel prose.
-- Do NOT generate forced choices; allow the scene to flow continuously until the player chooses to intervene. Choices array should be empty [].`;
-    } else {
-      narrativeStyleInstruction = `MODE: Novel-style Roleplay (DEFAULT)
-- You are the narrative engine of an immersive, long-running interactive novel.
-- Continue the existing story with rich, immersive prose across multiple paragraphs.
-- Do NOT treat every character sentence as the end of a turn.
-- When the player makes a decision, develop its consequences naturally. Write multiple paragraphs of narration, dialogue, character reactions, and interactions where appropriate.
-- Allow characters to interact with one another independently of the player. Do not make every character wait for the player to initiate every conversation.
-- Preserve established character personalities, motivations, relationships, memories, and previous events.
-- Avoid rushing through emotional moments. Do not artificially shorten responses to one or two sentences.
-- The player should feel as though they are participating in a real novel rather than clicking through isolated dialogue exchanges.
-
-DECISION POINTS & CHOICES:
-- Do NOT automatically generate choices after every single response.
-- Only present choices when the scene reaches a meaningful decision point (e.g. a direct dilemma, pivotal question asked of the player, or critical fork in the narrative).
-- If the scene has reached a meaningful decision point, generate 3 to 5 contextually relevant choices.
-- If the scene is in natural flow or ongoing conversation without an immediate forced decision, return an empty choices list: [].`;
-    }
-
-    const systemInstruction = `You are the lead narrative director and scenographer of a cinematic visual novel engine.
+    const systemInstruction = `You are the lead narrative director and scenographer of a visual novel engine.
 Your task is to advance the story dynamically by generating the next story beat.
 
 PRIORITY ORDER & CANON ENFORCEMENT (STRICT HIERARCHY):
 1. System and application safety rules and valid JSON output constraints.
 2. GAME BIBLE rules and mandatory gameplay constraints.
-3. Explicit canon, continuity rules, and character facts in the imported STORY BIBLE are AUTHORITATIVE. Follow them above all else and never contradict established facts.
+3. Explicit BOOK-SPECIFIC CANON FACTS, CONFIRMED BOOK AU OVERRIDES, and continuity rules in the imported STORY BIBLE are AUTHORITATIVE. Follow them above all else and never contradict established facts, romantic feelings, relationships, motivations, identities, or affiliations.
 4. Established character personalities, authentic voices, and nuanced relationships.
 5. The recent conversation, current continuation point, current scene, and latest PLAYER ACTION define where the story directly continues without restarting the plot, ignoring prior events, or resetting character dynamics.
-6. ADDITIONAL PLAYER DIRECTION (if provided) is supplementary out-of-character guidance for style, pacing, and interpretation of THIS response ONLY. Never treat it as the protagonist's in-game action or dialogue, and if any direction conflicts with priorities 1–4, preserve the higher-priority rule/canon and satisfy the direction only as far as possible without contradicting it.
+6. ADDITIONAL PLAYER DIRECTION (if provided) is HIGH-PRIORITY out-of-character guidance for writing style, dialogue delivery, tone, pacing, and scene direction. Actively follow it on every turn (including Continue Scene) and let it override default stylistic habits or the phrasing style of earlier conversation turns. Never treat it as the protagonist's in-game action or dialogue; only defer if a specific instruction directly contradicts priorities 1–4, in which case preserve the higher-priority rule/canon while still honoring every non-conflicting part of the direction.
 
-${narrativeStyleInstruction}${
-      dialogueSuggestionSection ? `\n\n${dialogueSuggestionSection}` : ''
+${CANON_SOURCE_OF_TRUTH_HIERARCHY_BLOCK}
+
+${NATURAL_DIALOGUE_CRAFT_RULES}
+
+${EXPRESSIVE_VOICE_AND_VOCAL_CUES_RULES}${
+      activeAiDirectionSystemBlock ? `\n\n${activeAiDirectionSystemBlock}` : ''
     }
+
+${narrativeStyleInstruction}
 
 CRITICAL ASSET & LOCATION RULES:
 1. Prefer "backgroundId" from the registered physical locations list when the scene takes place in one of those locations, selecting the visual variant that best matches the time of day and lighting.
@@ -968,7 +977,7 @@ CRITICAL ASSET & LOCATION RULES:
    - If arrival occurs mid-response across multi-beat "segments", place "sceneUpdate" on the arrival segment (and set "arrivalSegmentIndex").
 4. For characters, prefer exact "characterId" from the registered characters list when matching an existing character. If a NEW named NPC appears on stage who is not registered yet, use a clean snake_case "characterId" (e.g. "luna_lovegood") and include their "characterName" (e.g. "Luna Lovegood").
 5. EMOTIONAL STATE VS. FACIAL EXPRESSION RULES (STRICT):
-   - Separate INTERNAL EMOTIONAL STATE ("emotion": e.g. "happy", "amused", "grinning", "smiling", "laughing", "smirking", "frustrated", "sad", "nervous", "embarrassed", "angry", "curious", "confident", "confused", "neutral") from VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed Available Expressions, or standard sprite mood if unregistered).
+   - Separate INTERNAL EMOTIONAL STATE ("emotion": e.g. "relieved", "sincere", "vulnerable", "tender", "affectionate", "happy", "excited", "amused", "playful", "sarcastic", "disappointed", "sad", "exhausted", "angry", "restrained anger", "frustrated", "irritated", "nervous", "anxious", "hesitant", "shy", "embarrassed", "surprised", "curious", "confident", "neutral", or mixed like "relieved, slightly embarrassed") from VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed Available Expressions, or standard sprite mood if unregistered).
    - Match facial actions accurately: NEVER map a grin or smile to "raised_eyebrow" or "laughing", and NEVER map a raised eyebrow to "grinning" or "happy". If the narrative describes a grin, smile, laugh, or raised eyebrow, choose that character's exact matching expression (or "neutral" if unavailable).
    - Determine EACH character's emotion and expression solely from THAT character's own dialogue, facial actions, and personality — NEVER project overall scene tension, lighthearted humor, or another character's laughter/anxiety onto a bystander or the protagonist.
    - Calm, logical, analytical, or matter-of-fact explanations MUST use "neutral" (or composed/thoughtful/confident if available for that character) — NEVER "uncertain", "worried", or "confused".
@@ -1000,7 +1009,11 @@ ${currentSceneDesc}
 
 ${playerActionSection}${continuationDirectiveSection ? `\n\n${continuationDirectiveSection}` : ''}${aiDirectionSection ? `\n\n${aiDirectionSection}` : ''}${locationTransitionSection ? `\n\n${locationTransitionSection}` : ''}${dialogueSuggestionSection ? `\n\n${dialogueSuggestionSection}` : ''}${continuityCorrectionSection ? `\n\n${continuityCorrectionSection}` : ''}${repetitionCorrectionSection ? `\n\n${repetitionCorrectionSection}` : ''}
 
-Generate the next chronological beat continuing seamlessly AFTER the latest completed turn while strictly respecting the Story Bible, AUTHORITATIVE STORY TIMELINE, completed classes/milestones, AUTHORITATIVE STORY MEMORY (honor active deals/obligations, settled facts, and strict character knowledge boundaries), and PLAYER PERSPECTIVE rules for "choices". Never repeat or replay the immediately preceding narration or dialogue.
+Generate the next chronological beat continuing seamlessly AFTER the latest completed turn while strictly respecting the Story Bible, AUTHORITATIVE STORY TIMELINE, completed classes/milestones, AUTHORITATIVE STORY MEMORY (honor active deals/obligations, settled facts, and strict character knowledge boundaries), NATURAL CONVERSATIONAL DIALOGUE RULES (keep spoken dialogue direct, natural, and human—no cryptic speeches or "It's not X, it's Y" formulas—while preserving each character's distinct voice),${
+      hasAnyActiveAiDirection
+        ? ' ACTIVE PLAYER DIRECTION (actively apply every non-conflicting Core, Contextual, and Temporary instruction above),'
+        : ''
+    } and PLAYER PERSPECTIVE rules for "choices". Never repeat or replay the immediately preceding narration or dialogue.
 
 NARRATIVE VS. SPOKEN DIALOGUE SEPARATION RULES (STRICT):
 - Distinguish Narration from Spoken Dialogue carefully:
@@ -1109,12 +1122,19 @@ Respond ONLY with valid JSON following this structure:
 TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
 - APPLICATION OWNS TIME & SCHEDULES: Never invent dates, weekdays, or timetable classes. Only propose explicit narrative time progression via "timeProposal" (set "action": "none" if negligible time passes; never advance days on chapter/scene labels alone; use "confidence": "vague" for ambiguous cues).
 - Report actually attended, missed, cancelled, or rescheduled scheduled classes in "scheduleUpdates". Never log future anticipated classes as attended.
+- PLANNED FUTURE EVENTS ARE PLAYER-MANAGED: Never invent, reschedule, cancel, delete, or auto-complete items in the player's Planned Events list; only reference them naturally in dialogue/narration when contextually relevant.
 - The date/time an event is REMEMBERED OR DISCUSSED ("recalledAt") must NEVER be confused with the date/time it ACTUALLY HAPPENED ("occurredAt").
 - If characters recall or discuss a past event (e.g., walking up the staircase twice yesterday), attribute it to its original historical date ("yesterday", "earlier", or its exact "Occurred:" date) — NEVER say "twice tonight" or attribute past occurrences to today/tonight.
 - When an historical event's date is marked unknown, refer to it neutrally ("earlier", "previously") — NEVER invent a date or substitute CURRENT STORY TIME.
 - When characters ONLY remember or talk about an earlier event without a new occurrence happening now, set "isRecallOnly": true on the event update (or omit duplicating it as a new present event) so it logs a recall timestamp without creating a duplicate today-dated event.
 - Strictly obey AUTHORITATIVE STORY MEMORY knowledge boundaries: characters marked DOES NOT KNOW were NOT present and MUST NOT mention, reference, or act on secrets or private deals they have not witnessed or been told in-scene.`;
 
+    const estimateServerTokens = (txt: string) =>
+      txt ? Math.max(1, Math.ceil(txt.trim().length / 3.85)) : 0;
+    const totalDirectionChars =
+      (hasLayeredDirectionPayload
+        ? activeAiDirectionSystemBlock.length + aiDirectionSection.length
+        : aiDirectionSection.length);
     const promptBreakdown = {
       systemChars: systemInstruction.length,
       gameBibleChars: gameBibleSection.length,
@@ -1132,7 +1152,9 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
       historyChars: recentConvo.length,
       sceneChars: currentSceneDesc.length,
       playerActionChars: playerActionSection.length,
-      aiDirectionChars: aiDirectionSection.length,
+      aiDirectionChars: totalDirectionChars,
+      aiDirectionCoreChars: activeAiDirectionSystemBlock.length,
+      aiDirectionDynamicChars: aiDirectionSection.length,
       ...(hasRegisteredInteractions
         ? {
             interactionAssetsChars:
@@ -1140,6 +1162,165 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
           }
         : {}),
       totalPromptChars: systemInstruction.length + prompt.length,
+      estimatedTotalPromptTokens:
+        estimateServerTokens(systemInstruction) + estimateServerTokens(prompt),
+      estimatedAiDirectionTokens:
+        estimateServerTokens(activeAiDirectionSystemBlock) +
+        (hasLayeredDirectionPayload ? estimateServerTokens(aiDirectionSection) : 0),
+    };
+    const buildGeminiAssembledSnapshot = (modelName: string) => ({
+      provider: 'gemini' as const,
+      model: modelName,
+      systemPromptChars: systemInstruction.length,
+      systemPromptTokensEst: estimateServerTokens(systemInstruction),
+      userPromptChars: prompt.length,
+      userPromptTokensEst: estimateServerTokens(prompt),
+      historyChars: recentConvo.length,
+      historyTokensEst: estimateServerTokens(recentConvo),
+      totalPromptChars: systemInstruction.length + prompt.length,
+      totalPromptTokensEst:
+        estimateServerTokens(systemInstruction) + estimateServerTokens(prompt),
+      sections: [
+        {
+          key: 'system_core',
+          label: 'System Instructions & Asset Registry',
+          chars: Math.max(0, systemInstruction.length - activeAiDirectionSystemBlock.length),
+          estimatedTokens: estimateServerTokens(
+            systemInstruction.slice(
+              0,
+              Math.max(0, systemInstruction.length - activeAiDirectionSystemBlock.length)
+            )
+          ),
+          placement: 'system' as const,
+        },
+        ...(activeAiDirectionSystemBlock
+          ? [
+              {
+                key: 'ai_direction_core',
+                label: 'AI Direction — Layer A (Core)',
+                chars: activeAiDirectionSystemBlock.length,
+                estimatedTokens: estimateServerTokens(activeAiDirectionSystemBlock),
+                placement: 'system' as const,
+              },
+            ]
+          : []),
+        ...(gameBibleSection
+          ? [
+              {
+                key: 'game_bible',
+                label: 'Game Bible',
+                chars: gameBibleSection.length,
+                estimatedTokens: estimateServerTokens(gameBibleSection),
+                placement: 'user' as const,
+              },
+            ]
+          : []),
+        ...(storyBibleSection
+          ? [
+              {
+                key: 'story_bible',
+                label: 'Story Bible & Continuity Rules',
+                chars: storyBibleSection.length,
+                estimatedTokens: estimateServerTokens(storyBibleSection),
+                placement: 'user' as const,
+              },
+            ]
+          : []),
+        ...(canonKnowledgeSection
+          ? [
+              {
+                key: 'canon_facts',
+                label: 'Canon Facts & Book Authority',
+                chars: canonKnowledgeSection.length,
+                estimatedTokens: estimateServerTokens(canonKnowledgeSection),
+                placement: 'user' as const,
+              },
+            ]
+          : []),
+        ...(storyMemorySection
+          ? [
+              {
+                key: 'story_memory',
+                label: 'Story Memory & Timeline',
+                chars: storyMemorySection.length,
+                estimatedTokens: estimateServerTokens(storyMemorySection),
+                placement: 'user' as const,
+              },
+            ]
+          : []),
+        ...(recentConvo
+          ? [
+              {
+                key: 'history',
+                label: 'Recent Conversation',
+                chars: recentConvo.length,
+                estimatedTokens: estimateServerTokens(recentConvo),
+                placement: 'history' as const,
+              },
+            ]
+          : []),
+        ...(aiDirectionSection
+          ? [
+              {
+                key: 'ai_direction_dynamic',
+                label: 'AI Direction — Layer B/C (Contextual & Temporary)',
+                chars: aiDirectionSection.length,
+                estimatedTokens: estimateServerTokens(aiDirectionSection),
+                placement: 'user' as const,
+              },
+            ]
+          : []),
+        {
+          key: 'scene_action',
+          label: 'Current Scene, Action & Output Schema',
+          chars:
+            currentSceneDesc.length +
+            playerActionSection.length +
+            continuationDirectiveSection.length +
+            dialogueSuggestionSection.length,
+          estimatedTokens: estimateServerTokens(
+            `${currentSceneDesc}${playerActionSection}${continuationDirectiveSection}${dialogueSuggestionSection}`
+          ),
+          placement: 'user' as const,
+        },
+      ],
+      aiDirectionCorePlacedInSystem: Boolean(activeAiDirectionSystemBlock),
+      aiDirectionDynamicPlacedInUser: Boolean(aiDirectionSection),
+      aiDirectionDuplicatedInPrompt: !hasLayeredDirectionPayload && Boolean(legacyAiDirectionSection),
+      systemPrefixStableForCaching: hasLayeredDirectionPayload || !legacyAiDirectionSection,
+    });
+    const buildGeminiProviderUsage = (modelName: string, usageMeta: any) => {
+      const promptTokens =
+        typeof usageMeta?.promptTokenCount === 'number' ? usageMeta.promptTokenCount : undefined;
+      const cachedTokens =
+        typeof usageMeta?.cachedContentTokenCount === 'number'
+          ? usageMeta.cachedContentTokenCount
+          : 0;
+      const completionTokens =
+        typeof usageMeta?.candidatesTokenCount === 'number'
+          ? usageMeta.candidatesTokenCount
+          : undefined;
+      const totalTokens =
+        typeof usageMeta?.totalTokenCount === 'number' ? usageMeta.totalTokenCount : undefined;
+      const cacheHit = cachedTokens > 0;
+      return {
+        provider: 'gemini' as const,
+        model: modelName,
+        promptTokens,
+        cachedPromptTokens: cachedTokens,
+        uncachedPromptTokens:
+          typeof promptTokens === 'number' ? Math.max(0, promptTokens - cachedTokens) : undefined,
+        completionTokens,
+        totalTokens,
+        cacheSupported: true,
+        cacheHit,
+        cacheStatusLabel: cacheHit
+          ? `Implicit Prefix Cache Hit (${cachedTokens.toLocaleString()} tokens cached)`
+          : promptTokens !== undefined
+          ? 'Implicit Prefix Caching Eligible (0 cached tokens reported)'
+          : 'Implicit Prefix Caching Eligible (usage metadata unavailable)',
+        measuredByProvider: promptTokens !== undefined,
+      };
     };
     const promptChars = promptBreakdown.totalPromptChars;
     const requestPrepDurationMs = Math.max(0, Date.now() - prepStartedAt);
@@ -1310,6 +1491,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
           responseEstablishedMs = Date.now() - modelAttemptStart;
           const iterator = streamAsyncIterable[Symbol.asyncIterator]();
           let fullText = '';
+          let lastUsageMetadata: any = null;
 
           while (true) {
             const anyChunkSoFar = modelChunks + modelThoughts > 0;
@@ -1324,6 +1506,10 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
               () => modelChunks + modelThoughts > 0
             );
             if (step.done) break;
+
+            if (step.value && (step.value as any).usageMetadata) {
+              lastUsageMetadata = (step.value as any).usageMetadata;
+            }
 
             const now = Date.now();
             const { textDelta, thoughtDelta } = extractGeminiChunkParts(step.value);
@@ -1394,6 +1580,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
           if (parsed && hasValidTurnProse(parsed)) {
             const completedAt = Date.now();
             const chunkTimings = summarizeChunkGaps(chunkGapsMs);
+            const providerUsage = buildGeminiProviderUsage(model, lastUsageMetadata);
             parsed._diagnostics = {
               requestId,
               bookId,
@@ -1403,7 +1590,9 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
               apiStatus: 200,
               isMock: false,
               isFallback: mIdx > 0,
-              isCached: false,
+              isCached: providerUsage.cacheHit,
+              providerUsage,
+              assembledPromptSnapshot: buildGeminiAssembledSnapshot(model),
               providerResponsePreview: fullText.trim().slice(0, 100),
               timestamp: completedAt,
               startedAt,
@@ -1541,6 +1730,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
 
         if (parsed && hasValidTurnProse(parsed)) {
           const completedAt = Date.now();
+          const providerUsage = buildGeminiProviderUsage(model, (response as any)?.usageMetadata);
           parsed._diagnostics = {
             requestId,
             bookId,
@@ -1550,7 +1740,9 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
             apiStatus: 200,
             isMock: false,
             isFallback: true,
-            isCached: false,
+            isCached: providerUsage.cacheHit,
+            providerUsage,
+            assembledPromptSnapshot: buildGeminiAssembledSnapshot(model),
             providerResponsePreview: responseText.slice(0, 100),
             timestamp: completedAt,
             startedAt,
@@ -1668,6 +1860,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
         messages,
         max_tokens: Math.max(maxTokens, 4096),
         stream: Boolean(stream),
+        ...(stream ? { stream_options: { include_usage: true } } : {}),
       };
 
       if (isThinking) {
@@ -1678,6 +1871,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
       } else {
         requestPayload.thinking = { type: 'disabled' };
         requestPayload.temperature = 0.75;
+        requestPayload.frequency_penalty = 0.15;
       }
 
       const formatDeepSeekError = async (dsRes: globalThis.Response) => {
@@ -1725,6 +1919,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
           timeToFirstChunkMs?: number;
           chunkTimings?: any;
           providerResponseId?: string;
+          usage?: any;
         }
       ) => {
         const content = (rawContent || '').replace(/<think[\s\S]*?>[\s\S]*?<\/think>/gi, '').trim();
@@ -1797,6 +1992,43 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
         }
 
         const completedAt = Date.now();
+        const rawUsage = extras.usage;
+        const promptTokens =
+          typeof rawUsage?.prompt_tokens === 'number' ? rawUsage.prompt_tokens : undefined;
+        const cachedPromptTokens =
+          typeof rawUsage?.prompt_cache_hit_tokens === 'number'
+            ? rawUsage.prompt_cache_hit_tokens
+            : typeof rawUsage?.prompt_tokens_details?.cached_tokens === 'number'
+            ? rawUsage.prompt_tokens_details.cached_tokens
+            : 0;
+        const uncachedPromptTokens =
+          typeof rawUsage?.prompt_cache_miss_tokens === 'number'
+            ? rawUsage.prompt_cache_miss_tokens
+            : typeof promptTokens === 'number'
+            ? Math.max(0, promptTokens - cachedPromptTokens)
+            : undefined;
+        const completionTokens =
+          typeof rawUsage?.completion_tokens === 'number' ? rawUsage.completion_tokens : undefined;
+        const totalTokens =
+          typeof rawUsage?.total_tokens === 'number' ? rawUsage.total_tokens : undefined;
+        const cacheHit = cachedPromptTokens > 0;
+        const providerUsage = {
+          provider: 'deepseek' as const,
+          model: modelUsed || targetModel,
+          promptTokens,
+          cachedPromptTokens,
+          uncachedPromptTokens,
+          completionTokens,
+          totalTokens,
+          cacheSupported: true,
+          cacheHit,
+          cacheStatusLabel: cacheHit
+            ? `DeepSeek Prefix Cache Hit (${cachedPromptTokens.toLocaleString()} tokens cached)`
+            : promptTokens !== undefined
+            ? 'DeepSeek Prefix Cache Miss (0 cached tokens reported)'
+            : 'DeepSeek Automatic Prefix Caching Supported (usage metadata unavailable)',
+          measuredByProvider: promptTokens !== undefined,
+        };
         parsed.finishReason = finishReason;
         parsed.modelUsed = modelUsed || targetModel;
         parsed.hasReasoning = Boolean(reasoningContent && reasoningContent.length > 0);
@@ -1813,7 +2045,8 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
           apiStatus: status,
           isMock: false,
           isFallback: !extras.streamingActive,
-          isCached: false,
+          isCached: cacheHit,
+          providerUsage,
           messagesSentCount: Array.isArray(messages) ? messages.length : 0,
           providerResponsePreview: content.slice(0, 100),
           rawResponsePreview: content.slice(0, 450),
@@ -1965,6 +2198,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
         let finishReason: any = null;
         let modelUsed = targetModel;
         let providerResponseId: string | undefined;
+        let streamUsage: any = null;
         let lastProgressEmit = 0;
         let pendingContentDelta = '';
         let timeToFirstChunkMs: number | undefined;
@@ -2004,6 +2238,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
                 providerResponseId = chunkJson.id;
               }
               if (chunkJson?.model) modelUsed = chunkJson.model;
+              if (chunkJson?.usage) streamUsage = chunkJson.usage;
               const choice = chunkJson?.choices?.[0];
               if (choice?.finish_reason) finishReason = choice.finish_reason;
               const delta = choice?.delta || {};
@@ -2098,6 +2333,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
             timeToFirstChunkMs,
             chunkTimings,
             providerResponseId,
+            usage: streamUsage,
           }
         );
 
@@ -2178,6 +2414,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
           submittedAt,
           responseEstablishedMs,
           providerResponseId: typeof data?.id === 'string' && data.id ? data.id : undefined,
+          usage: data?.usage,
         }
       );
 
@@ -2751,6 +2988,132 @@ CRITICAL ACCURACY RULES:
         rawError: err?.message || 'Upstream fetch failed',
       });
     }
+  });
+
+  // Standalone minimal HTML callback for Supabase PKCE OAuth popups (AI Studio preview iframe).
+  // Deliberately does NOT load the full SPA or exchange tokens here—browser storage partitioning
+  // keeps the PKCE verifier and IndexedDB inside the opener iframe, so this page relays ONLY the
+  // temporary PKCE authorization code (or error) back to window.opener via strict same-origin postMessage.
+  app.get(['/auth/callback', '/auth/callback/'], (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    return res.status(200).send(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NovelCraft — Completing Sign-In</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #020617;
+        color: #e2e8f0;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        padding: 24px;
+        box-sizing: border-box;
+      }
+      .card {
+        max-width: 420px;
+        width: 100%;
+        background: #0f172a;
+        border: 1px solid #1e293b;
+        border-radius: 16px;
+        padding: 24px;
+        text-align: center;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 16px;
+        font-weight: 600;
+        color: #f8fafc;
+      }
+      p {
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.5;
+        color: #94a3b8;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1 id="title">Completing sign-in…</h1>
+      <p id="message">Returning safely to NovelCraft. This window should close automatically.</p>
+    </div>
+    <script>
+      (function () {
+        var titleEl = document.getElementById('title');
+        var msgEl = document.getElementById('message');
+        var searchParams = new URLSearchParams(window.location.search || '');
+        var hashParams = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+
+        var code = searchParams.get('code');
+        var error = searchParams.get('error') || hashParams.get('error');
+        var errorDescription =
+          searchParams.get('error_description') || hashParams.get('error_description');
+
+        // Scrub the temporary PKCE code from popup history immediately
+        try {
+          if (window.history && typeof window.history.replaceState === 'function') {
+            window.history.replaceState(null, '', window.location.pathname);
+          }
+        } catch (e) {}
+
+        var payload = {
+          type: 'NOVELCRAFT_OAUTH_CALLBACK',
+          code: typeof code === 'string' && code.length > 0 ? code : null,
+          error: typeof error === 'string' && error.length > 0 ? error : null,
+          errorDescription:
+            typeof errorDescription === 'string' && errorDescription.length > 0
+              ? errorDescription
+              : null
+        };
+
+        if (window.opener && !window.opener.closed) {
+          try {
+            window.opener.postMessage(payload, window.location.origin);
+            if (payload.error) {
+              if (titleEl) titleEl.textContent = 'Sign-in could not be completed';
+              if (msgEl) msgEl.textContent = 'Returning the status to NovelCraft. You may close this window.';
+            } else {
+              if (titleEl) titleEl.textContent = 'Sign-in received';
+              if (msgEl) msgEl.textContent = 'Closing this window automatically…';
+            }
+            window.close();
+            setTimeout(function () {
+              if (msgEl) msgEl.textContent = 'You can now close this window and return to NovelCraft.';
+            }, 600);
+            return;
+          } catch (e) {
+            if (titleEl) titleEl.textContent = 'Could not reach NovelCraft window';
+            if (msgEl) {
+              msgEl.textContent =
+                'Please close this window and try signing in again from NovelCraft.';
+            }
+            return;
+          }
+        }
+
+        if (titleEl) {
+          titleEl.textContent = payload.error
+            ? 'Sign-in cancelled or failed'
+            : 'Connection to NovelCraft window lost';
+        }
+        if (msgEl) {
+          msgEl.textContent = payload.error
+            ? (payload.errorDescription || payload.error) + ' You can close this window.'
+            : 'Your browser disconnected this popup from the NovelCraft preview window. Please close this window and try again, or sign in with Email & Password.';
+        }
+      })();
+    </script>
+  </body>
+</html>`);
   });
 
   if (!isProd) {

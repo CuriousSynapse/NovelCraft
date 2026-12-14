@@ -1,12 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookCanonConfig,
   BookCanonDeviation,
   BookRecord,
   CanonAdherenceMode,
+  CanonAuSuggestion,
   CanonCollection,
+  CanonDeviationProvenance,
   CanonEntityCategory,
   CanonEntityEntry,
+  CanonEvidenceClassification,
   CanonImportBatchSummary,
   CanonImportRollbackBackup,
   CanonImportValidationResult,
@@ -14,12 +17,14 @@ import {
   ImportedStoryRecord,
 } from '../../types/vn';
 import {
+  analyzeBookAuDeviations,
   applyValidatedCanonImportEntries,
-  collectEffectiveBookDeviations,
+  confirmAuSuggestionOnConfig,
   createCanonCollection,
   deleteCanonEntryFromCollection,
   detectCanonImportBatches,
   loadCanonRollbackBackups,
+  rejectAuSuggestionOnConfig,
   restoreCanonRollbackBackup,
   rollbackCanonImportBatch,
   saveCanonCollections,
@@ -100,7 +105,44 @@ const VERIFICATION_META: Record<
   },
 };
 
-export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
+const PROVENANCE_META: Record<
+  CanonDeviationProvenance,
+  { label: string; className: string }
+> = {
+  player_manual: {
+    label: 'Explicitly configured by player',
+    className: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300',
+  },
+  explicit_source_doc: {
+    label: 'Explicitly established in source document',
+    className: 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300',
+  },
+  ai_suggested_unconfirmed: {
+    label: 'AI-suggested (unconfirmed)',
+    className: 'bg-amber-500/20 border-amber-500/40 text-amber-300',
+  },
+  imported_book: {
+    label: 'Imported from an existing book',
+    className: 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300',
+  },
+  legacy_unverified: {
+    label: 'Unverified legacy entry — review recommended',
+    className: 'bg-red-500/15 border-red-500/40 text-red-300',
+  },
+};
+
+const CLASSIFICATION_LABELS: Record<CanonEvidenceClassification, string> = {
+  manual_override: 'Player manual override',
+  explicit_instruction: 'Explicit authorial instruction',
+  ordinary_narrative: 'Ordinary narrative / scene mention',
+  character_description: 'Character description (ambiguous)',
+  dialogue: 'Character dialogue',
+  inference: 'Speculative / hypothetical inference',
+  auto_generated_memory: 'Auto-generated Story Memory',
+  unsupported_inference: 'Unsupported inference',
+};
+
+export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = React.memo(({
   collections,
   activeBook,
   activeStory,
@@ -112,6 +154,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<CanonTab>('browse');
   const [searchQuery, setSearchQuery] = useState('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [categoryFilter, setCategoryFilter] = useState<CanonEntityCategory | 'all'>('all');
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
@@ -161,14 +204,16 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
   const [isLookingUp, setIsLookingUp] = useState(false);
   const [lookupResult, setLookupResult] = useState<ExternalCanonLookupResult | null>(null);
 
+  const deferredRollbackPreviewSearch = useDeferredValue(rollbackPreviewSearch);
+
   const activeCollection = useMemo(() => {
     if (selectedCollection) return selectedCollection;
     return collections.find((c) => c.id === bookConfig.collectionId) || collections[0] || null;
   }, [selectedCollection, collections, bookConfig.collectionId]);
 
   const filteredEntries = useMemo(() => {
-    return searchCanonEntries(activeCollection, searchQuery, categoryFilter);
-  }, [activeCollection, searchQuery, categoryFilter]);
+    return searchCanonEntries(activeCollection, deferredSearchQuery, categoryFilter);
+  }, [activeCollection, deferredSearchQuery, categoryFilter]);
 
   const detectedBatches = useMemo(
     () => detectCanonImportBatches(collections),
@@ -194,7 +239,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
 
   const filteredRollbackPreview = useMemo(() => {
     if (!activeRollbackBatch) return [];
-    const q = rollbackPreviewSearch.trim().toLowerCase();
+    const q = deferredRollbackPreviewSearch.trim().toLowerCase();
     if (!q) return activeRollbackBatch.allEntriesPreview;
     return activeRollbackBatch.allEntriesPreview.filter(
       (item) =>
@@ -202,7 +247,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
         item.description.toLowerCase().includes(q) ||
         item.category.toLowerCase().includes(q)
     );
-  }, [activeRollbackBatch, rollbackPreviewSearch]);
+  }, [activeRollbackBatch, deferredRollbackPreviewSearch]);
 
   useEffect(() => {
     let mounted = true;
@@ -214,8 +259,8 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
     };
   }, []);
 
-  const effectiveDeviations = useMemo(() => {
-    return collectEffectiveBookDeviations({
+  const auAnalysis = useMemo(() => {
+    return analyzeBookAuDeviations({
       collection: activeCollection,
       bookConfig,
       storyBibleText: activeStory?.editedStoryBibleText || activeStory?.originalStoryBibleText,
@@ -226,6 +271,14 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
       storyMemory: activeStory?.storyMemory,
     });
   }, [activeCollection, bookConfig, activeStory, activeBook]);
+
+  const effectiveDeviations = auAnalysis.effectiveDeviations;
+  const pendingAuSuggestions = auAnalysis.pendingSuggestions;
+  const legacyFalsePositives = auAnalysis.legacyFalsePositives;
+  const suspiciousPersistedAudits = useMemo(
+    () => auAnalysis.persistedAudit.filter((a) => a.auditStatus === 'suspicious_unsupported'),
+    [auAnalysis.persistedAudit]
+  );
 
   const persistCollections = async (next: CanonCollection[], notice?: string) => {
     await saveCanonCollections(next);
@@ -565,13 +618,28 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
     e.preventDefault();
     if (!devEntityName.trim() || !devOverrideVal.trim()) return;
 
+    const matchedEntry = activeCollection?.entries.find(
+      (entry) =>
+        entry.canonicalName.toLowerCase() === devEntityName.trim().toLowerCase() ||
+        (entry.aliases || []).some((a) => a.toLowerCase() === devEntityName.trim().toLowerCase())
+    );
+
     const newDev: BookCanonDeviation = {
       id: `dev_${Date.now().toString(36)}`,
-      entityName: devEntityName.trim(),
+      entityId: matchedEntry?.id,
+      entityName: matchedEntry?.canonicalName || devEntityName.trim(),
       attributeKey: devAttrKey.trim() || 'house',
-      canonicalValue: devCanonicalVal.trim() || undefined,
+      canonicalValue:
+        devCanonicalVal.trim() ||
+        matchedEntry?.attributes?.[devAttrKey.trim() || 'house'] ||
+        undefined,
       bookOverrideValue: devOverrideVal.trim(),
       reason: devReason.trim() || undefined,
+      provenance: 'player_manual',
+      sourceType: 'manual_ui',
+      sourceLabel: 'Explicitly configured by player',
+      sourceClassification: 'manual_override',
+      storageKind: 'explicitly_stored',
       createdAt: Date.now(),
     };
 
@@ -600,14 +668,80 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
     );
   };
 
-  const handleRemoveDeviation = async (devId: string) => {
-    const nextDevs = (bookConfig.deviations || []).filter((d) => d.id !== devId);
+  const handleRemoveDeviation = async (dev: BookCanonDeviation) => {
+    const isDocumentInferred = dev.storageKind === 'inferred_from_document';
+    if (isDocumentInferred) {
+      const nextConfig = rejectAuSuggestionOnConfig(bookConfig, {
+        entityName: dev.entityName,
+        attributeKey: dev.attributeKey,
+        suggestedValue: dev.bookOverrideValue,
+      });
+      await onUpdateBookCanonConfig(nextConfig);
+      setStatusNotice(
+        `Restored default canon for ${dev.entityName} (${dev.canonicalValue || 'canon default'}) and suppressed automatic detection of "${dev.bookOverrideValue}".`
+      );
+      return;
+    }
+
+    const nextDevs = (bookConfig.deviations || []).filter((d) => d.id !== dev.id);
     await onUpdateBookCanonConfig({
       ...bookConfig,
       deviations: nextDevs,
       updatedAt: Date.now(),
     });
-    setStatusNotice('Removed book-specific AU deviation.');
+    setStatusNotice(
+      `Restored default canon for ${dev.entityName} (${dev.canonicalValue || 'canon default'}).`
+    );
+  };
+
+  const handleConfirmAuSuggestion = async (suggestion: CanonAuSuggestion) => {
+    const nextConfig = confirmAuSuggestionOnConfig(bookConfig, suggestion);
+    await onUpdateBookCanonConfig(nextConfig);
+    setStatusNotice(
+      `Confirmed Book AU override: ${suggestion.entityName} (${suggestion.attributeKey} = ${suggestion.suggestedValue}).`
+    );
+  };
+
+  const handleRejectAuSuggestion = async (suggestion: CanonAuSuggestion) => {
+    const nextConfig = rejectAuSuggestionOnConfig(bookConfig, {
+      entityName: suggestion.entityName,
+      attributeKey: suggestion.attributeKey,
+      suggestedValue: suggestion.suggestedValue,
+    });
+    await onUpdateBookCanonConfig(nextConfig);
+    setStatusNotice(
+      `Rejected unconfirmed suggestion for ${suggestion.entityName} (${suggestion.suggestedValue}). Default canon "${suggestion.canonicalValue}" preserved.`
+    );
+  };
+
+  const handleVerifyLegacyDeviation = async (devId: string) => {
+    const nextDevs = (bookConfig.deviations || []).map((d) =>
+      d.id === devId
+        ? {
+            ...d,
+            provenance: 'player_manual' as const,
+            sourceType: 'manual_ui' as const,
+            sourceLabel: 'Confirmed by player during audit',
+            sourceClassification: 'manual_override' as const,
+            storageKind: 'explicitly_stored' as const,
+          }
+        : d
+    );
+    await onUpdateBookCanonConfig({
+      ...bookConfig,
+      deviations: nextDevs,
+      updatedAt: Date.now(),
+    });
+    setStatusNotice('Marked override as player-verified.');
+  };
+
+  const handleClearRejectedSuggestions = async () => {
+    await onUpdateBookCanonConfig({
+      ...bookConfig,
+      rejectedAuSuggestions: undefined,
+      updatedAt: Date.now(),
+    });
+    setStatusNotice('Cleared dismissed AU suggestion history for this book.');
   };
 
   const handleRunLookup = async (forceRefresh: boolean = false) => {
@@ -698,11 +832,15 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                   onChange={(e) => handleSelectCollectionForBook(e.target.value)}
                   className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
                 >
-                  {collections.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.entries.length})
-                    </option>
-                  ))}
+                  {collections.length === 0 ? (
+                    <option value="">No universe collection yet — click New</option>
+                  ) : (
+                    collections.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.entries.length})
+                      </option>
+                    ))
+                  )}
                 </select>
                 <button
                   type="button"
@@ -753,7 +891,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                 type="text"
                 value={newUniverseName}
                 onChange={(e) => setNewUniverseName(e.target.value)}
-                placeholder="Universe name (e.g. Mistborn, Percy Jackson)"
+                placeholder="Universe name (e.g. The Shattered Sea, Ashen Crown)"
                 className="bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
                 required
               />
@@ -788,7 +926,11 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
               { id: 'browse', label: 'Browse & Search', icon: Search },
               {
                 id: 'deviations',
-                label: `Book AU Overrides (${effectiveDeviations.length})`,
+                label: `Book AU Overrides (${effectiveDeviations.length})${
+                  pendingAuSuggestions.length + suspiciousPersistedAudits.length > 0
+                    ? ` · ${pendingAuSuggestions.length + suspiciousPersistedAudits.length} Review`
+                    : ''
+                }`,
                 icon: GitBranch,
               },
               { id: 'add_import', label: editingEntryId ? 'Edit Entry' : 'Add / Import Facts', icon: Upload },
@@ -803,6 +945,10 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
               const isActive = activeTab === tab.id;
               const isAlertRollback =
                 tab.id === 'rollback' && suspiciousBatches.length > 0 && !isActive;
+              const isAlertDeviations =
+                tab.id === 'deviations' &&
+                (pendingAuSuggestions.length > 0 || suspiciousPersistedAudits.length > 0) &&
+                !isActive;
               return (
                 <button
                   key={tab.id}
@@ -813,6 +959,8 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                       ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50'
                       : isAlertRollback
                       ? 'bg-red-500/15 hover:bg-red-500/25 text-red-200 border border-red-500/40'
+                      : isAlertDeviations
+                      ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/40'
                       : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800'
                   }`}
                 >
@@ -928,7 +1076,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search characters, Hogwarts houses, families, locations, spells, events..."
+                    placeholder="Search characters, factions, families, locations, artifacts, events..."
                     className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
                   />
                 </div>
@@ -947,19 +1095,39 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
               </div>
 
               {filteredEntries.length === 0 ? (
-                <div className="p-8 text-center border border-dashed border-slate-800 rounded-xl text-xs text-slate-400 space-y-2">
-                  <p>No canon entries match "{searchQuery}".</p>
-                  {searchQuery.trim() && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLookupQuery(searchQuery);
-                        setActiveTab('lookup');
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 font-medium cursor-pointer"
-                    >
-                      Look up "{searchQuery}" externally
-                    </button>
+                <div className="p-8 text-center border border-dashed border-slate-800 rounded-xl text-xs text-slate-400 space-y-2.5">
+                  {collections.length === 0 ? (
+                    <>
+                      <p className="text-slate-300 font-medium">
+                        No canon collections created yet.
+                      </p>
+                      <p>
+                        Create a universe collection above to track authoritative facts, characters, and world rules for your book.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setShowNewUniverseForm(true)}
+                        className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold cursor-pointer"
+                      >
+                        Create Universe Collection
+                      </button>
+                    </>
+                  ) : searchQuery.trim() ? (
+                    <>
+                      <p>No canon entries match "{searchQuery}".</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLookupQuery(searchQuery);
+                          setActiveTab('lookup');
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 font-medium cursor-pointer"
+                      >
+                        Look up "{searchQuery}" externally
+                      </button>
+                    </>
+                  ) : (
+                    <p>This collection has no entries yet. Use "Add / Import Facts" to add your world&apos;s canon facts.</p>
                   )}
                 </div>
               ) : (
@@ -1080,9 +1248,14 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
 
           {activeTab === 'deviations' && (
             <div className="space-y-4">
-              <div className="p-3.5 rounded-xl bg-purple-950/30 border border-purple-500/30 text-xs text-purple-200">
-                <strong>Book-Specific Alternate-Universe (AU) Overrides:</strong> Facts here apply{' '}
-                <em>only to the current book</em> and override default universe canon cleanly without altering the shared universe canon database or Story Memory.
+              <div className="p-3.5 rounded-xl bg-purple-950/30 border border-purple-500/30 text-xs text-purple-200 space-y-1">
+                <p>
+                  <strong>Book-Specific Alternate-Universe (AU) Overrides:</strong> Overrides here apply{' '}
+                  <em>only to the current book</em> without altering the shared universe canon database or Story Memory.
+                </p>
+                <p className="text-[11px] text-purple-200/80">
+                  Only manually configured overrides, imported book overrides, and explicit authorial AU instructions in Story/Game Bible are active. Ordinary narrative, common-room mentions, character interactions, and AI-generated Story Memory are never auto-applied.
+                </p>
               </div>
 
               <form
@@ -1097,7 +1270,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                     type="text"
                     value={devEntityName}
                     onChange={(e) => setDevEntityName(e.target.value)}
-                    placeholder="Entity name (e.g. Hermione Granger)"
+                    placeholder="Entity name (e.g. Elena Vance)"
                     className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
                     required
                   />
@@ -1105,7 +1278,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                     type="text"
                     value={devAttrKey}
                     onChange={(e) => setDevAttrKey(e.target.value)}
-                    placeholder="Attribute (e.g. house)"
+                    placeholder="Attribute (e.g. faction)"
                     className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
                     required
                   />
@@ -1113,14 +1286,14 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                     type="text"
                     value={devCanonicalVal}
                     onChange={(e) => setDevCanonicalVal(e.target.value)}
-                    placeholder="Default canon (optional, e.g. Gryffindor)"
+                    placeholder="Default canon (optional, e.g. Guild Navigator)"
                     className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
                   />
                   <input
                     type="text"
                     value={devOverrideVal}
                     onChange={(e) => setDevOverrideVal(e.target.value)}
-                    placeholder="Book AU value (e.g. Slytherin)"
+                    placeholder="Book AU value (e.g. Independent Smuggler)"
                     className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
                     required
                   />
@@ -1142,57 +1315,261 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                 </div>
               </form>
 
+              {/* Section 1: Active Authorized Overrides */}
               <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-bold text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                    Active Authorized AU Overrides ({effectiveDeviations.length})
+                  </h3>
+                </div>
+
                 {effectiveDeviations.length === 0 ? (
                   <p className="text-xs text-slate-400 italic p-4 text-center border border-dashed border-slate-800 rounded-xl">
-                    No book-specific AU deviations active. Default canon facts apply cleanly.
+                    No book-specific AU overrides active. Verified universe canon defaults apply cleanly.
                   </p>
                 ) : (
                   effectiveDeviations.map((dev) => {
-                    const isImplicit = dev.id.startsWith('implicit_au_');
+                    const prov: CanonDeviationProvenance = dev.provenance || 'player_manual';
+                    const provMeta = PROVENANCE_META[prov];
+                    const isUnverified = prov === 'legacy_unverified';
+                    const storageLabel =
+                      dev.storageKind === 'inferred_from_document'
+                        ? 'Parsed from source document'
+                        : 'Stored in book settings';
+
                     return (
                       <div
                         key={dev.id}
-                        className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-3"
+                        className={`p-3.5 rounded-xl bg-slate-950 border space-y-2 ${
+                          isUnverified ? 'border-red-500/40' : 'border-slate-800'
+                        }`}
                       >
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold text-slate-100">{dev.entityName}</span>
-                            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-300">
-                              {dev.attributeKey}
-                            </span>
-                            {isImplicit && (
-                              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-[10px] text-cyan-300">
-                                Auto-detected from Bible/Memory
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-bold text-slate-100">{dev.entityName}</span>
+                              {dev.entityId && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-400">
+                                  {dev.entityId}
+                                </span>
+                              )}
+                              <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono text-slate-300">
+                                {dev.attributeKey}
                               </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${provMeta.className}`}
+                              >
+                                {provMeta.label}
+                              </span>
+                            </div>
+
+                            <p className="text-xs text-purple-300">
+                              Book AU: <strong>{dev.bookOverrideValue}</strong>
+                              {dev.canonicalValue ? (
+                                <span className="text-slate-400">
+                                  {' '}
+                                  (overrides default canon &ldquo;{dev.canonicalValue}&rdquo;)
+                                </span>
+                              ) : null}
+                            </p>
+
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
+                              <span>
+                                <strong className="text-slate-300">Source:</strong>{' '}
+                                {dev.sourceLabel || provMeta.label}
+                                {dev.sourceRecordId ? ` (${dev.sourceRecordId})` : ''}
+                              </span>
+                              <span>
+                                <strong className="text-slate-300">Storage:</strong> {storageLabel}
+                              </span>
+                              {dev.sourceClassification && (
+                                <span>
+                                  <strong className="text-slate-300">Type:</strong>{' '}
+                                  {CLASSIFICATION_LABELS[dev.sourceClassification]}
+                                </span>
+                              )}
+                            </div>
+
+                            {dev.sourceExcerpt ? (
+                              <blockquote className="mt-1 px-2.5 py-1.5 rounded-lg bg-slate-900/90 border-l-2 border-cyan-500/60 text-[11px] text-slate-300 italic break-words">
+                                &ldquo;{dev.sourceExcerpt}&rdquo;
+                              </blockquote>
+                            ) : dev.reason ? (
+                              <p className="text-[11px] text-slate-400">{dev.reason}</p>
+                            ) : null}
+
+                            {isUnverified && (
+                              <p className="text-[11px] text-red-300/90">
+                                Warning: This stored entry has no supporting authorial instruction excerpt. Restore default canon unless you intentionally set it.
+                              </p>
                             )}
                           </div>
-                          <p className="text-xs text-purple-300">
-                            Book AU: <strong>{dev.bookOverrideValue}</strong>
-                            {dev.canonicalValue ? (
-                              <span className="text-slate-400">
-                                {' '}
-                                (overrides default canon "{dev.canonicalValue}")
-                              </span>
-                            ) : null}
-                          </p>
-                          {dev.reason && <p className="text-[11px] text-slate-400">{dev.reason}</p>}
+
+                          <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 shrink-0">
+                            {isUnverified && (
+                              <button
+                                type="button"
+                                onClick={() => handleVerifyLegacyDeviation(dev.id)}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 text-[11px] font-medium cursor-pointer"
+                              >
+                                Keep &amp; Verify
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveDeviation(dev)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-red-500/15 border border-slate-700 hover:border-red-500/40 text-slate-300 hover:text-red-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                              title="Restore default canon for this character"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              Restore Canon
+                            </button>
+                          </div>
                         </div>
-                        {!isImplicit && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveDeviation(dev.id)}
-                            className="p-1.5 text-slate-400 hover:text-red-400 rounded-lg hover:bg-slate-800 cursor-pointer"
-                            title="Delete AU deviation"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        )}
                       </div>
                     );
                   })
                 )}
               </div>
+
+              {/* Section 2: Unconfirmed / Ambiguous Suggestions (NEVER Auto-Applied) */}
+              {pendingAuSuggestions.length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-slate-800">
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200">
+                    <strong className="text-amber-100">
+                      Pending AU Suggestions — Not Active ({pendingAuSuggestions.length}):
+                    </strong>{' '}
+                    Ambiguous statements or Story Memory mentions require your explicit confirmation before affecting canon validation or AI prompts (Gemini / DeepSeek).
+                  </div>
+
+                  {pendingAuSuggestions.map((sug) => (
+                    <div
+                      key={sug.id}
+                      className="p-3.5 rounded-xl bg-slate-950 border border-amber-500/30 space-y-2"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-bold text-slate-100">{sug.entityName}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-400">
+                              {sug.entityId}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] text-amber-200 font-medium">
+                              AI-suggested (unconfirmed · inactive)
+                            </span>
+                          </div>
+                          <p className="text-xs text-amber-200">
+                            Suggested {sug.attributeKey}: <strong>{sug.suggestedValue}</strong>{' '}
+                            <span className="text-slate-400">
+                              (default canon &ldquo;{sug.canonicalValue}&rdquo; remains active)
+                            </span>
+                          </p>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
+                            <span>
+                              <strong className="text-slate-300">Source:</strong> {sug.sourceLabel}
+                              {sug.sourceRecordId ? ` (${sug.sourceRecordId})` : ''}
+                            </span>
+                            <span>
+                              <strong className="text-slate-300">Classification:</strong>{' '}
+                              {CLASSIFICATION_LABELS[sug.sourceClassification]}
+                            </span>
+                          </div>
+                          <blockquote className="mt-1 px-2.5 py-1.5 rounded-lg bg-slate-900/90 border-l-2 border-amber-500/60 text-[11px] text-slate-300 italic break-words">
+                            &ldquo;{sug.sourceExcerpt}&rdquo;
+                          </blockquote>
+                          <p className="text-[11px] text-slate-400">{sug.explanation}</p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmAuSuggestion(sug)}
+                            className="px-2.5 py-1.5 rounded-lg bg-purple-500 hover:bg-purple-400 text-slate-950 font-semibold text-[11px] cursor-pointer"
+                          >
+                            Confirm AU
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRejectAuSuggestion(sug)}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-medium cursor-pointer"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Section 3: Read-Only Forensic Audit of Blocked Legacy False Positives */}
+              {legacyFalsePositives.length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-slate-800">
+                  <div className="p-3 rounded-xl bg-slate-950 border border-slate-700/80 text-xs text-slate-300 space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-100">
+                      <FileText className="w-3.5 h-3.5 text-cyan-400" />
+                      Override Forensic Audit — Blocked Legacy False Matches ({legacyFalsePositives.length})
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      These passages in your book&apos;s documents or Story Memory would previously have been mislabelled as &ldquo;Auto-detected from Bible/Memory&rdquo; by the old pattern matcher. They are now blocked and default canon is preserved.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2">
+                    {legacyFalsePositives.map((fp) => (
+                      <div
+                        key={fp.id}
+                        className="p-3 rounded-xl bg-slate-950/70 border border-slate-800/90 space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-semibold text-slate-200">{fp.entityName}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-400">
+                            {fp.entityId}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] text-emerald-300">
+                            Canon preserved: {fp.canonicalValue}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-red-500/10 border border-red-500/30 text-[10px] text-red-300 line-through">
+                            Blocked false AU: {fp.suggestedValue}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-400">
+                          <span>
+                            <strong className="text-slate-300">Source:</strong> {fp.sourceLabel}
+                            {fp.sourceRecordId ? ` (${fp.sourceRecordId})` : ''}
+                          </span>
+                          <span>
+                            <strong className="text-slate-300">Classification:</strong>{' '}
+                            {CLASSIFICATION_LABELS[fp.sourceClassification]}
+                          </span>
+                          <span>
+                            <strong className="text-slate-300">Storage:</strong> Never stored (dynamically blocked)
+                          </span>
+                        </div>
+                        <blockquote className="px-2.5 py-1.5 rounded-lg bg-slate-900/70 border-l-2 border-slate-600 text-[11px] text-slate-300 italic break-words">
+                          &ldquo;{fp.sourceExcerpt}&rdquo;
+                        </blockquote>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(bookConfig.rejectedAuSuggestions?.length || 0) > 0 && (
+                <div className="pt-2 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+                  <span>
+                    {bookConfig.rejectedAuSuggestions?.length} dismissed AU suggestion(s) suppressed for this book.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleClearRejectedSuggestions}
+                    className="text-slate-300 hover:text-amber-300 underline cursor-pointer"
+                  >
+                    Clear dismissed list
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -1225,7 +1602,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                       type="text"
                       value={entryName}
                       onChange={(e) => setEntryName(e.target.value)}
-                      placeholder="e.g. Minerva McGonagall"
+                      placeholder="e.g. Clara Sterling"
                       className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
                       required
                     />
@@ -1255,7 +1632,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                       type="text"
                       value={entryAliases}
                       onChange={(e) => setEntryAliases(e.target.value)}
-                      placeholder="e.g. Professor McGonagall, Minnie"
+                      placeholder="e.g. Captain Sterling, Clara"
                       className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
                     />
                   </div>
@@ -1281,7 +1658,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                     rows={3}
                     value={entryAttributesText}
                     onChange={(e) => setEntryAttributesText(e.target.value)}
-                    placeholder={'house: Gryffindor\nrole: Transfiguration Professor'}
+                    placeholder={'faction: Cartographers Guild\nrole: Lead Archivist'}
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-100"
                   />
                 </div>
@@ -1303,7 +1680,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                     type="text"
                     value={entrySourceTitle}
                     onChange={(e) => setEntrySourceTitle(e.target.value)}
-                    placeholder="Source title (e.g. Wizarding World)"
+                    placeholder="Source title (e.g. Author World Bible)"
                     className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100"
                   />
                   <input
@@ -1392,7 +1769,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                     setImportValidationErrors([]);
                   }}
                   placeholder={
-                    'Vin | character | metal: Allomancer (Mistborn) | Street urchin turned Mistborn in Luthadel.\nLuthadel | location | empire: Final Empire | Capital city of the Final Empire.'
+                    'Lyra Vance | character | role: Cartographer | Guild navigator charting the Shattered Sea.\nPort Veyra | location | region: Outer Reach | Coastal trading city built along volcanic cliffs.'
                   }
                   className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono text-slate-100"
                 />
@@ -1508,7 +1885,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                   Source-Verified Reference Lookup &amp; Persistent Cache
                 </p>
                 <p className="text-[11px] text-cyan-200/80">
-                  Checks local verified canon first, then cached external results, and only runs a grounded web search (prioritizing authoritative sources like Wizarding World / HP Lexicon) if missing. Unverified forum/fan theories are flagged as Uncertain.
+                  Checks local verified canon first, then cached external results, and only runs a grounded web search (prioritizing authoritative sources configured for this universe) if missing. Unverified forum or fan theories are flagged as Uncertain.
                 </p>
               </div>
 
@@ -1520,7 +1897,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleRunLookup(false);
                   }}
-                  placeholder={`Search ${activeCollection?.name || 'universe'} lore (e.g. Tonks, Felix Felicis, Room of Requirement)...`}
+                  placeholder={`Search ${activeCollection?.name || 'universe'} lore (characters, places, events)...`}
                   className="flex-1 bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
                 />
                 <button
@@ -1914,4 +2291,4 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = ({
       </div>
     </div>
   );
-};
+});

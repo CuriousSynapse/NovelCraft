@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BookOpen,
   Calendar,
+  CalendarCheck2,
   CalendarClock,
   Check,
   Clock,
@@ -46,28 +47,57 @@ import {
 } from '../../services/scheduleEngineService';
 import { buildEventLedgerStats } from '../../services/eventLedgerService';
 import { InBookTimeOfDay } from '../../services/diaryTimelineService';
+import {
+  getNextUpcomingPlannedEvent,
+  getPlannedEventsForBook,
+} from '../../services/plannedEventsService';
+import { PlannedEventsPanel } from './PlannedEventsPanel';
+
+export type TimelineWorkspaceTab =
+  | 'clock'
+  | 'timetable'
+  | 'planned'
+  | 'ledger'
+  | 'history'
+  | 'settings';
 
 interface TimelineScheduleWorkspaceProps {
   activeBook: BookRecord | null;
   activeStory: ImportedStoryRecord | null;
   onUpdateBook: (updatedBook: BookRecord) => Promise<void> | void;
+  onUpdateBookAndStory?: (
+    updatedBook: BookRecord,
+    updatedStory: ImportedStoryRecord
+  ) => Promise<void> | void;
+  suggestedLocations?: string[];
+  initialTab?: TimelineWorkspaceTab;
+  initialTabNonce?: number;
   onNavigateToBooks: () => void;
   onNavigateToPlay: () => void;
 }
 
-type WorkspaceTab = 'clock' | 'timetable' | 'ledger' | 'history' | 'settings';
+type WorkspaceTab = TimelineWorkspaceTab;
 
-const HOUSE_CHOICES = ['Gryffindor', 'Slytherin', 'Ravenclaw', 'Hufflepuff'];
 const YEAR_CHOICES = [1, 2, 3, 4, 5, 6, 7];
 
 export const TimelineScheduleWorkspace: React.FC<TimelineScheduleWorkspaceProps> = ({
   activeBook,
   activeStory,
   onUpdateBook,
+  onUpdateBookAndStory,
+  suggestedLocations = [],
+  initialTab = 'clock',
+  initialTabNonce = 0,
   onNavigateToBooks,
   onNavigateToPlay,
 }) => {
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('clock');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialTab);
+
+  React.useEffect(() => {
+    if (initialTabNonce > 0 && initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, initialTabNonce]);
 
   // Ensure consistent read views even before explicit edits
   const ensuredBook = useMemo(() => {
@@ -103,6 +133,15 @@ export const TimelineScheduleWorkspace: React.FC<TimelineScheduleWorkspaceProps>
   );
 
   const ledgerStats = useMemo(() => buildEventLedgerStats(eventLedger), [eventLedger]);
+  const plannedEvents = useMemo(() => getPlannedEventsForBook(ensuredBook), [ensuredBook]);
+  const upcomingPlannedCount = useMemo(
+    () => plannedEvents.filter((e) => e.status === 'planned').length,
+    [plannedEvents]
+  );
+  const nextUpcomingPlannedEvent = useMemo(
+    () => getNextUpcomingPlannedEvent(plannedEvents, timeState),
+    [plannedEvents, timeState]
+  );
 
   // Manual Clock Editor State
   const [editDate, setEditDate] = useState(timeState?.currentDate || '1995-09-01');
@@ -471,6 +510,11 @@ export const TimelineScheduleWorkspace: React.FC<TimelineScheduleWorkspaceProps>
               icon: Calendar,
             },
             {
+              id: 'planned',
+              label: `Planned Events (${upcomingPlannedCount})`,
+              icon: CalendarCheck2,
+            },
+            {
               id: 'ledger',
               label: `Event Ledger (${eventLedger.length})`,
               icon: ListChecks,
@@ -823,6 +867,41 @@ export const TimelineScheduleWorkspace: React.FC<TimelineScheduleWorkspaceProps>
               )}
             </div>
 
+            {/* Next Planned Event Summary */}
+            <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="min-w-0">
+                <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                  Next Planned Event
+                </div>
+                {nextUpcomingPlannedEvent ? (
+                  <div className="text-slate-100 font-medium truncate">
+                    {nextUpcomingPlannedEvent.event.title}{' '}
+                    <span className="text-amber-300 font-mono text-[11px] tabular-nums">
+                      · {nextUpcomingPlannedEvent.info.relativeLabel}
+                      {nextUpcomingPlannedEvent.event.startTime
+                        ? ` (${nextUpcomingPlannedEvent.event.startTime})`
+                        : ''}
+                    </span>
+                    {nextUpcomingPlannedEvent.event.location && (
+                      <span className="text-slate-400 text-[11px]">
+                        {' '}
+                        · {nextUpcomingPlannedEvent.event.location}
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-slate-400 text-[11px]">No upcoming planned events</div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('planned')}
+                className="h-7 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-amber-300 font-medium cursor-pointer shrink-0"
+              >
+                Open Planner ({upcomingPlannedCount})
+              </button>
+            </div>
+
             {/* Event Ledger Quick Summary */}
             <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 tabular-nums">
               <span>Event Ledger: {ledgerStats.totalEntries} records</span>
@@ -834,6 +913,19 @@ export const TimelineScheduleWorkspace: React.FC<TimelineScheduleWorkspaceProps>
             </div>
           </div>
         </div>
+      )}
+
+      {/* TAB 2B: Planned Events */}
+      {activeTab === 'planned' && (
+        <PlannedEventsPanel
+          book={ensuredBook}
+          story={activeStory}
+          timeState={timeState}
+          suggestedLocations={suggestedLocations}
+          onUpdateBook={onUpdateBook}
+          onUpdateBookAndStory={onUpdateBookAndStory}
+          onOpenEventLedger={() => setActiveTab('ledger')}
+        />
       )}
 
       {/* TAB 2: Weekly Timetable */}
@@ -991,27 +1083,53 @@ export const TimelineScheduleWorkspace: React.FC<TimelineScheduleWorkspaceProps>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <span className="text-[11px] text-slate-400 block">
-                    Houses (empty = All Houses)
+                    Groups / Houses (comma-separated, empty = All)
                   </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {HOUSE_CHOICES.map((h) => {
-                      const selected = lessonHouses.includes(h);
-                      return (
-                        <button
-                          key={h}
-                          type="button"
-                          onClick={() => toggleHouseSelection(h)}
-                          className={`h-7 px-2.5 rounded-lg text-xs border cursor-pointer ${
-                            selected
-                              ? 'bg-amber-500/20 border-amber-500 text-amber-200 font-semibold'
-                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          {h}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <input
+                    type="text"
+                    value={lessonHouses.join(', ')}
+                    onChange={(e) =>
+                      setLessonHouses(
+                        e.target.value
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean)
+                      )
+                    }
+                    placeholder="e.g. North Wing, Cohort A"
+                    className="w-full h-8 px-2.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
+                  />
+                  {(() => {
+                    const existingGroups = Array.from(
+                      new Set([
+                        ...(scheduleConfig.protagonistHouse ? [scheduleConfig.protagonistHouse] : []),
+                        ...(inferredHouse ? [inferredHouse] : []),
+                        ...scheduleConfig.lessons.flatMap((l) => l.houses || []),
+                      ])
+                    );
+                    if (existingGroups.length === 0) return null;
+                    return (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {existingGroups.map((h) => {
+                          const selected = lessonHouses.includes(h);
+                          return (
+                            <button
+                              key={h}
+                              type="button"
+                              onClick={() => toggleHouseSelection(h)}
+                              className={`h-6 px-2 rounded-md text-[11px] border cursor-pointer ${
+                                selected
+                                  ? 'bg-amber-500/20 border-amber-500 text-amber-200 font-semibold'
+                                  : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {h}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="space-y-1">
@@ -1491,23 +1609,31 @@ export const TimelineScheduleWorkspace: React.FC<TimelineScheduleWorkspaceProps>
           </h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="space-y-1">
-              <span className="text-[11px] text-slate-400 block">Protagonist House Filter</span>
-              <select
+              <span className="text-[11px] text-slate-400 block">
+                Protagonist Group / House Filter (leave blank for Auto-detect: {inferredHouse || 'None'})
+              </span>
+              <input
+                type="text"
+                list="schedule-group-choices"
                 value={scheduleConfig.protagonistHouse || ''}
                 onChange={(e) =>
                   handleUpdateScheduleSettings({
-                    protagonistHouse: e.target.value || undefined,
+                    protagonistHouse: e.target.value.trim() || undefined,
                   })
                 }
+                placeholder={`Auto-detect (${inferredHouse || 'None'})`}
                 className="w-full h-8 px-2.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100"
-              >
-                <option value="">Auto-detect ({inferredHouse || 'None'})</option>
-                {HOUSE_CHOICES.map((h) => (
-                  <option key={h} value={h}>
-                    {h}
-                  </option>
+              />
+              <datalist id="schedule-group-choices">
+                {Array.from(
+                  new Set([
+                    ...(inferredHouse ? [inferredHouse] : []),
+                    ...scheduleConfig.lessons.flatMap((l) => l.houses || []),
+                  ])
+                ).map((h) => (
+                  <option key={h} value={h} />
                 ))}
-              </select>
+              </datalist>
             </label>
             <label className="space-y-1">
               <span className="text-[11px] text-slate-400 block">Protagonist Year Group</span>

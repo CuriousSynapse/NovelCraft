@@ -1,10 +1,13 @@
 import {
   AgeOutfitAsset,
+  BackgroundAsset,
   BookCharacterAgeState,
   BookCharacterOutfitState,
   BookRecord,
   CharacterAsset,
   OutfitCategory,
+  SceneEnvironmentType,
+  StoryTimelineSnapshot,
   TurnOutfitDecisionRecord,
   TurnOutfitProposal,
 } from '../types/vn';
@@ -14,6 +17,12 @@ import {
   hasEntrySprites,
   resolveActiveVariantForAgeEntry,
 } from './characterAgeService';
+import {
+  classifyLocationIndoorOutdoor,
+  resolveBookSeason,
+  resolveSeasonalOutfitAndOuterwear,
+  SEASON_LABELS,
+} from './seasonalOutfitService';
 
 export const OUTFIT_CATEGORY_LABELS: Record<OutfitCategory, string> = {
   school_uniform: 'School Uniform',
@@ -638,6 +647,12 @@ export function evaluateCharacterOutfitForScene(params: {
   fullTurnNarrative?: string;
   aiProposal?: TurnOutfitProposal | null;
   turnOutfitHint?: string;
+  background?: BackgroundAsset | null;
+  sceneEnvironment?: SceneEnvironmentType;
+  locationName?: string;
+  locationDescription?: string;
+  backgroundId?: string;
+  timelineSnapshot?: StoryTimelineSnapshot | null;
 }): TurnOutfitDecisionRecord {
   const {
     character,
@@ -647,6 +662,12 @@ export function evaluateCharacterOutfitForScene(params: {
     fullTurnNarrative = '',
     aiProposal,
     turnOutfitHint,
+    background,
+    sceneEnvironment,
+    locationName,
+    locationDescription,
+    backgroundId,
+    timelineSnapshot,
   } = params;
 
   const catalog = getCharacterOutfitCatalog(character, activeBook, allBooks);
@@ -655,6 +676,26 @@ export function evaluateCharacterOutfitForScene(params: {
   const prevOutfitState = catalog.bookState.outfitState;
   const isLegacyUnattributed = Boolean(prevActiveOutfitId && !prevOutfitState);
   const prevMatchedOutfit = findMatchingOutfitByReference(catalog, prevActiveOutfitId);
+
+  // Application-owned seasonal and physical location indoor/outdoor resolution
+  const bookSeasonInfo = resolveBookSeason({
+    book: activeBook,
+    timelineSnapshot,
+  });
+  const classifiedLocation = classifyLocationIndoorOutdoor({
+    background,
+    sceneEnvironment,
+    locationName,
+    locationDescription,
+    backgroundId,
+  });
+  const seasonalBaseline = resolveSeasonalOutfitAndOuterwear({
+    character,
+    activeBook,
+    allBooks,
+    season: bookSeasonInfo.season,
+    locationEnvironment: classifiedLocation.environment,
+  });
 
   const buildDecision = (
     resolvedOutfitId: string | undefined,
@@ -675,6 +716,13 @@ export function evaluateCharacterOutfitForScene(params: {
       source,
       reason,
       activityKey: sceneSignals.activeActivityKey,
+      season: bookSeasonInfo.season,
+      locationEnvironment: classifiedLocation.environment,
+      winterOuterwear: {
+        active: seasonalBaseline.winterOuterwear.active,
+        jacket: Boolean(seasonalBaseline.winterOuterwear.jacketBlobId),
+        scarf: Boolean(seasonalBaseline.winterOuterwear.scarfBlobId),
+      },
       ...extra,
     };
   };
@@ -745,6 +793,16 @@ export function evaluateCharacterOutfitForScene(params: {
         (prevMatchedOutfit.category === 'formal' && sceneSignals.formalEnded);
 
       if (explicitEnded || !stillMatches.matches) {
+        if (seasonalBaseline.matchedSeasonalOutfitId) {
+          return buildDecision(
+            seasonalBaseline.matchedSeasonalOutfitId,
+            'seasonal',
+            isLegacyUnattributed
+              ? `Cleared legacy stuck "${prevMatchedOutfit.name}" for unrelated scene; using ${seasonalBaseline.effectiveOutfitName}`
+              : `Activity ended or scene shifted out of "${prevMatchedOutfit.name}"; returned to ${seasonalBaseline.effectiveOutfitName}`,
+            aiRejectionMeta
+          );
+        }
         return buildDecision(
           defaultId,
           'contextual',
@@ -795,7 +853,25 @@ export function evaluateCharacterOutfitForScene(params: {
     }
   }
 
-  // 4. Optional school_uniform / casual context match when default isn't overriding
+  // 4. Seasonal outfit selection (derived deterministically from Time Engine fictional date).
+  //    Takes precedence over plain default fallback, while respecting manual overrides and
+  //    scene-required contextual activity outfits evaluated above.
+  if (seasonalBaseline.matchedSeasonalOutfitId) {
+    const matchedSeasonalObj = catalog.outfits.find(
+      (o) => o.id === seasonalBaseline.matchedSeasonalOutfitId
+    );
+    return buildDecision(
+      seasonalBaseline.matchedSeasonalOutfitId,
+      'seasonal',
+      seasonalBaseline.reason,
+      {
+        category: matchedSeasonalObj?.category,
+        ...aiRejectionMeta,
+      }
+    );
+  }
+
+  // 5. Optional school_uniform / casual context match when default isn't overriding
   if (!defaultId && catalog.hasBaseDefault && sceneSignals.isSchoolSetting) {
     // Base default expressions are normally the character's Hogwarts/school uniform; keep default unless an explicit school_uniform outfit exists without base
     return buildDecision(
@@ -821,11 +897,13 @@ export function evaluateCharacterOutfitForScene(params: {
     }
   }
 
-  // 5. Fallback: Default outfit
+  // 6. Guaranteed fallback: Default outfit (never leaves character without an outfit)
   return buildDecision(
     defaultId,
     'default',
-    `Using default appearance (${catalog.defaultDisplayName})`,
+    bookSeasonInfo.season
+      ? `No ${SEASON_LABELS[bookSeasonInfo.season]} outfit configured — using default appearance (${catalog.defaultDisplayName})`
+      : `Using default appearance (${catalog.defaultDisplayName})`,
     aiRejectionMeta
   );
 }
@@ -872,6 +950,9 @@ export function formatCharacterOutfitsForPrompt(
   for (const o of catalog.outfits) {
     const flags: string[] = [OUTFIT_CATEGORY_LABELS[o.category]];
     if (o.isDefault) flags.push('DEFAULT');
+    if (o.raw.seasons && o.raw.seasons.length > 0) {
+      flags.push(`seasons: ${o.raw.seasons.map((s) => SEASON_LABELS[s]).join(', ')}`);
+    }
     if (o.contextTags.length > 0) {
       flags.push(`contexts: ${o.contextTags.join(', ')}`);
     }

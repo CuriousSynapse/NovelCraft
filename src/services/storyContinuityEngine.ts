@@ -1,4 +1,5 @@
 import {
+  BookAuthoritativeLocationState,
   BookRecord,
   BookTimeEngineState,
   CharacterAsset,
@@ -10,6 +11,7 @@ import {
   EventTemporalStatus,
   ImportedStoryRecord,
   MemoryConfidenceStatus,
+  PlannedEventRecord,
   PlayerCharacterProfile,
   StoryEventMemory,
   StoryMemoryState,
@@ -28,6 +30,7 @@ import {
 import { extractStructuredAttributesFromText } from './playerCharacterProfileService';
 import type { ScheduleResolutionResult } from './scheduleEngineService';
 import { deriveWeekdayFromDate, formatDisplayDateFromIso } from './timeEngineService';
+import { buildPlannedEventsPromptSection } from './plannedEventsService';
 
 export interface PlayerIdentityContext {
   protagonistName: string;
@@ -725,10 +728,13 @@ export function buildAuthoritativeTimelinePromptSection(params: {
   timeline: StoryTimelineSnapshot;
   storyMemory?: StoryMemoryState | null;
   timeEngine?: BookTimeEngineState | null;
+  authoritativeLocation?: BookAuthoritativeLocationState | null;
+  activeSceneLocation?: string;
   scheduleContext?: ScheduleResolutionResult | null;
   eventLedger?: EventLedgerEntry[];
+  plannedEvents?: PlannedEventRecord[];
 }): string {
-  const { timeline, storyMemory, timeEngine, scheduleContext } = params;
+  const { timeline, storyMemory, timeEngine, authoritativeLocation, activeSceneLocation, scheduleContext } = params;
   const ledger = params.eventLedger || storyMemory?.eventLedger || [];
   const lines: string[] = [
     '=== AUTHORITATIVE APPLICATION TIME, SCHEDULE & CHRONOLOGY ENGINE (APP-OWNED — NEVER INVENT OR OVERRIDE) ===',
@@ -748,7 +754,12 @@ export function buildAuthoritativeTimelinePromptSection(params: {
   const teTime = timeEngine?.currentTime || timeline.currentTime;
   const tePeriod = timeEngine?.timeOfDay || timeline.currentTimeOfDay;
   const teStatus = timeEngine?.timelineStatus || timeline.timelineStatus || 'confirmed';
-  const teLocation = timeEngine?.currentLocation || storyMemory?.currentLocation;
+  const teLocation =
+    authoritativeLocation?.physicalLocationName ||
+    authoritativeLocation?.locationName ||
+    activeSceneLocation ||
+    timeEngine?.currentLocation ||
+    storyMemory?.currentLocation;
 
   lines.push(
     `- Date: ${teDateDisplay || 'Date not set'}${timeEngine?.currentDate ? ` (${timeEngine.currentDate})` : ''}`
@@ -758,7 +769,15 @@ export function buildAuthoritativeTimelinePromptSection(params: {
   if (tePeriod) lines.push(`- Time of Day: ${tePeriod}`);
   if (timeline.currentYearLabel) lines.push(`- School / Story Year: ${timeline.currentYearLabel}`);
   if (timeline.schoolDayLabel) lines.push(`- Term Day Marker: ${timeline.schoolDayLabel}`);
-  if (teLocation) lines.push(`- Current Location: ${teLocation}`);
+  if (teLocation) {
+    lines.push(
+      `- Current Location: ${teLocation}${
+        authoritativeLocation?.overrideActive
+          ? ' (Authoritative manual correction — treat this as the exact current physical location; do NOT revert to earlier locations from prior turns)'
+          : ''
+      }`
+    );
+  }
   if (timeline.chapterLabel) lines.push(`- Chapter Label (NEVER auto-advances date): ${timeline.chapterLabel}`);
   lines.push(
     `- Timeline Status: ${teStatus}${
@@ -857,6 +876,15 @@ export function buildAuthoritativeTimelinePromptSection(params: {
     }
   } else {
     lines.push('- No timetable lessons configured yet. Do NOT invent weekly timetable classes as established canon.');
+  }
+
+  const plannedEventsBlock = buildPlannedEventsPromptSection({
+    plannedEvents: params.plannedEvents,
+    timeState: timeEngine,
+  });
+  if (plannedEventsBlock) {
+    lines.push('');
+    lines.push(`2B. ${plannedEventsBlock}`);
   }
 
   lines.push('');
