@@ -2,7 +2,7 @@
 An AI-powered interactive storytelling engine that lets you step into your favourite books, interact with characters, and experience stories as your own. Supports original stories and user-created worlds.
 
 >*Of course it's all happening inside your head, Harry. Why should that mean that it's not real?
-> -Albus Dumboldore*
+> -Albus Dumbledore*
 
 ![Start page](assets/start_page.jpg)
 ## Features
