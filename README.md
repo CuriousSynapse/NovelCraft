@@ -39,14 +39,15 @@ Dialogue:
 ![Story play 2](assets/story_play_2.png)
 ### Voice
 NovelCraft uses TTS from fish.audio, you can paste your own API from fish.audio to the box below in AI settings.
-<img src="assets/voice.png" width="367">
+<img src="assets/voice.png" width="600">
 
 And assign voice to each character (paste the voice id):
-![Voice id](voice_id.png)
+
+<img src="assets/voice_id.png" width="600">
 
 ## Interactions/Story Play
 
-![Dialogue](dialogue.png)
+![Dialogue](assets/dialogue.png)
 
 1. You can choose your action
 2. Or type your custom action in the box
@@ -74,8 +75,8 @@ Sit back and advance the story as dialogue and narration advance automatically. 
 ![Diary](assets/diary.png)
 1. Time can be inserted automatically
 2. You can also change the font of the diary by uploading .ttf, .otf, or .woff2 file as shown below
-3. 
-<img src="assets/diary_setting.png" width="305">
+
+<img src="assets/diary_setting.png" width="600">
 
 ## Time and Schedule Engine 
 *this specific feature still needs polishing*
