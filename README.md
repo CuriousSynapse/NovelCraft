@@ -104,3 +104,65 @@ Sign in if you want to keep your books synced and don't want to store the data l
 (This is till in testing phase, don't fully trust it, there is a **export** option where you can back up the data periodically)
 
 <img src="assets/signin.png" width="305">
+
+## Download and Installation
+
+### 1. Download NovelCraft
+
+You can download the source code directly from GitHub:
+
+- **[Download NovelCraft (ZIP)](https://github.com/CuriousSynapse/NovelCraft/archive/refs/heads/main.zip)**
+- Alternatively, open the [repository](https://github.com/CuriousSynapse/NovelCraft), click **Code → Download ZIP**.
+
+Extract the downloaded ZIP file to a folder on your computer.
+
+### 2. Prerequisites
+
+Before running NovelCraft, make sure you have installed:
+
+- [Node.js](https://nodejs.org/) (version 20.19+ or 22.12+).
+- npm (included with Node.js).
+
+### 3. Install Dependencies
+
+Open a terminal in the extracted `NovelCraft` folder (the folder containing `package.json`) and run:
+
+```bash
+npm install
+```
+
+This will install the dependencies required by the project.
+
+### 4. Configure API Keys
+
+NovelCraft requires API keys for AI features.
+
+Create a `.env` file in the project root and add your Gemini API key:
+
+```env
+GEMINI_API_KEY="your_gemini_api_key"
+```
+
+You can obtain a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
+
+Alternatively, you can configure your DeepSeek API key directly in NovelCraft under **AI Settings**.
+
+**Optional integrations:**
+- **Fish Audio:** Enter your API key in NovelCraft's Settings, or configure `FISH_AUDIO_API_KEY` in `.env` for server-side use.
+- **Supabase:** Configure `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in `.env` if you want to use personal accounts and cross-device cloud synchronization.
+
+Keep your `.env` file private. Never publish your API keys or commit them to GitHub.
+
+### 5. Start NovelCraft
+
+Once the dependencies and API keys are configured, run:
+
+```bash
+npm run dev
+```
+
+The application should start at:
+
+**http://localhost:3000**
+
+Open this address in your browser to use NovelCraft.
