@@ -6,7 +6,11 @@ import {
   ExplicitLocationTransitionTarget,
   ImportedStoryRecord,
   LocationDetectionStatus,
+  LocationEvidenceSource,
+  LocationRejectionCategory,
   LocationTransitionDecisionRecord,
+  LocationTransitionStage,
+  MapLocationRecord,
   SceneConfig,
   SceneTransitionReason,
   SceneTransitionUpdate,
@@ -55,6 +59,25 @@ const VALID_REASONS = new Set<SceneTransitionReason>([
   'variant_change',
   'manual_override',
   'scene_continuity',
+]);
+
+const VALID_TRANSITION_STAGES = new Set<LocationTransitionStage>([
+  'location_mention',
+  'travel_intention',
+  'departure_or_movement',
+  'arrival',
+  'established_presence',
+  'memory_or_hypothetical',
+  'same_location',
+  'uncertain',
+]);
+
+const VALID_EVIDENCE_SOURCES = new Set<LocationEvidenceSource>([
+  'narration',
+  'dialogue',
+  'both',
+  'context',
+  'none',
 ]);
 
 export function isGenericLocationPlaceholder(value?: string | null): boolean {
@@ -369,8 +392,38 @@ export function applyManualLocationCorrection(params: {
           timestamp,
         },
     pendingJourney: null,
+    pendingConfirmation: null,
     unmatchedDestination: null,
     lastDecision: decision,
+  };
+}
+
+/**
+ * Dismisses an uncertain location confirmation proposal while keeping the current
+ * authoritative physical location unchanged.
+ */
+export function dismissPendingLocationConfirmation(
+  prevState: BookAuthoritativeLocationState | null | undefined,
+  timestamp = Date.now()
+): BookAuthoritativeLocationState | null {
+  if (!prevState) return null;
+  const dismissedName = prevState.pendingConfirmation?.locationName;
+  return {
+    ...prevState,
+    pendingConfirmation: null,
+    ...(prevState.lastDecision
+      ? {
+          lastDecision: {
+            ...prevState.lastDecision,
+            timestamp,
+            requiresUserConfirmation: false,
+            detectionStatus: 'no_change',
+            decisionReason: dismissedName
+              ? `User kept current location (${prevState.physicalLocationName || prevState.locationName}) and declined uncertain proposal for ${dismissedName}.`
+              : prevState.lastDecision.decisionReason,
+          },
+        }
+      : {}),
   };
 }
 
@@ -530,11 +583,14 @@ export function reconcileAsyncTurnWithAuthoritativeLocation(params: {
     blockedByManualOverride: true,
     locationSource: 'manual_override',
     overrideActive: true,
+    validationRule: 'manual_override_lock',
+    rejectionCategory: 'semantic_non_transition',
     decisionReason: `Preserved manual location selection "${preservedName}" — delayed AI response from an earlier state did not overwrite user override.`,
   };
 
   const preservedAuth: BookAuthoritativeLocationState = {
     ...latestPersistedAuth,
+    pendingConfirmation: null,
     lastDecision: blockedDecision,
   };
 
@@ -733,6 +789,39 @@ export function parseRawSceneUpdate(raw: any): SceneTransitionUpdate | undefined
       ? raw.arrivalSegmentIndex
       : undefined;
 
+  const rawStage =
+    typeof raw.transitionStage === 'string'
+      ? (raw.transitionStage.trim().toLowerCase() as LocationTransitionStage)
+      : undefined;
+  const transitionStage =
+    rawStage && VALID_TRANSITION_STAGES.has(rawStage) ? rawStage : undefined;
+
+  const rawEvidenceSource =
+    typeof raw.evidenceSource === 'string'
+      ? (raw.evidenceSource.trim().toLowerCase() as LocationEvidenceSource)
+      : undefined;
+  const evidenceSource =
+    rawEvidenceSource && VALID_EVIDENCE_SOURCES.has(rawEvidenceSource)
+      ? rawEvidenceSource
+      : undefined;
+
+  const supportingEvidence =
+    typeof raw.supportingEvidence === 'string' && raw.supportingEvidence.trim()
+      ? raw.supportingEvidence.trim().slice(0, 320)
+      : undefined;
+
+  const interpretation =
+    typeof raw.interpretation === 'string' && raw.interpretation.trim()
+      ? raw.interpretation.trim().slice(0, 320)
+      : undefined;
+
+  const rawConfidence =
+    typeof raw.confidence === 'string' ? raw.confidence.trim().toLowerCase() : undefined;
+  const confidence =
+    rawConfidence === 'high' || rawConfidence === 'medium' || rawConfidence === 'low'
+      ? (rawConfidence as 'high' | 'medium' | 'low')
+      : undefined;
+
   if (
     transition === undefined &&
     !location &&
@@ -749,6 +838,11 @@ export function parseRawSceneUpdate(raw: any): SceneTransitionUpdate | undefined
     ...(sceneDescription ? { sceneDescription } : {}),
     ...(reason ? { reason } : {}),
     ...(arrivalSegmentIndex !== undefined ? { arrivalSegmentIndex } : {}),
+    ...(transitionStage ? { transitionStage } : {}),
+    ...(evidenceSource ? { evidenceSource } : {}),
+    ...(supportingEvidence ? { supportingEvidence } : {}),
+    ...(interpretation ? { interpretation } : {}),
+    ...(confidence ? { confidence } : {}),
   };
 }
 
@@ -851,29 +945,135 @@ function resolveLocationCandidate(params: {
   };
 }
 
-const PROSE_RECALL_OR_HYPOTHETICAL_RE =
-  /\b(remember(?:s|ed|ing)?|recalled?|reminisc(?:e|ed|ing)|memory\s+of|flashback|yesterday|last\s+(?:night|week|month|year|time)|earlier\s+that|used\s+to|talked\s+about|spoke\s+of|mentioned|imagined?|dreamed?\s+of|if\s+(?:he|she|they|we|you)\s+(?:ever|were\s+to|had)|wish(?:es|ed)?\s+(?:we|you|they|he|she)\s+could|could\s+have\s+gone|never\s+(?:went|arrived|reached|entered|visited)|didn['’]?t\s+(?:go|leave|enter|arrive|reach))\b/i;
+const CLAUSE_NEGATED_MOVEMENT_RE =
+  /\b(?:never\s+(?:went|arrived|reached|entered|visited|left|returned|walked|stepped)|didn['’]?t\s+(?:go|leave|enter|arrive|reach|return|walk|step)|did\s+not\s+(?:go|leave|enter|arrive|reach|return|walk|step))\b/i;
+
+const CLAUSE_HYPOTHETICAL_FRAME_RE =
+  /\b(?:what\s+if|suppose\s+(?:we|you|they|i)|if\s+(?:he|she|they|we|you|i)\s+(?:ever|were\s+to|had|walked|went|headed|arrived|returned|left|entered|stepped|get|got|end\s+up)|imagined?|imagining|dreamed?\s+of|dreaming\s+of|wish(?:es|ed)?\s+(?:we|you|they|he|she|i)\s+could|could\s+have\s+(?:gone|walked|headed|returned|entered)|would\s+have\s+(?:gone|walked|headed|returned|entered))\b/i;
+
+const CLAUSE_MEMORY_GOVERNING_RE =
+  /\b(?:remember(?:s|ed|ing)?|recalled?|reminisc(?:e|ed|ing)|remind(?:s|ed|ing)?|memory\s+of|flashback|used\s+to|back\s+when|back\s+in\s+(?:first|second|third|fourth|fifth|sixth|seventh|\d+(?:st|nd|rd|th)?\s+year|\d{4})|in\s+(?:my|your|his|her|their)\s+memory)\b/i;
+
+const CLAUSE_PAST_TIME_ANCHOR_RE =
+  /\b(?:yesterday|last\s+(?:night|week|month|year|summer|winter|autumn|spring|time)|earlier\s+that\s+(?:day|morning|afternoon|evening|week)|that\s+(?:day|night|afternoon|evening|summer|winter|autumn|spring)\s+(?:at|in|by)|(?:two|three|four|five|\d+|several|many|a\s+few)\s+(?:years?|months?|weeks?|days?)\s+ago)\b/i;
 
 const PROSE_FUTURE_OR_PLANNED_RE =
-  /\b(?:will|shall|['’]ll|going\s+to|gonna|about\s+to|plan(?:s|ned|ning)?\s+to|intend(?:s|ed|ing)?\s+to|hop(?:e|es|ed|ing)\s+to|want(?:s|ed|ing)?\s+to|need(?:s|ed|ing)?\s+to|promi(?:s|se|sed|sing)\s+to|agree(?:s|d)?\s+to|suggest(?:s|ed|ing)?\s+(?:we|they|going|visiting)|could\s+(?:go|head|walk|visit|meet)|should\s+(?:go|head|walk|visit|meet)|would\s+(?:go|head|walk|visit|meet)|might\s+(?:go|head|walk|visit|meet)|later\s+(?:today|tonight|on|this)|tomorrow|next\s+(?:week|time|day)|before\s+(?:dinner|class|curfew|long))\b/i;
+  /\b(?:will|shall|['’]ll|going\s+to|gonna|about\s+to|plan(?:s|ned|ning)?\s+to|intend(?:s|ed|ing)?\s+to|hop(?:e|es|ed|ing)\s+to|want(?:s|ed|ing)?\s+to|need(?:s|ed|ing)?\s+to|promi(?:s|se|sed|sing)\s+to|agree(?:s|d)?\s+to|suggest(?:s|ed|ing)?\s+(?:we|they|going|visiting)|could\s+(?:go|head|walk|visit|meet|return)|should\s+(?:go|head|walk|visit|meet|return)|would\s+(?:go|head|walk|visit|meet|return)|might\s+(?:go|head|walk|visit|meet|return)|sometime|someday|later\s+(?:today|tonight|on|this)|tomorrow|next\s+(?:week|time|day)|before\s+(?:dinner|class|curfew|long))\b/i;
+
+const PROSE_FUTURE_MODAL_OR_PLAN_STRICT_RE =
+  /\b(?:will|shall|['’]ll|going\s+to|gonna|about\s+to|plan(?:s|ned|ning)?\s+to|intend(?:s|ed|ing)?\s+to|hop(?:e|es|ed|ing)\s+to|want(?:s|ed|ing)?\s+to|need(?:s|ed|ing)?\s+to|promi(?:s|se|sed|sing)\s+to|agree(?:s|d)?\s+to|suggest(?:s|ed|ing)?\s+(?:we|they|going|visiting)|could\s+(?:go|head|walk|visit|meet|return)|should\s+(?:go|head|walk|visit|meet|return)|would\s+(?:go|head|walk|visit|meet|return)|might\s+(?:go|head|walk|visit|meet|return)|sometime|someday|later\s+(?:today|tonight|on|this)|tomorrow|next\s+(?:week|time|day))\b/i;
+
+const DIALOGUE_TRAVEL_INTENTION_RE =
+  /\b(?:come\s+on\s*,?\s*(?:let['’]?s|we\s+(?:should|need\s+to|have\s+to|must))|let['’]?s\s+(?:go|head|walk|get|hurry|run|move|slip|check|make\s+our\s+way)|follow\s+me\s+(?:to|into|down|up|toward|towards)|come\s+with\s+me\s+(?:to|into|toward|towards)|we\s+(?:need|have|ought)\s+to\s+(?:go|head|get)\s+(?:to|into)\b[^.?!;]{0,50}\b(?:now|right\s+now|immediately|before|quickly)|take\s+(?:him|her|them|you|me)\s+(?:to|into))\b([^.?!;]*)/i;
+
+const DIALOGUE_DEPARTURE_OR_IN_TRANSIT_RE =
+  /\b(?:we['’]?re\s+(?:on\s+our\s+way|heading|walking|going|leaving|en\s+route)|i['’]?m\s+(?:on\s+my\s+way|heading|walking|leaving)|leaving\s+(?:the\s+)?[^.?!;]{2,35}\s+(?:for|to|toward|towards)|just\s+left\s+[^.?!;]{2,35}\s+(?:and\s+)?(?:heading|going|walking)\s+(?:to|toward|towards)|almost\s+(?:at|to)\s+the|nearly\s+(?:at|to)\s+the)\b([^.?!;]*)/i;
+
+const DIALOGUE_ARRIVAL_OR_PRESENCE_RE =
+  /\b(?:we['’]?re\s+(?:finally\s+|already\s+|back\s+|right\s+)?here|we\s+are\s+(?:finally\s+|already\s+|back\s+|right\s+)?here|here\s+we\s+are|we\s+(?:finally\s+)?made\s+it(?:\s+(?:to|into|inside|in|back))?|we['’]?ve\s+(?:finally\s+)?(?:arrived|reached|made\s+it|got(?:ten)?\s+(?:here|to|into|inside))|we\s+(?:just\s+)?(?:arrived|got\s+(?:here|to|into|inside)|reached|stepped\s+inside|walked\s+in(?:to)?)|welcome\s+(?:to|back\s+to|inside)|good\s*,?\s*(?:we['’]?re|you['’]?re|they['’]?re)\s+(?:here|inside|in\s+the|at\s+the)|thank\s+(?:goodness|merlin|god|heavens)\s+(?:we['’]?re|we\s+made\s+it|you['’]?re)\s*(?:here|inside|in|at)?|now\s+that\s+(?:we['’]?re|you['’]?re|i['’]?m)\s+(?:here|in|inside|at)|at\s+last\s*,?\s*(?:the\s+)?[a-z]|finally\s+(?:at|in|inside)\s+(?:the\s+)?[a-z]|(?:sit|lie|lay)\s+(?:down\s+)?(?:on\s+(?:this|the)\s+(?:bed|cot|chair|bench)|right\s+here)|step\s+inside|come\s+(?:on\s+)?(?:in|inside))\b([^.?!;]*)/i;
+
+const DIALOGUE_WAITING_OR_PRESENT_CUE_RE =
+  /\b(?:is\s+waiting(?:\s+for\s+(?:us|you|him|her|them))?|is\s+right\s+(?:there|here|over\s+there)|is\s+empty\s+(?:tonight|today|right\s+now)|looks?\s+(?:quiet|empty|crowded|different|warm|cold)\s+(?:tonight|today|in\s+here|out\s+here)|smells?\s+like\s+[^.?!;]{2,35}\s+in\s+here|inside\s+the\s+[a-z])\b/i;
 
 const PROSE_SAME_ROOM_FURNITURE_RE =
-  /^(?:the\s+)?(?:window|door|doorway|hearth|fireplace|table|long\s+table|desk|chair|armchair|seat|bench|corner|wall|bookshelf|shelf|shelves|bed|curtain|curtains|counter|podium|platform|lectern|front|back|other\s+side|far\s+side|end\s+of\s+the\s+(?:room|hall|table|bench)|middle\s+of\s+the\s+(?:room|floor|hall))$/i;
+  /^(?:the\s+)?(?:window|window\s+table|door|doorway|hearth|fireplace|table|long\s+table|desk|chair|armchair|seat|bench|corner|wall|bookshelf|shelf|shelves|bed|curtain|curtains|counter|podium|platform|lectern|front|back|other\s+side|far\s+side|end\s+of\s+the\s+(?:room|hall|table|bench)|middle\s+of\s+the\s+(?:room|floor|hall))$/i;
 
 const PROSE_OUTDOOR_OR_NAMED_PLACE_RE =
-  /\b(lake|lakeside|black\s+lake|shore|courtyard|grounds|garden|gardens|greenhouse|forest|forbidden\s+forest|library|great\s+hall\s+corridor|great\s+hall|hall|corridor|common\s+room|dormitory|dorm|kitchen|kitchens|tower|astronomy\s+tower|owlery|hospital\s+wing|classroom|dungeon|dungeons|quidditch\s+pitch|pitch|station|platform\s+9(?:¾|\s*3\/4)?|platform|hogsmeade|diagon\s+alley|office|chamber|staircase|stairs|boathouse|bridge|pavilion|gazebo|meadow|clearing|beach|river|cafe|street|alley|shop|tavern|inn|pub|castle\s+gates|entrance\s+hall|rooftop)\b/i;
+  /\b(black\s+lake(?:\s+shore)?|lake\s+shore|lakeshore|lakeside|shoreline|lake|shore|shingle|waterfront|waterside|water['’]?s\s+edge|banks?|courtyards?|grounds|gardens?|greenhouses?|forbidden\s+forest|forest|library|great\s+hall\s+corridors?|great\s+hall|hall|corridors?|passages?|passageways?|hallways?|common\s+room|dormitory|dorm|kitchens?|astronomy\s+tower|towers?|owlery|hospital\s+wing|infirmary|classrooms?|dungeons?|quidditch\s+pitch|pitch|station|platform\s+9(?:¾|\s*3\/4)?|platform|hogsmeade|diagon\s+alley|office|chamber|staircases?|stairs|boathouse|bridge|pavilion|gazebo|meadow|clearing|beach|river|cafe|street|alley|shop|tavern|inn|pub|castle\s+gates|entrance\s+hall|rooftop)\b/i;
 
 const PROSE_PLAYER_INVOLVEMENT_RE =
-  /\b(?:you|your|yourself|yourselves|we|us|our|ourselves|i|me|my|myself|both\s+of\s+you|together)\b/i;
+  /\b(?:you|your|yourself|yourselves|we|us|our|ourselves|i|me|my|myself|both\s+of\s+you|together|they|them|their)\b/i;
 
 const PROSE_JOURNEY_START_ONLY_RE =
-  /\b(?:set(?:s|ting)?\s+off\s+(?:for|toward|towards)|depart(?:s|ed|ing)?\s+(?:for|toward|towards)|begin(?:s|ning)?\s+(?:travel(?:l)?ing|walking|heading|making\s+(?:your|our|their|his|her)\s+way|the\s+(?:walk|journey|trip))\s+(?:to|toward|towards|for)|began\s+(?:travel(?:l)?ing|walking|heading|making\s+(?:your|our|their|his|her)\s+way|the\s+(?:walk|journey|trip))\s+(?:to|toward|towards|for)|start(?:s|ed|ing)?\s+(?:off\s+)?(?:travel(?:l)?ing|walking|heading|toward|towards|for)|head(?:s|ed|ing)?\s+(?:out\s+|down\s+|up\s+)?(?:toward|towards|for)|walk(?:s|ed|ing)?\s+(?:down|along|through)?\s*(?:[^.?!;]{0,30})?\b(?:toward|towards)\b|mak(?:e|es|ing|made)\s+(?:your|our|their|his|her)\s+way\s+(?:toward|towards)|on\s+(?:your|our|the)\s+way\s+(?:to|toward|towards)|en\s+route\s+(?:to|for)|leav(?:e|es|ing)|left)\b([^.?!;]*)/i;
+  /\b(?:set(?:s|ting)?\s+off\s+(?:for|toward|towards)|depart(?:s|ed|ing)?\s+(?:for|toward|towards|from)|begin(?:s|ning)?\s+(?:travel(?:l)?ing|walking|heading|making\s+(?:your|our|their|his|her)\s+way|the\s+(?:walk|journey|trip))\s+(?:to|toward|towards|for)|began\s+(?:travel(?:l)?ing|walking|heading|making\s+(?:your|our|their|his|her)\s+way|the\s+(?:walk|journey|trip))\s+(?:to|toward|towards|for)|start(?:s|ed|ing)?\s+(?:off\s+)?(?:travel(?:l)?ing|walking|heading|toward|towards|for)|head(?:s|ed|ing)?\s+(?:out\s+|down\s+|up\s+|back\s+)?(?:toward|towards|for)|walk(?:s|ed|ing)?\s+(?:down|up|along|through|out|back)?\s*(?:[^.?!;]{0,30})?\b(?:toward|towards)\b|mak(?:e|es|ing|made)\s+(?:your|our|their|his|her)\s+way\s+(?:back\s+)?(?:toward|towards)|on\s+(?:your|our|their|the)\s+way\s+(?:back\s+)?(?:to|toward|towards)|en\s+route\s+(?:to|for)|leav(?:e|es|ing)|left)\b([^.?!;]*)/i;
 
 const PROSE_CONFIRMED_ARRIVAL_VERB_RE =
-  /\b(?:leads?\s+(?:you|him|her|them|us)|led\s+(?:you|him|her|them|us)|guides?\s+(?:you|him|her|them|us)|guided\s+(?:you|him|her|them|us)|escorts?\s+(?:you|him|her|them|us)|escorted\s+(?:you|him|her|them|us)|brings?\s+(?:you|them|him|her|us)\s+(?:out\s+)?(?:to|into|onto|beside)|brought\s+(?:you|them|him|her|us)\s+(?:out\s+)?(?:to|into|onto|beside)|enters?|entered|steps?\s+(?:out(?:\s+of\s+[^,.]+)?\s+(?:into|onto|to)|into|onto|inside|through[^.?!;]{0,40}into)|stepped\s+(?:out(?:\s+of\s+[^,.]+)?\s+(?:into|onto|to)|into|onto|inside|through[^.?!;]{0,40}into)|walks?\s+(?:out(?:\s+of\s+[^,.]+)?\s+(?:to|into|onto|beside)|into|onto|inside|through[^.?!;]{0,40}into|up\s+to|down\s+to|across\s+to|over\s+to|to\s+the\s+)|walked\s+(?:out(?:\s+of\s+[^,.]+)?\s+(?:to|into|onto|beside)|into|onto|inside|through[^.?!;]{0,40}into|up\s+to|down\s+to|across\s+to|over\s+to|to\s+the\s+)|slips?\s+(?:through[^.?!;]{0,40})?(?:into|onto|inside)|slipped\s+(?:through[^.?!;]{0,40})?(?:into|onto|inside)|hurr(?:y|ies|ied)\s+(?:up\s+|down\s+|out\s+)?(?:into|onto|to)|rush(?:es|ed)?\s+(?:up\s+|down\s+|out\s+)?(?:into|onto|to)|climbs?\s+(?:up\s+|down\s+)?(?:[^.?!;]{0,35}\s+)?(?:into|onto|to)|climbed\s+(?:up\s+|down\s+)?(?:[^.?!;]{0,35}\s+)?(?:into|onto|to)|arrives?\s+(?:at|in|by|beside|inside)|arrived\s+(?:at|in|by|beside|inside)|reaches?|reached|emerges?\s+(?:into|onto|by|beside|at)|emerged\s+(?:into|onto|by|beside|at)|crosses?\s+(?:into|onto|the\s+threshold\s+(?:of|into))|crossed\s+(?:into|onto|the\s+threshold\s+(?:of|into))|pushes?\s+open[^,.]{0,35}(?:into|to|revealing)|pushed\s+open[^,.]{0,35}(?:into|to|revealing)|returns?\s+(?:to|into)|returned\s+(?:to|into)|makes?\s+(?:your|our|their|his|her)\s+way\s+(?:out\s+)?(?:into|to)\b|made\s+(?:your|our|their|his|her)\s+way\s+(?:out\s+)?(?:into|to)\b|find(?:s|ing)?\s+(?:yourself|yourselves|ourselves|themselves)\s+(?:at|in|inside|by|beside|outside\s+(?:by|near)))\b([^.?!;]*)/i;
+  /\b(?:leads?\s+(?:you|him|her|them|us|[A-Z][a-z]+)|led\s+(?:you|him|her|them|us|[A-Z][a-z]+)|guides?\s+(?:you|him|her|them|us|[A-Z][a-z]+)|guided\s+(?:you|him|her|them|us|[A-Z][a-z]+)|escorts?\s+(?:you|him|her|them|us|[A-Z][a-z]+)|escorted\s+(?:you|him|her|them|us|[A-Z][a-z]+)|brings?\s+(?:you|them|him|her|us|[A-Z][a-z]+)\s+(?:back\s+|out\s+|down\s+|up\s+)?(?:to|into|onto|beside)|brought\s+(?:you|them|him|her|us|[A-Z][a-z]+)\s+(?:back\s+|out\s+|down\s+|up\s+)?(?:to|into|onto|beside)|enters?|entered|steps?\s+(?:out(?:\s+of\s+[^,.]+)?\s+(?:into|onto|to)|down(?:\s+from\s+[^,.]+)?\s+(?:into|onto|to)|back\s+(?:into|onto|to|inside)|(?:back\s+)?into|onto|inside|through[^.?!;]{0,45}(?:and\s+)?(?:out\s+)?(?:into|onto|to))|stepped\s+(?:out(?:\s+of\s+[^,.]+)?\s+(?:into|onto|to)|down(?:\s+from\s+[^,.]+)?\s+(?:into|onto|to)|back\s+(?:into|onto|to|inside)|(?:back\s+)?into|onto|inside|through[^.?!;]{0,45}(?:and\s+)?(?:out\s+)?(?:into|onto|to))|walks?\s+(?:out(?:\s+of\s+[^,.]+)?\s+(?:and\s+(?:down|up|back)\s+)?(?:to|into|onto|beside)|(?:down|up|out|back)\s+from\s+[^,.]{2,45}\s+(?:to|into|onto)|from\s+[^,.]{2,45}\s+(?:to|into|onto)|back\s+(?:(?:down|up|out)\s+)?(?:to|into|onto|inside)|(?:back\s+)?into|onto|inside|through[^.?!;]{0,45}(?:and\s+)?(?:out\s+)?(?:into|onto|to)|through(?=\s+(?:a|the)\s+(?:[^.?!;]{0,25})?(?:passage|passageway|corridors?|hallways?)(?!\s+(?:toward|towards|to\s+the|and\s+out)\b))|(?:up|down|across|over|out)\s+(?:to|into|onto)|to\s+the\s+)|walked\s+(?:out(?:\s+of\s+[^,.]+)?\s+(?:and\s+(?:down|up|back)\s+)?(?:to|into|onto|beside)|(?:down|up|out|back)\s+from\s+[^,.]{2,45}\s+(?:to|into|onto)|from\s+[^,.]{2,45}\s+(?:to|into|onto)|back\s+(?:(?:down|up|out)\s+)?(?:to|into|onto|inside)|(?:back\s+)?into|onto|inside|through[^.?!;]{0,45}(?:and\s+)?(?:out\s+)?(?:into|onto|to)|through(?=\s+(?:a|the)\s+(?:[^.?!;]{0,25})?(?:passage|passageway|corridors?|hallways?)(?!\s+(?:toward|towards|to\s+the|and\s+out)\b))|(?:up|down|across|over|out)\s+(?:to|into|onto)|to\s+the\s+)|com(?:e|es)\s+(?:(?:down|up|out|back)\s+(?:from\s+[^,.]{2,45}\s+)?(?:through[^.?!;]{0,45}(?:and\s+)?)?(?:out\s+)?(?:into|onto|to\s+the\b|to\s+[A-Z]|by\s+the\b|beside\s+the\b)|out(?:\s+of\s+[^,.]+)?\s+(?:into|onto|to)|(?:back\s+)?into|onto|inside|through[^.?!;]{0,45}(?:and\s+)?(?:out\s+)?(?:into|onto|to))|came\s+(?:(?:down|up|out|back)\s+(?:from\s+[^,.]{2,45}\s+)?(?:through[^.?!;]{0,45}(?:and\s+)?)?(?:out\s+)?(?:into|onto|to\s+the\b|to\s+[A-Z]|by\s+the\b|beside\s+the\b)|out(?:\s+of\s+[^,.]+)?\s+(?:into|onto|to)|(?:back\s+)?into|onto|inside|through[^.?!;]{0,45}(?:and\s+)?(?:out\s+)?(?:into|onto|to))|(?:go|goes|went)\s+(?:(?:down|up|out|back)\s+(?:from\s+[^,.]{2,45}\s+)?(?:through[^.?!;]{0,45}(?:and\s+)?)?(?:out\s+)?(?:into|onto|to\s+the\b|to\s+[A-Z])|out(?:\s+of\s+[^,.]+)?\s+(?:into|onto|to)|(?:back\s+)?into|onto|inside)|follow(?:s|ed)?\s+(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?|him|her|them)\s+(?:out(?:\s+of\s+[^,.]+)?\s+)?(?:(?:down|up|out|back)\s+)?(?:through[^.?!;]{0,45}(?:and\s+)?(?:out\s+)?(?:into|onto|to)|into|onto|to\s+the\b|to\s+[A-Z]|through(?=\s+(?:a|the)\s+(?:[^.?!;]{0,25})?(?:passage|passageway|corridors?|hallways?)(?!\s+(?:toward|towards|and\s+out)\b)))|head(?:s|ed)?\s+(?:back\s+(?:(?:down|up|out)\s+)?|(?:down|up|out)\s+)(?:from\s+[^,.]{2,45}\s+)?(?:into|onto|to\s+the\b|to\s+[A-Z])|slips?\s+(?:back\s+)?(?:through[^.?!;]{0,40}|behind[^.?!;]{0,40})?(?:into|onto|inside)|slipped\s+(?:back\s+)?(?:through[^.?!;]{0,40}|behind[^.?!;]{0,40})?(?:into|onto|inside)|hurr(?:y|ies|ied)\s+(?:back\s+|up\s+|down\s+|out\s+)?(?:into|onto|to)|rush(?:es|ed)?\s+(?:back\s+|up\s+|down\s+|out\s+)?(?:into|onto|to)|climbs?\s+(?:back\s+|up\s+|down\s+)?(?:[^.?!;]{0,35}\s+)?(?:into|onto|to)|climbed\s+(?:back\s+|up\s+|down\s+)?(?:[^.?!;]{0,35}\s+)?(?:into|onto|to)|descend(?:s|ed)?\s+(?:[^.?!;]{0,35}\s+)?(?:into|onto|to)|ascend(?:s|ed)?\s+(?:[^.?!;]{0,35}\s+)?(?:into|onto|to)|arrives?\s+(?:at|in|by|beside|inside)|arrived\s+(?:at|in|by|beside|inside)|(?:reaches?|reached)(?=\s+(?:the\s+|a\s+|an\s+)?(?!(?:out|over|across|down|up|for|a\s+hand|his|her|their|your|my)\b))|emerges?\s+(?:into|onto|by|beside|at)|emerged\s+(?:into|onto|by|beside|at)|crosses?\s+(?:into|onto|the\s+threshold\s+(?:of|into))|crossed\s+(?:into|onto|the\s+threshold\s+(?:of|into))|pushes?\s+open[^,.]{0,35}(?:into|to|revealing)|pushed\s+open[^,.]{0,35}(?:into|to|revealing)|returns?\s+(?:to|into)|returned\s+(?:to|into)|makes?\s+(?:your|our|their|his|her)\s+way\s+(?:back\s+)?(?:out\s+|down\s+|up\s+)?(?:into|onto|to)\b|made\s+(?:your|our|their|his|her)\s+way\s+(?:back\s+)?(?:out\s+|down\s+|up\s+)?(?:into|onto|to)\b|find(?:s|ing)?\s+(?:yourself|yourselves|ourselves|themselves)\s+(?:back\s+)?(?:at|in|inside|by|beside|outside\s+(?:by|near)))\b([^.?!;]*)/i;
 
 const PROSE_GENERIC_ARRIVAL_WITHOUT_NAME_RE =
-  /\b(?:you|we|both\s+of\s+you)\b[^.?!;]{0,35}\b(?:finally\s+)?(?:arrive(?:s|d)?|step(?:s|ped)?\s+inside|enter(?:s|ed)?|reach(?:es|ed)?\s+(?:the\s+)?(?:doors?|entrance|archway|threshold)|push(?:es|ed)?\s+open\s+the\s+doors?)\b/i;
+  /\b(?:you|we|they|i|both\s+of\s+you|[A-Z][a-z]+|she|he)\b[^.?!;]{0,40}\b(?:finally\s+)?(?:arrive(?:s|d)?|step(?:s|ped)?\s+(?:back\s+)?inside|enter(?:s|ed)?|walk(?:s|ed)?\s+(?:back\s+)?inside|slip(?:s|ped)?\s+(?:back\s+)?(?:inside|behind\s+the\s+[^,.]{2,30})|reach(?:es|ed)?\s+(?:the\s+)?(?:doors?|entrance|archway|threshold)|push(?:es|ed)?\s+open\s+the\s+(?:double\s+)?doors?)\b/i;
+
+const PROSE_PLAYER_ORIGIN_DEPARTURE_RE =
+  /\b(?:leav(?:e|es|ing)\s+(?:the\s+)?(?:[a-zA-Z'’-]+\s+){0,3}(?:room|library|hall|common\s+room|dormitory|dorm|office|classroom|courtyard|corridor|passage|table|desk|chamber|tower|infirmary|hospital\s+wing|dungeons?|grounds|shore|lake|forest|greenhouse|kitchens?)|left\s+(?:the\s+)?(?:[a-zA-Z'’-]+\s+){0,3}(?:room|library|hall|common\s+room|dormitory|dorm|office|classroom|courtyard|corridor|passage|table|desk|chamber|tower|infirmary|hospital\s+wing|dungeons?|grounds|shore|lake|forest|greenhouse|kitchens?)|(?:walks?|walked|steps?|stepped|comes?|came|goes?|went|slips?|slipped|hurr(?:y|ies|ied)|rush(?:es|ed)?|heads?|headed)\s+(?:out\s+of|out\s+onto|out\s+into|back\s+(?:to|into|down|up)|down\s+(?:from|through|to)|up\s+(?:from|through|to)|away\s+from)\b|mak(?:e|es)\s+(?:your|our|their|his|her)\s+way\s+(?:back|out|down|up)\b|made\s+(?:your|our|their|his|her)\s+way\s+(?:back|out|down|up)\b|return(?:s|ed)?\s+(?:to|into)\b|exits?\s+the\b|exited\s+the\b|depart(?:s|ed)?\s+(?:the|from)\b)\b/i;
+
+const PROSE_CROSS_LOCATION_ARRIVAL_CUE_RE =
+  /\b(?:out\s+(?:onto|into)\s+(?:the|a)\b|down\s+(?:from\s+[^,.]{2,40}\s+)?(?:through\s+[^,.]{2,45}\s+(?:and\s+)?)?(?:out\s+)?(?:onto|into|to)\s+(?:the|a|[A-Z])|up\s+(?:from\s+[^,.]{2,40}\s+)?(?:through\s+[^,.]{2,45}\s+(?:and\s+)?)?(?:out\s+)?(?:onto|into|to)\s+(?:the|a|[A-Z])|through\s+(?:the|a)\s+[^,.]{2,40}\s+(?:and\s+)?(?:out\s+)?(?:onto|into|to)\b|behind\s+(?:the|a)\s+[^,.]{2,35}\s+into\b|out\s+of\s+(?:the|a)\s+[^,.]{2,35}\s+(?:and\s+)?(?:into|onto|to|down\s+to|back\s+to)\b|back\s+(?:into|onto|to)\s+(?:the|a|[A-Z])|emerg(?:e|es|ed)\s+(?:onto|into|at|by|beside)\b|return(?:s|ed)?\s+(?:to|into)\s+(?:the|a|[A-Z])|arriv(?:e|es|ed)(?:\s+(?:at|in|by|beside|inside)\b|\s+and\s+(?:find|finds|found|see|sees|saw|spot|spots|spotted)\b)|step(?:s|ped)?\s+(?:back\s+|out\s+)?(?:onto|into)\s+(?:the|a)\s+(?!window\b|door\b|table\b|desk\b|chair\b|bench\b|hearth\b|fireplace\b|wall\b|corner\b|shelf\b|shelves\b|bed\b|curtain\b)|slip(?:s|ped)?\s+(?:back\s+)?(?:behind\s+[^,.]{2,35}\s+)?into\s+(?:the|a)\b)\b/i;
+
+export type ClauseTemporalStatus =
+  | 'present'
+  | 'past_memory'
+  | 'hypothetical'
+  | 'future_planned';
+
+const ACTIVE_MOVEMENT_PREFIX_RE =
+  /\b(?:you|i|we|they|[A-Z][a-zA-Z'’-]+)\s+(?:(?:turn(?:s|ed)?\s+away\s+and|stand(?:s)?\s+up\s+and|stood\s+up\s+and|quietly|quickly|slowly|then|finally)\s+)*(?:leav(?:e|es)|left|walk(?:s|ed)?|step(?:s|ped)?|enter(?:s|ed)?|return(?:s|ed)?|arriv(?:e|es|ed)|com(?:e|es)|came|go(?:es)?|went|head(?:s|ed)?|mak(?:e|es)\s+(?:your|our|their|his|her)\s+way|made\s+(?:your|our|their|his|her)\s+way|slip(?:s|ped)?|climb(?:s|ed)?|descend(?:s|ed)?|ascend(?:s|ed)?|follow(?:s|ed)?|hurr(?:y|ies|ied)|rush(?:es|ed)?|emerg(?:e|es|ed)|cross(?:es|ed)?)\b/i;
+
+const SUBORDINATE_PAST_MODIFIER_RE =
+  /\b(?:where|after\s+what|quieter\s+than|darker\s+than|warmer\s+than|colder\s+than|better\s+than|worse\s+than|just\s+as|from\s+(?:yesterday|last\s+night|earlier\s+that)|that\s+used\s+to|which\s+used\s+to)\b/i;
+
+/**
+ * Classifies WHEN the action in an individual clause takes place:
+ * - 'hypothetical': conditional, counterfactual, imagined, or dreamed movement
+ * - 'past_memory': flashback, recall-governed movement, negated past movement, or past-anchored movement
+ * - 'future_planned': future tense, intention modal, or planned future visit
+ * - 'present': active present-time narrative/movement (even if a trailing relative modifier references the past)
+ */
+export function classifyClauseTemporality(clause: string): ClauseTemporalStatus {
+  const trimmed = (clause || '').trim();
+  if (!trimmed) return 'present';
+
+  if (CLAUSE_HYPOTHETICAL_FRAME_RE.test(trimmed)) {
+    return 'hypothetical';
+  }
+
+  if (CLAUSE_NEGATED_MOVEMENT_RE.test(trimmed)) {
+    return 'past_memory';
+  }
+
+  const memoryGovMatch = trimmed.match(CLAUSE_MEMORY_GOVERNING_RE);
+  const pastAnchorMatch = trimmed.match(CLAUSE_PAST_TIME_ANCHOR_RE);
+
+  if (memoryGovMatch || pastAnchorMatch) {
+    const activeMoveMatch = trimmed.match(ACTIVE_MOVEMENT_PREFIX_RE);
+    const subPastMatch = trimmed.match(SUBORDINATE_PAST_MODIFIER_RE);
+    const earliestPastIdx = Math.min(
+      memoryGovMatch?.index ?? Number.POSITIVE_INFINITY,
+      pastAnchorMatch?.index ?? Number.POSITIVE_INFINITY
+    );
+
+    // If an active movement predicate starts BEFORE a subordinate/relative past modifier
+    // (e.g. "You return to the Slytherin Common Room after what happened last year",
+    // "You stepped back into the common room where the fire still burned from earlier that evening"),
+    // the movement itself is occurring in the current narrative moment, not inside a memory!
+    if (
+      activeMoveMatch &&
+      typeof activeMoveMatch.index === 'number' &&
+      subPastMatch &&
+      typeof subPastMatch.index === 'number' &&
+      activeMoveMatch.index < subPastMatch.index &&
+      subPastMatch.index <= earliestPastIdx
+    ) {
+      return 'present';
+    }
+
+    return 'past_memory';
+  }
+
+  if (PROSE_FUTURE_OR_PLANNED_RE.test(trimmed)) {
+    // Do NOT misclassify a completed present-time arrival with a time-of-day boundary
+    // like "You slip back into the Slytherin Common Room before curfew" as future_planned
+    // when no future/modal verb is present.
+    if (
+      !PROSE_FUTURE_MODAL_OR_PLAN_STRICT_RE.test(trimmed) &&
+      PROSE_CONFIRMED_ARRIVAL_VERB_RE.test(trimmed)
+    ) {
+      return 'present';
+    }
+    return 'future_planned';
+  }
+
+  return 'present';
+}
 
 function stripQuotedText(text: string): string {
   return (text || '').replace(/["“][^"”\n]{1,600}["”]/g, ' ');
@@ -884,62 +1084,366 @@ function extractQuotedText(text: string): string {
   return matches ? matches.join(' ') : '';
 }
 
-function splitProseActiveClauses(text: string): string[] {
-  const unquoted = stripQuotedText(text || '');
-  const sentences = unquoted
+function splitIntoClauses(text: string): string[] {
+  if (!text || !text.trim()) return [];
+  const sentences = text
     .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.trim())
     .filter(Boolean);
-  const active: string[] = [];
+  const out: string[] = [];
   for (const sent of sentences) {
-    const clauses = sent
-      .split(/\s*;\s*|\s*,\s+(?=(?:while|whereas|though|although|but|yet|and\s+then|until|unless)\b)/i)
-      .map((c) => c.trim())
-      .filter(Boolean);
-    for (const c of clauses) {
-      if (PROSE_RECALL_OR_HYPOTHETICAL_RE.test(c) || PROSE_FUTURE_OR_PLANNED_RE.test(c)) {
-        continue;
+    // Split leading participial memory/recall modifiers so they never poison a main present-time clause
+    // e.g. "Still remembering yesterday's argument, you leave the Great Hall and walk back..."
+    const leadExpanded: string[] = [];
+    const leadingRecallMatch = sent.match(
+      /^((?:still\s+)?(?:remembering|recalling|reminiscing|reminded\s+of|thinking\s+(?:back\s+)?(?:to|of|about))[^,]{1,80}),\s+(.+)$/i
+    );
+    if (leadingRecallMatch) {
+      leadExpanded.push(leadingRecallMatch[1].trim(), leadingRecallMatch[2].trim());
+    } else {
+      leadExpanded.push(sent);
+    }
+
+    for (const part of leadExpanded) {
+      const clauses = part
+        .split(
+          /\s*;\s*|\s+[—–]\s+|\s*,\s+(?=(?:while|whereas|though|although|but|yet|and\s+then|until|unless|remembering|recalling|reminiscing|imagining|wondering|thinking\s+(?:back|of|about))\b)|\s+(?=(?:while|whereas)\b)/i
+        )
+        .map((c) => c.trim())
+        .filter(Boolean);
+      for (const c of clauses) {
+        out.push(c);
       }
-      active.push(c);
     }
   }
-  return active;
+  return out;
+}
+
+function splitProseActiveClauses(text: string): string[] {
+  const unquoted = stripQuotedText(text || '');
+  return splitIntoClauses(unquoted).filter(
+    (c) => classifyClauseTemporality(c) === 'present'
+  );
 }
 
 function escapeRegExp(val: string): string {
   return val.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function isPlayerInvolvedInMovementClause(clause: string, protagonistName?: string): boolean {
-  if (!clause) return false;
-  if (PROSE_PLAYER_INVOLVEMENT_RE.test(clause)) {
-    // Guard against NPC walking into the room "beside you" / "toward you" / "near you"
-    // e.g. "Pansy walks into the common room and sits beside you."
-    const npcEnteringRoomNearPlayerRe =
-      /^(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?|He|She|They|A\s+student|The\s+professor|Someone)\s+(?:walks?|walked|steps?|stepped|enters?|entered|comes?|came|bursts?|burst|hurr(?:y|ies|ied)|rushes?|rushed|sweeps?|swept|leaves?|left|storms?|stormed|exits?|exited)\s+(?:in(?:to)?|out(?:\s+of)?|through|from)\b/i;
-    const leadsOrPullsPlayerRe =
-      /\b(?:leads?|led|guides?|guided|pulls?|pulled|drags?|dragged|escorts?|escorted|brings?|brought|takes?|took)\s+(?:you|us|me)\b/i;
-    const playerFollowsRe = /\b(?:you|we|i)\s+(?:follow(?:s|ed)?|step(?:s|ped)?|walk(?:s|ed)?|enter(?:s|ed)?|arrive(?:s|d)?|reach(?:es|ed)?|hurr(?:y|ies|ied)|rush(?:es|ed)?|slip(?:s|ped)?|climb(?:s|ed)?|emerge(?:s|d)?|cross(?:es|ed)?|head(?:s|ed)?|set(?:s)?\s+off|leave|left|depart(?:s|ed)?|return(?:s|ed)?|make|made|find)\b/i;
-    const togetherRe = /\b(?:together\s+(?:you|we)|(?:you|we)\s+both|(?:you|we)\s+and\s+[A-Z]|[A-Z][a-z]+\s+and\s+(?:you|I|we))\b/i;
+function truncateExcerpt(text: string, maxLen = 180): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trim()}…`;
+}
 
-    if (leadsOrPullsPlayerRe.test(clause) || playerFollowsRe.test(clause) || togetherRe.test(clause)) {
+const GENERIC_PROTAGONIST_LABELS = new Set([
+  'player',
+  'protagonist',
+  'you',
+  'mc',
+  'main character',
+  'narrator',
+  'narration',
+]);
+
+interface ProtagonistNameTokens {
+  allNames: string[];
+  firstNames: string[];
+}
+
+function resolveProtagonistIdentifiers(
+  protagonistName?: string,
+  activeBook?: BookRecord | null,
+  extraAliases?: string[]
+): ProtagonistNameTokens {
+  const fullSet = new Set<string>();
+  const firstSet = new Set<string>();
+
+  const addName = (raw?: string | null) => {
+    if (!raw || typeof raw !== 'string') return;
+    const clean = raw.trim();
+    if (clean.length < 2) return;
+    if (GENERIC_PROTAGONIST_LABELS.has(clean.toLowerCase())) return;
+    fullSet.add(clean);
+    const first = clean.split(/\s+/)[0];
+    if (first && first.length >= 2 && !GENERIC_PROTAGONIST_LABELS.has(first.toLowerCase())) {
+      firstSet.add(first);
+    }
+  };
+
+  addName(protagonistName);
+  for (const a of extraAliases || []) addName(a);
+  addName(activeBook?.playerCharacterProfile?.name);
+
+  const canonChars = (activeBook as any)?.bookCanon?.characters;
+  if (Array.isArray(canonChars)) {
+    for (const c of canonChars) {
+      const roleLower = typeof c?.role === 'string' ? c.role.toLowerCase() : '';
+      if (
+        c?.isPlayerCharacter === true ||
+        roleLower === 'protagonist' ||
+        roleLower === 'player' ||
+        roleLower === 'player character' ||
+        roleLower === 'mc'
+      ) {
+        addName(c.name);
+        if (Array.isArray(c.aliases)) {
+          for (const al of c.aliases) addName(al);
+        }
+      }
+    }
+  }
+
+  return {
+    allNames: Array.from(fullSet),
+    firstNames: Array.from(firstSet),
+  };
+}
+
+function buildProtagonistNamePattern(tokens: ProtagonistNameTokens): string | null {
+  const parts = Array.from(new Set([...tokens.allNames, ...tokens.firstNames]))
+    .filter((t) => t.length >= 2)
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp);
+  return parts.length > 0 ? `(?:${parts.join('|')})` : null;
+}
+
+const NON_MOVEMENT_LEFT_OR_LEAVES_RE =
+  /\b(?:(?:to|on|at|from)\s+(?:the|his|her|their|your|my|our)\s+left|left\s+(?:hand|side|arm|shoulder|cheek|eye|ear|foot|pocket|corner|edge|over|unsaid|unspoken|unanswered|alone)|(?:nothing|little|none|few|no\s+one|nobody|anything|something|hours?|minutes?|time|energy|choice|option|space|pages?|ink|tea|food|what['’]?s|that['’]?s)\s+(?:was\s+|were\s+|is\s+|are\s+)?left|(?:eyes|gaze|attention|thoughts?|mind|focus)\s+(?:never\s+)?left|(?:autumn|dry|dead|fallen|falling|green|gold|golden|brown|wet|damp|crisp|rustling|drifting|blowing|scattered|tree|oak|willow|beech)\s+leaves|leaves\s+(?:drift(?:s|ed|ing)?|fall(?:s|ing)?|fell|rustl(?:e|es|ed|ing)|blow(?:s|ing)?|blew|scatter(?:s|ed|ing)?|swirl(?:s|ed|ing)?|crunch(?:es|ed|ing)?)|(?:leav(?:e|es|ing)|left)\s+(?:his|her|their|your|my|the|a|an)\s+(?:book|books|quill|quills|parchment|notes|bag|satchel|cloak|wand|cup|mug|glass|plate|letter|diary|scarf|hat|coat|things|belongings|hand|hands)\b)/i;
+
+const NON_MOVEMENT_REACH_RE =
+  /\breach(?:es|ed|ing)?\s+(?:out|over|across|down|up|for\s+|a\s+hand|into\s+(?:his|her|their|your|my)\s+(?:pocket|bag|satchel|cloak|robes?))\b/i;
+
+function isNonMovementIdiomClause(
+  clause: string,
+  matches: { arrivalMatch: RegExpMatchArray | null; journeyMatch: RegExpMatchArray | null }
+): boolean {
+  const { arrivalMatch, journeyMatch } = matches;
+  // If arrivalMatch matched something other than bare "reach", it's real movement
+  const arrivalVerb = arrivalMatch ? arrivalMatch[0].trim().toLowerCase() : '';
+  const arrivalIsOnlyReach = Boolean(arrivalMatch && /^reach(?:es|ed)?\b/i.test(arrivalVerb));
+  const journeyVerb = journeyMatch ? journeyMatch[0].trim().toLowerCase() : '';
+  const journeyIsOnlyLeaveOrLeft = Boolean(
+    journeyMatch && /^(?:leav(?:e|es|ing)|left)\b/i.test(journeyVerb)
+  );
+
+  if (arrivalMatch && !arrivalIsOnlyReach) {
+    return false;
+  }
+  if (arrivalIsOnlyReach && NON_MOVEMENT_REACH_RE.test(clause)) {
+    if (!journeyMatch || (journeyIsOnlyLeaveOrLeft && NON_MOVEMENT_LEFT_OR_LEAVES_RE.test(clause))) {
       return true;
     }
-    if (npcEnteringRoomNearPlayerRe.test(clause.trim())) {
-      return false;
-    }
+  }
+  if (!arrivalMatch && journeyIsOnlyLeaveOrLeft && NON_MOVEMENT_LEFT_OR_LEAVES_RE.test(clause)) {
     return true;
   }
+  return false;
+}
 
-  if (protagonistName && protagonistName.trim().length >= 2) {
-    const firstToken = protagonistName.trim().split(/\s+/)[0];
-    if (firstToken.length >= 2) {
-      const protagRe = new RegExp(`\\b${escapeRegExp(firstToken)}\\b`, 'i');
-      if (protagRe.test(clause)) return true;
+function isTailSameRoomFurnitureOnly(tailPhrase: string): boolean {
+  const cleaned = (tailPhrase || '')
+    .replace(/^[,\s]+/, '')
+    .split(/[,.;!?]|\s+(?:and|while|where|when|before|after|as)\s+/i)[0]
+    .trim();
+  if (!cleaned) return false;
+  return PROSE_SAME_ROOM_FURNITURE_RE.test(cleaned);
+}
+
+type ClauseSubjectKind = 'player' | 'npc' | 'unknown';
+
+function detectClauseGrammaticalSubject(
+  clause: string,
+  protagTokens: ProtagonistNameTokens,
+  prevSubjectWasProtagonist: boolean
+): ClauseSubjectKind {
+  const trimmed = (clause || '')
+    .trim()
+    .replace(/^(?:(?:and|but|then|so|yet|still|finally|soon|afterwards|meanwhile|eventually|moments?\s+later|minutes?\s+later|hours?\s+later|after\s+[^,]{2,35}|with\s+[^,]{2,35}|without\s+[^,]{2,35})\s*,?\s*)+/i, '')
+    .trim();
+  if (!trimmed) return 'unknown';
+
+  const protagPat = buildProtagonistNamePattern(protagTokens);
+  if (/^(?:you|i|we|both\s+of\s+you|the\s+two\s+of\s+you)\b/i.test(trimmed)) {
+    return 'player';
+  }
+  if (protagPat && new RegExp(`^${protagPat}\\b`, 'i').test(trimmed)) {
+    return 'player';
+  }
+  if (/^(?:she|he)\b/i.test(trimmed)) {
+    return prevSubjectWasProtagonist ? 'player' : 'npc';
+  }
+  if (/^(?:[A-Z][a-zA-Z'’-]+(?:\s+[A-Z][a-zA-Z'’-]+)?|A\s+student|The\s+professor|Someone|Madam\s+[A-Z][a-z]+|Professor\s+[A-Z][a-z]+)\b/.test(trimmed)) {
+    // Check joint subject with player ("Harry and you ...", "Harry and Fiona ...")
+    const jointWithPlayerRe = protagPat
+      ? new RegExp(`^[A-Z][a-zA-Z'’-]+(?:\\s+[A-Z][a-zA-Z'’-]+)?\\s+and\\s+(?:you|i|we|${protagPat})\\b`, 'i')
+      : /^[A-Z][a-zA-Z'’-]+(?:\s+[A-Z][a-zA-Z'’-]+)?\s+and\s+(?:you|i|we)\b/i;
+    if (jointWithPlayerRe.test(trimmed)) return 'player';
+    return 'npc';
+  }
+  return 'unknown';
+}
+
+export type MovementClauseSubjectAttribution = 'player' | 'npc_only' | 'non_movement';
+
+const MOVEMENT_VERB_HEAD_PATTERN =
+  '(?:leav(?:e|es|ing)|left|walk(?:s|ed|ing)?|com(?:e|es|ing)|came|go(?:es|ing)?|went|step(?:s|ped|ping)?|enter(?:s|ed|ing)?|arriv(?:e|es|ed|ing)|reach(?:es|ed|ing)?|follow(?:s|ed|ing)?|head(?:s|ed|ing)?|hurr(?:y|ies|ied|ying)|rush(?:es|ed|ing)?|slip(?:s|ped|ping)?|climb(?:s|ed|ing)?|descend(?:s|ed|ing)?|ascend(?:s|ed|ing)?|strid(?:e|es|ing)|strode|emerg(?:e|es|ed|ing)|cross(?:es|ed|ing)?|push(?:es|ed|ing)?|return(?:s|ed|ing)?|depart(?:s|ed|ing)?|exit(?:s|ed|ing)?|set(?:s|ting)?\\s+off|mak(?:e|es|ing)|made|find(?:s|ing)?|found)';
+
+/**
+ * Classifies who is performing the physical movement in a narration clause:
+ * - 'player': The player character (1st/2nd person, active book protagonist name/alias,
+ *   follow-up pronoun, following/accompanied by an NPC, or collective "they") is moving.
+ * - 'npc_only': Only an NPC is physically moving (including when the player stays behind,
+ *   watches, or is explicitly excluded with "without you").
+ * - 'non_movement': The clause matched a non-movement idiom (e.g. "to her left", "autumn leaves",
+ *   "reaches for a quill") rather than physical location travel.
+ */
+export function classifyMovementClauseSubject(
+  clause: string,
+  protagonistName?: string,
+  activeBook?: BookRecord | null,
+  opts?: {
+    prevSubjectWasProtagonist?: boolean;
+    protagonistAliases?: string[];
+    arrivalMatch?: RegExpMatchArray | null;
+    journeyMatch?: RegExpMatchArray | null;
+  }
+): MovementClauseSubjectAttribution {
+  if (!clause || !clause.trim()) return 'non_movement';
+  const trimmed = clause.trim();
+
+  if (
+    opts &&
+    (opts.arrivalMatch !== undefined || opts.journeyMatch !== undefined) &&
+    isNonMovementIdiomClause(trimmed, {
+      arrivalMatch: opts.arrivalMatch ?? null,
+      journeyMatch: opts.journeyMatch ?? null,
+    })
+  ) {
+    return 'non_movement';
+  }
+
+  const protagTokens = resolveProtagonistIdentifiers(
+    protagonistName,
+    activeBook,
+    opts?.protagonistAliases
+  );
+  const protagPat = buildProtagonistNamePattern(protagTokens);
+  const playerRefPat = protagPat ? `(?:you|me|us|${protagPat})` : '(?:you|me|us)';
+  const playerSubjPat = protagPat ? `(?:you|we|i|${protagPat})` : '(?:you|we|i)';
+
+  // 1. Explicit exclusion of player -> strictly NPC-only movement
+  //    e.g. "Hermione walks down to the lake without you", "Ron leaves you behind"
+  const explicitPlayerExcludedRe = new RegExp(
+    `\\b(?:without\\s+${playerRefPat}|leaving\\s+${playerRefPat}\\s+(?:behind|alone|at|in|by|sitting|standing|waiting)|(?:walks?|walked|steps?|stepped|hurr(?:y|ies|ied)|rush(?:es|ed)?|brush(?:es|ed)?|slips?|slipped|sweeps?|swept)\\s+(?:past|away\\s+from)\\s+${playerRefPat})\\b`,
+    'i'
+  );
+  if (explicitPlayerExcludedRe.test(trimmed)) {
+    return 'npc_only';
+  }
+
+  // 2. Player explicitly stationary while someone else moves in the same clause
+  //    e.g. "as you watch him leave", "while you remain at the table"
+  const playerStationaryInClauseRe = new RegExp(
+    `\\b(?:as|while)\\s+${playerSubjPat}\\s+(?:watch(?:es|ed)?|stay(?:s|ed)?|remain(?:s|ed)?|wait(?:s|ed)?|sit(?:s)?|sat|stand(?:s)?|stood|linger(?:s|ed)?)\\b`,
+    'i'
+  );
+  if (playerStationaryInClauseRe.test(trimmed)) {
+    // Only return npc_only if player doesn't ALSO perform a movement verb in the same clause
+    const playerDirectMoveCheck = new RegExp(
+      `\\b${playerSubjPat}\\s+(?:(?:quickly|quietly|slowly|finally|then|also|still|both)\\s+)?${MOVEMENT_VERB_HEAD_PATTERN}\\b`,
+      'i'
+    );
+    if (!playerDirectMoveCheck.test(trimmed)) {
+      return 'npc_only';
     }
   }
 
-  return false;
+  // 3. NPC escorting / leading / bringing / taking the player -> player moves WITH the NPC
+  const leadsOrEscortsPlayerRe = new RegExp(
+    `\\b(?:leads?|led|guides?|guided|pulls?|pulled|drags?|dragged|escorts?|escorted|brings?|brought|takes?|took|ushers?|ushered|shows?|showed|steers?|steered)\\s+(?:you|us|me|them|${protagPat || 'you'})\\b`,
+    'i'
+  );
+  if (leadsOrEscortsPlayerRe.test(trimmed)) {
+    return 'player';
+  }
+
+  // 4. Joint / companion movement involving player ("You and Harry walk...", "Harry and Fiona walk...", "together you head...")
+  const jointMovementRe = new RegExp(
+    `\\b(?:together\\s+(?:with\\s+[^,.]+,\\s*)?(?:${playerSubjPat}|they)|(?:${playerSubjPat}|they)\\s+(?:both|all|together)|both\\s+of\\s+(?:you|us)|${playerSubjPat}\\s+and\\s+[A-Z][a-zA-Z'’-]+|[A-Z][a-zA-Z'’-]+(?:\\s+[A-Z][a-zA-Z'’-]+)?\\s+and\\s+${playerSubjPat})\\b`,
+    'i'
+  );
+  if (jointMovementRe.test(trimmed)) {
+    return 'player';
+  }
+
+  // 5. Player directly performs a movement verb (1st person, 2nd person, or 3rd-person protagonist name/alias)
+  const playerDirectMoveRe = new RegExp(
+    `\\b${playerSubjPat}\\b[^.?!;]{0,70}\\b${MOVEMENT_VERB_HEAD_PATTERN}\\b`,
+    'i'
+  );
+  // Make sure no DIFFERENT capitalized NPC subject sits between playerRef and the movement verb
+  // (e.g. "Beside you, Harry walks out" -> Harry is the subject, not you!)
+  const directMatch = trimmed.match(playerDirectMoveRe);
+  if (directMatch) {
+    const matchStart = directMatch.index ?? 0;
+    const prefixBeforePlayer = trimmed.slice(0, matchStart);
+    const playerUsedAsPrepObject = /\b(?:beside|near|by|past|toward|towards|behind|opposite|from|at|to|with|for)\s*$/i.test(
+      prefixBeforePlayer
+    );
+    if (!playerUsedAsPrepObject) {
+      return 'player';
+    }
+  }
+
+  // 6. Grammatical opening subject of a multi-predicate sentence is the player / protagonist
+  //    e.g. "Fiona worked another hour at the window table, told Hermione and Ron her reasoning, then walked down from the library to the lake shore."
+  const subjectKind = detectClauseGrammaticalSubject(
+    trimmed,
+    protagTokens,
+    Boolean(opts?.prevSubjectWasProtagonist)
+  );
+  if (subjectKind === 'player') {
+    return 'player';
+  }
+
+  // 7. Collective third-person "they" moving (common in VN narration for player + companion)
+  //    Only when NOT explicitly excluding the player (already checked in steps 1–2)
+  const theyMovesRe = new RegExp(
+    `\\bthey\\b[^.?!;]{0,45}\\b${MOVEMENT_VERB_HEAD_PATTERN}\\b`,
+    'i'
+  );
+  if (theyMovesRe.test(trimmed)) {
+    return 'player';
+  }
+
+  // 8. Guard against an NPC entering/leaving/walking near the player (e.g. "Pansy walks into the common room and sits beside you.")
+  if (subjectKind === 'npc') {
+    return 'npc_only';
+  }
+
+  // 9. Fallback: if clause explicitly mentions a player pronoun as non-prepositional subject
+  if (
+    PROSE_PLAYER_INVOLVEMENT_RE.test(trimmed) &&
+    !/\b(?:beside|near|by|past|at|toward|towards|behind|from)\s+(?:you|me|us)\b/i.test(trimmed)
+  ) {
+    return 'player';
+  }
+
+  return 'npc_only';
+}
+
+function isPlayerInvolvedInMovementClause(
+  clause: string,
+  protagonistName?: string,
+  activeBook?: BookRecord | null,
+  prevSubjectWasProtagonist = false
+): boolean {
+  return (
+    classifyMovementClauseSubject(clause, protagonistName, activeBook, {
+      prevSubjectWasProtagonist,
+    }) === 'player'
+  );
 }
 
 function matchDestinationInPhrase(params: {
@@ -959,15 +1463,33 @@ function matchDestinationInPhrase(params: {
   const { clause, tailPhrase, backgrounds, savedScenes = [], activeBook, prevBgId, prevLocName } = params;
   const fullClauseAndTail = `${clause} ${tailPhrase}`;
 
-  const isSameAsPrev = (bgId?: string, locName?: string): boolean =>
-    Boolean(
+  const prevTokens = prevLocName
+    ? normalizeComparisonKey(prevLocName).split(' ').filter((w) => w.length >= 3)
+    : [];
+  const isSameAsPrev = (bgId?: string, locName?: string): boolean => {
+    if (
       (prevBgId && bgId && arePhysicalLocationsEquivalent(prevBgId, bgId, backgrounds)) ||
-        (prevLocName && locName && arePhysicalLocationsEquivalent(prevLocName, locName, backgrounds))
-    );
+      (prevLocName && locName && arePhysicalLocationsEquivalent(prevLocName, locName, backgrounds))
+    ) {
+      return true;
+    }
+    // A bare generic room noun that is already part of the current room name (e.g. "Classroom" inside "Potions Classroom")
+    // refers to the current room, not a brand-new destination.
+    if (locName && prevTokens.length >= 2) {
+      const candNorm = normalizeComparisonKey(locName);
+      if (candNorm && !candNorm.includes(' ') && prevTokens.includes(candNorm)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
-  // 1. Try matching registered backgrounds or book scenes explicitly named in the arrival clause/tail
+  // 1. Try matching registered backgrounds or book scenes explicitly named in the clause/tail
   const candidates: Array<{ bgId: string; name: string; physicalLocation: string; desc?: string; sceneId?: string; terms: string[] }> = [];
   for (const bg of backgrounds) {
+    if (activeBook?.id && bg.bookId && bg.bookId !== activeBook.id && !activeBook.backgroundIds?.includes(bg.id)) {
+      continue;
+    }
     const org = resolveBackgroundOrganization(bg);
     const terms = new Set<string>();
     const cleanName = bg.name.replace(/\([^)]*\)/g, '').trim();
@@ -1000,13 +1522,20 @@ function matchDestinationInPhrase(params: {
     }
   }
 
+  // Strip intermediate waypoints ("through the corridors and out onto ...") and origin
+  // phrases ("from the library to ...") when falling back to clause-wide matching so
+  // route-through places never hijack the actual final destination.
+  const clauseWithoutWaypoints = clause
+    .replace(/\bthrough\s+(?:the|a|an)\s+[^,.]{2,40}\s+(?:and\s+)?(?:out\s+)?(?=(?:into|onto|to)\b)/gi, ' ')
+    .replace(/\b(?:out\s+of|from)\s+(?:the|a|an)\s+[^,.]{2,40}\s+(?=(?:into|onto|to|down\s+to|up\s+to)\b)/gi, ' ');
+
   let bestRegistered: { bgId: string; name: string; physicalLocation: string; desc?: string; sceneId?: string; score: number } | null = null;
   for (const cand of candidates) {
     if (isSameAsPrev(cand.bgId, cand.physicalLocation)) continue;
     for (const term of cand.terms) {
       const re = new RegExp(`\\b${escapeRegExp(term)}\\b`, 'i');
       const inTail = tailPhrase && re.test(tailPhrase);
-      const inClause = re.test(clause);
+      const inClause = re.test(clauseWithoutWaypoints);
       if (inTail || inClause) {
         const score = term.length + (inTail ? 20 : 0);
         if (!bestRegistered || score > bestRegistered.score) {
@@ -1040,13 +1569,31 @@ function matchDestinationInPhrase(params: {
   }
 
   // 2. Named place phrase in the arrival tail (e.g. "to a stone bench beside the lake")
-  const namedPlaceMatch = tailPhrase.match(PROSE_OUTDOOR_OR_NAMED_PLACE_RE);
+  //    Avoid falling back to earlier clause tokens when the arrival tail targets same-room furniture.
+  const tailTargetsFurnitureOnly = Boolean(tailPhrase && isTailSameRoomFurnitureOnly(tailPhrase));
+  const namedPlaceMatch =
+    tailPhrase.match(PROSE_OUTDOOR_OR_NAMED_PLACE_RE) ||
+    (!tailTargetsFurnitureOnly ? clauseWithoutWaypoints.match(PROSE_OUTDOOR_OR_NAMED_PLACE_RE) : null);
   if (namedPlaceMatch && namedPlaceMatch[1]) {
     const rawPlace = namedPlaceMatch[1].trim();
+    const rawPlaceLower = rawPlace.toLowerCase();
+    const shoreSynonyms =
+      /^(?:shingle|shoreline|lakeshore|lake\s+shore|waterfront|waterside|water['’]?s\s+edge|banks?)$/i.test(
+        rawPlaceLower
+      );
     const partialBg = backgrounds.find((bg) => {
+      if (activeBook?.id && bg.bookId && bg.bookId !== activeBook.id && !activeBook.backgroundIds?.includes(bg.id)) {
+        return false;
+      }
       if (isSameAsPrev(bg.id, bg.name)) return false;
-      const hay = `${bg.name} ${(bg.aliases || []).join(' ')} ${bg.id.replace(/_/g, ' ')}`.toLowerCase();
-      return new RegExp(`\\b${escapeRegExp(rawPlace.toLowerCase())}\\b`, 'i').test(hay);
+      const hay = `${bg.name} ${(bg.aliases || []).join(' ')} ${bg.id.replace(/_/g, ' ')} ${bg.description || ''}`.toLowerCase();
+      if (new RegExp(`\\b${escapeRegExp(rawPlaceLower)}\\b`, 'i').test(hay)) {
+        return true;
+      }
+      if (shoreSynonyms && /\b(?:shore|lakeshore|lake\s+shore|lakeside|black\s+lake)\b/i.test(hay)) {
+        return true;
+      }
+      return false;
     });
     if (partialBg) {
       const resolved = resolveLocationCandidate({
@@ -1123,23 +1670,73 @@ export interface NarrativeMovementAnalysis {
     locationName: string;
     locationDescription?: string;
     sceneId?: string;
+    source?: LocationEvidenceSource;
+    evidenceExcerpt?: string;
+  } | null;
+  establishedPresence: {
+    backgroundId?: string;
+    locationName?: string;
+    source: LocationEvidenceSource;
+    evidenceExcerpt: string;
+  } | null;
+  travelIntention: {
+    destinationId?: string;
+    destinationName?: string;
+    source: LocationEvidenceSource;
+    evidenceExcerpt: string;
   } | null;
   journeyPending: {
     destinationId: string;
     destinationName: string;
+    source?: LocationEvidenceSource;
+    evidenceExcerpt?: string;
   } | null;
   hasRecallMention: boolean;
+  hasRecallLocationOrMovement: boolean;
+  hasHypotheticalLocationOrMovement: boolean;
   hasPlannedOrHypothetical: boolean;
+  hasExplicitPlayerMovement: boolean;
+  hasPlayerDepartureFromOrigin: boolean;
+  hasUnresolvedPlayerArrivalCue: boolean;
+  playerMovementExcerpt?: string;
   hasOtherCharacterRoomMovement: boolean;
+  otherCharacterMovementExcerpt?: string;
   hasDialogueMentionOfPlace: boolean;
+  dialogueArrival: {
+    backgroundId?: string;
+    locationName?: string;
+    evidenceExcerpt: string;
+  } | null;
+  dialoguePresence: {
+    backgroundId?: string;
+    locationName?: string;
+    evidenceExcerpt: string;
+  } | null;
+  dialogueDeparture: {
+    destinationId?: string;
+    destinationName?: string;
+    evidenceExcerpt: string;
+  } | null;
+  dialogueIntention: {
+    destinationId?: string;
+    destinationName?: string;
+    evidenceExcerpt: string;
+  } | null;
+  narrationEvidenceExcerpt?: string;
+  dialogueEvidenceExcerpt?: string;
+  evidenceSource: LocationEvidenceSource;
 }
 
 /**
- * Deterministic application-level movement analyzer that distinguishes:
- * - Actual player/companion physical arrival (triggers transition)
- * - Beginning a journey without arrival (journeyPending — keeps current location)
- * - Another character entering/leaving the current room (no transition)
- * - Dialogue mentions, historical memories, and hypothetical/planned visits (no transition)
+ * Holistic semantic movement & presence analyzer across BOTH narration and dialogue.
+ * Never automatically disqualifies dialogue as evidence — instead distinguishes:
+ * A. Location mention (casual reference/discussion without travel)
+ * B. Travel intention ("Come on, let's go to the Hospital Wing.")
+ * C. Departure / movement ("They leave the common room and head towards the Hospital Wing.")
+ * D. Arrival ("They enter the Hospital Wing." / "We made it to the Hospital Wing.")
+ * E. Established presence ("We're finally here. Madam Pomfrey is waiting.")
+ * while keeping memory recalls, hypothetical/planned future visits, and NPC-only room
+ * entries cleanly separated from confirmed player transitions.
  */
 export function analyzeNarrativeMovementInProse(params: {
   proseText: string;
@@ -1150,6 +1747,7 @@ export function analyzeNarrativeMovementInProse(params: {
   prevBgId?: string;
   prevLocName?: string;
   protagonistName?: string;
+  protagonistAliases?: string[];
   pendingJourney?: BookAuthoritativeLocationState['pendingJourney'];
 }): NarrativeMovementAnalysis {
   const {
@@ -1161,128 +1759,508 @@ export function analyzeNarrativeMovementInProse(params: {
     prevBgId,
     prevLocName,
     protagonistName,
+    protagonistAliases,
     pendingJourney,
   } = params;
 
   const result: NarrativeMovementAnalysis = {
     arrival: null,
+    establishedPresence: null,
+    travelIntention: null,
     journeyPending: null,
     hasRecallMention: false,
+    hasRecallLocationOrMovement: false,
+    hasHypotheticalLocationOrMovement: false,
     hasPlannedOrHypothetical: false,
+    hasExplicitPlayerMovement: false,
+    hasPlayerDepartureFromOrigin: false,
+    hasUnresolvedPlayerArrivalCue: false,
     hasOtherCharacterRoomMovement: false,
     hasDialogueMentionOfPlace: false,
+    dialogueArrival: null,
+    dialoguePresence: null,
+    dialogueDeparture: null,
+    dialogueIntention: null,
+    evidenceSource: 'none',
   };
 
   const quotedCombined = `${extractQuotedText(proseText || '')} ${dialogueText || ''}`.trim();
-  if (quotedCombined) {
-    if (
-      PROSE_OUTDOOR_OR_NAMED_PLACE_RE.test(quotedCombined) ||
-      backgrounds.some((bg) => {
-        const cleanName = bg.name.replace(/\([^)]*\)/g, '').trim();
-        return cleanName.length >= 3 && new RegExp(`\\b${escapeRegExp(cleanName)}\\b`, 'i').test(quotedCombined);
-      })
-    ) {
-      result.hasDialogueMentionOfPlace = true;
+  const dialogueClauses = splitIntoClauses(quotedCombined.replace(/["“”]/g, ' '));
+
+  // 1. Analyze DIALOGUE clauses semantically (arrival, established presence, departure,
+  //    travel intention, vs memory/hypothetical/mention-only)
+  let dialogueHasRecall = false;
+  let dialogueHasRecallPlaceOrMove = false;
+  let dialogueHasHypotheticalPlaceOrMove = false;
+  let dialogueHasPlannedOrHypothetical = false;
+  let dialogueMatchedPlace = false;
+
+  const clauseReferencesKnownPlace = (c: string): boolean =>
+    PROSE_OUTDOOR_OR_NAMED_PLACE_RE.test(c) ||
+    backgrounds.some((bg) => {
+      if (activeBook?.id && bg.bookId && bg.bookId !== activeBook.id && !activeBook.backgroundIds?.includes(bg.id)) {
+        return false;
+      }
+      const cleanName = bg.name.replace(/\([^)]*\)/g, '').trim();
+      return cleanName.length >= 3 && new RegExp(`\\b${escapeRegExp(cleanName)}\\b`, 'i').test(c);
+    });
+
+  for (const rawClause of dialogueClauses) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+
+    const mentionsKnownPlace = clauseReferencesKnownPlace(clause);
+
+    if (mentionsKnownPlace) {
+      dialogueMatchedPlace = true;
     }
-  }
 
-  if (!proseText || !proseText.trim()) {
-    return result;
-  }
-
-  const unquoted = stripQuotedText(proseText);
-  const rawClauses = unquoted
-    .split(/(?<=[.!?])\s+|\n+/)
-    .flatMap((sent) =>
-      sent.split(/\s*;\s*|\s*,\s+(?=(?:while|whereas|though|although|but|yet|and\s+then|until|unless)\b)/i)
-    )
-    .map((c) => c.trim())
-    .filter(Boolean);
-
-  for (const clause of rawClauses) {
-    if (PROSE_RECALL_OR_HYPOTHETICAL_RE.test(clause)) {
-      result.hasRecallMention = true;
+    const dialTemporal = classifyClauseTemporality(clause);
+    if (dialTemporal === 'past_memory') {
+      dialogueHasRecall = true;
+      if (mentionsKnownPlace || PROSE_CONFIRMED_ARRIVAL_VERB_RE.test(clause) || PROSE_JOURNEY_START_ONLY_RE.test(clause)) {
+        dialogueHasRecallPlaceOrMove = true;
+      }
       continue;
     }
+    if (dialTemporal === 'hypothetical') {
+      dialogueHasPlannedOrHypothetical = true;
+      if (mentionsKnownPlace || PROSE_CONFIRMED_ARRIVAL_VERB_RE.test(clause) || PROSE_JOURNEY_START_ONLY_RE.test(clause)) {
+        dialogueHasHypotheticalPlaceOrMove = true;
+      }
+      continue;
+    }
+
+    // Immediate travel intention in dialogue (e.g. "Come on, let's go to the Hospital Wing.")
+    // Check BEFORE generic future/planned regex because "we need to go ... now" or "let's go" is active intention!
+    const intentionMatch = clause.match(DIALOGUE_TRAVEL_INTENTION_RE);
+    if (intentionMatch) {
+      const tail = (intentionMatch[1] || '').trim();
+      const dest = matchDestinationInPhrase({
+        clause,
+        tailPhrase: tail,
+        backgrounds,
+        savedScenes,
+        activeBook,
+        prevBgId,
+        prevLocName,
+      });
+      if (!result.dialogueIntention) {
+        result.dialogueIntention = {
+          ...(dest ? { destinationId: dest.backgroundId, destinationName: dest.locationName } : {}),
+          evidenceExcerpt: truncateExcerpt(clause),
+        };
+      }
+      if (!result.dialogueEvidenceExcerpt) {
+        result.dialogueEvidenceExcerpt = truncateExcerpt(clause);
+      }
+      continue;
+    }
+
+    // Departure / in-transit expressed in dialogue ("We're on our way to the Hospital Wing.")
+    const depMatch = clause.match(DIALOGUE_DEPARTURE_OR_IN_TRANSIT_RE);
+    if (depMatch) {
+      const tail = (depMatch[1] || '').trim();
+      const dest = matchDestinationInPhrase({
+        clause,
+        tailPhrase: tail,
+        backgrounds,
+        savedScenes,
+        activeBook,
+        prevBgId,
+        prevLocName,
+      });
+      if (!result.dialogueDeparture) {
+        result.dialogueDeparture = {
+          ...(dest ? { destinationId: dest.backgroundId, destinationName: dest.locationName } : {}),
+          evidenceExcerpt: truncateExcerpt(clause),
+        };
+      }
+      if (!result.dialogueEvidenceExcerpt) {
+        result.dialogueEvidenceExcerpt = truncateExcerpt(clause);
+      }
+      continue;
+    }
+
+    // Arrival or established presence expressed in dialogue
+    // e.g. "We're finally here. Madam Pomfrey is waiting." / "We made it to the Hospital Wing!"
+    const arrivalOrPresenceMatch = clause.match(DIALOGUE_ARRIVAL_OR_PRESENCE_RE);
+    if (arrivalOrPresenceMatch && !PROSE_FUTURE_OR_PLANNED_RE.test(clause)) {
+      const tail = (arrivalOrPresenceMatch[1] || '').trim();
+      const dest = matchDestinationInPhrase({
+        clause,
+        tailPhrase: tail,
+        backgrounds,
+        savedScenes,
+        activeBook,
+        prevBgId,
+        prevLocName,
+      });
+      const isPresencePhrasing =
+        /\b(?:we['’]?re\s+(?:finally\s+|already\s+|back\s+|right\s+)?here|we\s+are\s+(?:finally\s+|already\s+)?here|here\s+we\s+are|now\s+that\s+(?:we['’]?re|you['’]?re|i['’]?m)|good\s*,?\s*(?:we['’]?re|you['’]?re)|sit\s+(?:down\s+)?(?:on|right\s+here)|lie\s+down)\b/i.test(
+          clause
+        );
+      if (isPresencePhrasing) {
+        if (!result.dialoguePresence) {
+          result.dialoguePresence = {
+            ...(dest ? { backgroundId: dest.backgroundId, locationName: dest.locationName } : {}),
+            evidenceExcerpt: truncateExcerpt(quotedCombined),
+          };
+        }
+      } else if (!result.dialogueArrival) {
+        result.dialogueArrival = {
+          ...(dest ? { backgroundId: dest.backgroundId, locationName: dest.locationName } : {}),
+          evidenceExcerpt: truncateExcerpt(quotedCombined),
+        };
+      }
+      if (!result.dialogueEvidenceExcerpt) {
+        result.dialogueEvidenceExcerpt = truncateExcerpt(clause);
+      }
+      continue;
+    }
+
+    if (DIALOGUE_WAITING_OR_PRESENT_CUE_RE.test(clause) && !PROSE_FUTURE_OR_PLANNED_RE.test(clause)) {
+      const dest = matchDestinationInPhrase({
+        clause,
+        tailPhrase: clause,
+        backgrounds,
+        savedScenes,
+        activeBook,
+        prevBgId,
+        prevLocName,
+      });
+      if (!result.dialoguePresence) {
+        result.dialoguePresence = {
+          ...(dest ? { backgroundId: dest.backgroundId, locationName: dest.locationName } : {}),
+          evidenceExcerpt: truncateExcerpt(quotedCombined),
+        };
+      }
+      if (!result.dialogueEvidenceExcerpt) {
+        result.dialogueEvidenceExcerpt = truncateExcerpt(clause);
+      }
+      continue;
+    }
+
     if (PROSE_FUTURE_OR_PLANNED_RE.test(clause)) {
-      result.hasPlannedOrHypothetical = true;
+      dialogueHasPlannedOrHypothetical = true;
       continue;
     }
+  }
 
-    const arrivalMatch = clause.match(PROSE_CONFIRMED_ARRIVAL_VERB_RE);
-    const journeyMatch = clause.match(PROSE_JOURNEY_START_ONLY_RE);
+  result.hasDialogueMentionOfPlace = dialogueMatchedPlace;
 
-    if (!arrivalMatch && !journeyMatch) {
-      // Check if an active pending journey completes with a generic arrival clause ("You finally step inside")
-      if (
-        pendingJourney &&
-        pendingJourney.destinationName &&
-        PROSE_GENERIC_ARRIVAL_WITHOUT_NAME_RE.test(clause) &&
-        isPlayerInvolvedInMovementClause(clause, protagonistName)
-      ) {
-        const dest = resolveLocationCandidate({
-          idCandidate: pendingJourney.destinationId || normalizeAssetSlug(pendingJourney.destinationName),
-          nameCandidate: pendingJourney.destinationName,
+  // 2. Analyze NARRATION clauses
+  let proseHasRecall = false;
+  let proseHasRecallPlaceOrMove = false;
+  let proseHasHypotheticalPlaceOrMove = false;
+  let proseHasPlannedOrHypothetical = false;
+  let narrationArrivalFound = false;
+
+  if (proseText && proseText.trim()) {
+    const unquoted = stripQuotedText(proseText);
+    const rawClauses = splitIntoClauses(unquoted);
+    const protagTokens = resolveProtagonistIdentifiers(
+      protagonistName,
+      activeBook,
+      protagonistAliases
+    );
+    let lastClauseSubjectWasProtagonist = false;
+
+    for (const clause of rawClauses) {
+      const clauseSubject = detectClauseGrammaticalSubject(
+        clause,
+        protagTokens,
+        lastClauseSubjectWasProtagonist
+      );
+      const prevSubjectWasProtagonist = lastClauseSubjectWasProtagonist;
+      if (clauseSubject === 'player') {
+        lastClauseSubjectWasProtagonist = true;
+      } else if (clauseSubject === 'npc') {
+        lastClauseSubjectWasProtagonist = false;
+      }
+
+      const clauseTemporal = classifyClauseTemporality(clause);
+      if (clauseTemporal === 'past_memory') {
+        proseHasRecall = true;
+        if (
+          clauseReferencesKnownPlace(clause) ||
+          PROSE_CONFIRMED_ARRIVAL_VERB_RE.test(clause) ||
+          PROSE_JOURNEY_START_ONLY_RE.test(clause)
+        ) {
+          proseHasRecallPlaceOrMove = true;
+        }
+        continue;
+      }
+      if (clauseTemporal === 'hypothetical') {
+        proseHasPlannedOrHypothetical = true;
+        if (
+          clauseReferencesKnownPlace(clause) ||
+          PROSE_CONFIRMED_ARRIVAL_VERB_RE.test(clause) ||
+          PROSE_JOURNEY_START_ONLY_RE.test(clause)
+        ) {
+          proseHasHypotheticalPlaceOrMove = true;
+        }
+        continue;
+      }
+      if (clauseTemporal === 'future_planned') {
+        proseHasPlannedOrHypothetical = true;
+        continue;
+      }
+
+      const arrivalMatch = clause.match(PROSE_CONFIRMED_ARRIVAL_VERB_RE);
+      const journeyMatch = clause.match(PROSE_JOURNEY_START_ONLY_RE);
+
+      if (!arrivalMatch && !journeyMatch) {
+        // Generic arrival completion ("You finally step inside" / "They push open the double doors" / "She arrives and finds him there")
+        if (PROSE_GENERIC_ARRIVAL_WITHOUT_NAME_RE.test(clause)) {
+          const genericSubj = classifyMovementClauseSubject(
+            clause,
+            protagonistName,
+            activeBook,
+            {
+              prevSubjectWasProtagonist,
+              protagonistAliases,
+            }
+          );
+          if (genericSubj === 'player') {
+            result.hasExplicitPlayerMovement = true;
+            result.hasUnresolvedPlayerArrivalCue = true;
+            result.playerMovementExcerpt = result.playerMovementExcerpt || truncateExcerpt(clause);
+            result.narrationEvidenceExcerpt = result.narrationEvidenceExcerpt || truncateExcerpt(clause);
+
+            const fallbackDestName =
+              pendingJourney?.destinationName ||
+              result.dialogueArrival?.locationName ||
+              result.dialoguePresence?.locationName;
+            const fallbackDestId =
+              pendingJourney?.destinationId ||
+              result.dialogueArrival?.backgroundId ||
+              result.dialoguePresence?.backgroundId;
+            if (fallbackDestName) {
+              const dest = resolveLocationCandidate({
+                idCandidate: fallbackDestId || normalizeAssetSlug(fallbackDestName),
+                nameCandidate: fallbackDestName,
+                backgrounds,
+                savedScenes,
+                activeBook,
+              });
+              if (!prevBgId || !areLocationsEquivalent(prevBgId, dest.backgroundId)) {
+                const hasDial = Boolean(result.dialogueArrival || result.dialoguePresence);
+                result.arrival = {
+                  backgroundId: dest.backgroundId,
+                  locationName: dest.locationName,
+                  ...(dest.locationDescription ? { locationDescription: dest.locationDescription } : {}),
+                  ...(dest.sceneId ? { sceneId: dest.sceneId } : {}),
+                  source: hasDial ? 'both' : 'narration',
+                  evidenceExcerpt: truncateExcerpt(clause),
+                };
+                result.hasOtherCharacterRoomMovement = false;
+                result.narrationEvidenceExcerpt = truncateExcerpt(clause);
+                narrationArrivalFound = true;
+                break;
+              }
+            }
+          } else if (genericSubj === 'npc_only') {
+            result.hasOtherCharacterRoomMovement = true;
+            result.otherCharacterMovementExcerpt =
+              result.otherCharacterMovementExcerpt || truncateExcerpt(clause);
+          }
+        }
+        continue;
+      }
+
+      const subjectAttribution = classifyMovementClauseSubject(
+        clause,
+        protagonistName,
+        activeBook,
+        {
+          prevSubjectWasProtagonist,
+          protagonistAliases,
+          arrivalMatch,
+          journeyMatch,
+        }
+      );
+
+      if (subjectAttribution === 'non_movement') {
+        continue;
+      }
+
+      if (subjectAttribution === 'npc_only') {
+        // Only count genuine physical location/room movement as NPC-only movement (not same-room furniture)
+        const npcTail = ((arrivalMatch && arrivalMatch[1]) || (journeyMatch && journeyMatch[1]) || '').trim();
+        if (!isTailSameRoomFurnitureOnly(npcTail)) {
+          result.hasOtherCharacterRoomMovement = true;
+          result.otherCharacterMovementExcerpt =
+            result.otherCharacterMovementExcerpt || truncateExcerpt(clause);
+        }
+        continue;
+      }
+
+      // subjectAttribution === 'player'
+      const playerTail = ((arrivalMatch && arrivalMatch[1]) || (journeyMatch && journeyMatch[1]) || '').trim();
+      const playerTailIsFurnitureOnly = Boolean(
+        playerTail &&
+          isTailSameRoomFurnitureOnly(playerTail) &&
+          !PROSE_CROSS_LOCATION_ARRIVAL_CUE_RE.test(clause)
+      );
+
+      if (!playerTailIsFurnitureOnly) {
+        result.hasExplicitPlayerMovement = true;
+        result.playerMovementExcerpt = result.playerMovementExcerpt || truncateExcerpt(clause);
+        if (
+          PROSE_PLAYER_ORIGIN_DEPARTURE_RE.test(clause) ||
+          PROSE_CROSS_LOCATION_ARRIVAL_CUE_RE.test(clause)
+        ) {
+          result.hasPlayerDepartureFromOrigin = true;
+        }
+      }
+
+      // Confirmed physical arrival takes precedence over journey-start in the same clause
+      if (arrivalMatch) {
+        const tailPhrase = (arrivalMatch[1] || '').trim();
+        const tailIsFurnitureOnly = isTailSameRoomFurnitureOnly(tailPhrase);
+        if (!tailIsFurnitureOnly) {
+          const dest = matchDestinationInPhrase({
+            clause,
+            tailPhrase,
+            backgrounds,
+            savedScenes,
+            activeBook,
+            prevBgId,
+            prevLocName,
+          });
+          if (dest) {
+            const hasDial = Boolean(result.dialogueArrival || result.dialoguePresence);
+            result.arrival = {
+              ...dest,
+              source: hasDial ? 'both' : 'narration',
+              evidenceExcerpt: truncateExcerpt(clause),
+            };
+            result.journeyPending = null;
+            result.hasOtherCharacterRoomMovement = false;
+            result.hasUnresolvedPlayerArrivalCue = true;
+            result.narrationEvidenceExcerpt = truncateExcerpt(clause);
+            narrationArrivalFound = true;
+            break;
+          }
+          // Even when prose describes arrival with a terrain/descriptive cue instead of the exact
+          // registered title (e.g. "come down through the corridors and out onto the shingle"),
+          // record confirmed player arrival cue and do NOT downgrade to journeyPending.
+          if (PROSE_CROSS_LOCATION_ARRIVAL_CUE_RE.test(clause)) {
+            result.hasUnresolvedPlayerArrivalCue = true;
+            result.hasPlayerDepartureFromOrigin = true;
+            result.journeyPending = null;
+            result.narrationEvidenceExcerpt =
+              result.narrationEvidenceExcerpt || truncateExcerpt(clause);
+            continue;
+          }
+        }
+      }
+
+      if (journeyMatch && !result.hasUnresolvedPlayerArrivalCue) {
+        const tailPhrase = (journeyMatch[1] || '').trim();
+        const dest = matchDestinationInPhrase({
+          clause,
+          tailPhrase,
+          backgrounds,
+          savedScenes,
+          activeBook,
+          prevBgId,
+          prevLocName,
+        });
+        if (dest) {
+          const hasDialDep = Boolean(result.dialogueDeparture || result.dialogueIntention);
+          result.journeyPending = {
+            destinationId: dest.backgroundId,
+            destinationName: dest.locationName,
+            source: hasDialDep ? 'both' : 'narration',
+            evidenceExcerpt: truncateExcerpt(clause),
+          };
+          result.narrationEvidenceExcerpt = truncateExcerpt(clause);
+        }
+      }
+    }
+  }
+
+  // 3. Reconcile dialogue-established arrival / presence / departure / intention
+  //    when narration did not already establish a confirmed arrival
+  if (!narrationArrivalFound) {
+    if (result.dialogueArrival) {
+      const destId = result.dialogueArrival.backgroundId || pendingJourney?.destinationId;
+      const destName = result.dialogueArrival.locationName || pendingJourney?.destinationName;
+      if (destName) {
+        const resolved = resolveLocationCandidate({
+          idCandidate: destId || normalizeAssetSlug(destName),
+          nameCandidate: destName,
           backgrounds,
           savedScenes,
           activeBook,
         });
-        if (!prevBgId || !areLocationsEquivalent(prevBgId, dest.backgroundId)) {
+        if (!prevBgId || !areLocationsEquivalent(prevBgId, resolved.backgroundId)) {
           result.arrival = {
-            backgroundId: dest.backgroundId,
-            locationName: dest.locationName,
-            ...(dest.locationDescription ? { locationDescription: dest.locationDescription } : {}),
-            ...(dest.sceneId ? { sceneId: dest.sceneId } : {}),
+            backgroundId: resolved.backgroundId,
+            locationName: resolved.locationName,
+            ...(resolved.locationDescription ? { locationDescription: resolved.locationDescription } : {}),
+            ...(resolved.sceneId ? { sceneId: resolved.sceneId } : {}),
+            source: result.narrationEvidenceExcerpt ? 'both' : 'dialogue',
+            evidenceExcerpt: result.dialogueArrival.evidenceExcerpt,
           };
-          return result;
         }
       }
-      continue;
     }
 
-    const playerInvolved = isPlayerInvolvedInMovementClause(clause, protagonistName);
-    if (!playerInvolved) {
-      result.hasOtherCharacterRoomMovement = true;
-      continue;
+    if (result.dialoguePresence) {
+      const destId = result.dialoguePresence.backgroundId || pendingJourney?.destinationId;
+      const destName = result.dialoguePresence.locationName || pendingJourney?.destinationName;
+      result.establishedPresence = {
+        ...(destId ? { backgroundId: destId } : {}),
+        ...(destName ? { locationName: destName } : {}),
+        source: result.narrationEvidenceExcerpt ? 'both' : 'dialogue',
+        evidenceExcerpt: result.dialoguePresence.evidenceExcerpt,
+      };
     }
 
-    // Confirmed physical arrival takes precedence over journey-start in the same clause
-    if (arrivalMatch) {
-      const tailPhrase = (arrivalMatch[1] || '').trim();
-      const dest = matchDestinationInPhrase({
-        clause,
-        tailPhrase,
-        backgrounds,
-        savedScenes,
-        activeBook,
-        prevBgId,
-        prevLocName,
-      });
-      if (dest) {
-        result.arrival = dest;
-        result.journeyPending = null;
-        return result;
-      }
+    if (!result.journeyPending && result.dialogueDeparture?.destinationName) {
+      result.journeyPending = {
+        destinationId:
+          result.dialogueDeparture.destinationId ||
+          normalizeAssetSlug(result.dialogueDeparture.destinationName),
+        destinationName: result.dialogueDeparture.destinationName,
+        source: 'dialogue',
+        evidenceExcerpt: result.dialogueDeparture.evidenceExcerpt,
+      };
     }
 
-    if (journeyMatch) {
-      const tailPhrase = (journeyMatch[1] || '').trim();
-      const dest = matchDestinationInPhrase({
-        clause,
-        tailPhrase,
-        backgrounds,
-        savedScenes,
-        activeBook,
-        prevBgId,
-        prevLocName,
-      });
-      if (dest) {
-        result.journeyPending = {
-          destinationId: dest.backgroundId,
-          destinationName: dest.locationName,
-        };
-      }
+    if (result.dialogueIntention) {
+      result.travelIntention = {
+        ...(result.dialogueIntention.destinationId
+          ? { destinationId: result.dialogueIntention.destinationId }
+          : {}),
+        ...(result.dialogueIntention.destinationName
+          ? { destinationName: result.dialogueIntention.destinationName }
+          : {}),
+        source: 'dialogue',
+        evidenceExcerpt: result.dialogueIntention.evidenceExcerpt,
+      };
     }
+  }
+
+  result.hasRecallMention = proseHasRecall || dialogueHasRecall;
+  result.hasRecallLocationOrMovement = proseHasRecallPlaceOrMove || dialogueHasRecallPlaceOrMove;
+  result.hasHypotheticalLocationOrMovement =
+    proseHasHypotheticalPlaceOrMove || dialogueHasHypotheticalPlaceOrMove;
+  result.hasPlannedOrHypothetical = proseHasPlannedOrHypothetical || dialogueHasPlannedOrHypothetical;
+
+  const hasNarEv = Boolean(result.narrationEvidenceExcerpt || (proseText && proseText.trim() && !result.dialogueEvidenceExcerpt));
+  const hasDialEv = Boolean(result.dialogueEvidenceExcerpt || result.dialogueArrival || result.dialoguePresence || result.dialogueDeparture || result.dialogueIntention || result.hasDialogueMentionOfPlace);
+  if (hasNarEv && hasDialEv) {
+    result.evidenceSource = 'both';
+  } else if (hasDialEv) {
+    result.evidenceSource = 'dialogue';
+  } else if (hasNarEv) {
+    result.evidenceSource = 'narration';
+  } else {
+    result.evidenceSource = 'none';
   }
 
   return result;
@@ -1290,6 +2268,7 @@ export function analyzeNarrativeMovementInProse(params: {
 
 export function detectPhysicalLocationTransitionInProse(params: {
   proseText: string;
+  dialogueText?: string;
   backgrounds: BackgroundAsset[];
   savedScenes?: SceneConfig[];
   activeBook?: BookRecord | null;
@@ -1306,11 +2285,257 @@ export function detectPhysicalLocationTransitionInProse(params: {
   return analyzeNarrativeMovementInProse(params).arrival;
 }
 
+interface ObjectiveDestinationValidationResult {
+  validId: boolean;
+  destinationExistsInBook: boolean;
+  hierarchyConsistent: boolean;
+  matchedBookBackground: BackgroundAsset | null;
+  matchedBookScene: SceneConfig | null;
+  matchedBookMapLocation: MapLocationRecord | null;
+  failureRule?: string;
+  failureDetail?: string;
+}
+
+/**
+ * Validates objective, structural facts about a proposed destination in the active book:
+ * 1. Is the destination ID structurally valid (non-placeholder)?
+ * 2. Does the destination exist in the active book (not missing or owned by another book)?
+ * 3. Is the destination consistent with the active book's location hierarchy (if map locations exist)?
+ */
+function validateObjectiveDestinationInBook(params: {
+  candidate: ReturnType<typeof resolveLocationCandidate>;
+  rawProposedId?: string;
+  rawProposedName?: string;
+  backgrounds: BackgroundAsset[];
+  savedScenes?: SceneConfig[];
+  mapLocations?: MapLocationRecord[];
+  activeBook?: BookRecord | null;
+}): ObjectiveDestinationValidationResult {
+  const {
+    candidate,
+    rawProposedId,
+    rawProposedName,
+    backgrounds,
+    savedScenes = [],
+    mapLocations = [],
+    activeBook,
+  } = params;
+
+  const validId = Boolean(candidate && !isGenericLocationPlaceholder(candidate.backgroundId));
+  if (!validId) {
+    return {
+      validId: false,
+      destinationExistsInBook: false,
+      hierarchyConsistent: false,
+      matchedBookBackground: null,
+      matchedBookScene: null,
+      matchedBookMapLocation: null,
+      failureRule: 'objective_invalid_destination_id',
+      failureDetail: `Proposed destination ID "${rawProposedId || candidate?.backgroundId || ''}" is empty or a generic placeholder.`,
+    };
+  }
+
+  const bookBackgrounds = activeBook?.id
+    ? backgrounds.filter(
+        (bg) => !bg.bookId || bg.bookId === activeBook.id || activeBook.backgroundIds?.includes(bg.id)
+      )
+    : backgrounds;
+  const bookScenes = activeBook?.id
+    ? savedScenes.filter((sc) => !sc.bookId || sc.bookId === activeBook.id)
+    : savedScenes;
+  const bookMapLocations = activeBook?.id
+    ? mapLocations.filter((loc) => loc.bookId === activeBook.id)
+    : mapLocations;
+
+  const matchedBookBackground =
+    (candidate.matchedBackground &&
+    bookBackgrounds.some((bg) => bg.id === candidate.matchedBackground!.id)
+      ? candidate.matchedBackground
+      : resolveBackgroundAsset(
+          candidate.backgroundId,
+          candidate.physicalLocationName || candidate.locationName || rawProposedName,
+          bookBackgrounds
+        )) || null;
+
+  const matchedBookScene =
+    bookScenes.length > 0
+      ? findAuthoritativeSceneForPlay(bookScenes, activeBook, {
+          backgroundId: candidate.backgroundId,
+          locationName: candidate.physicalLocationName || candidate.locationName,
+        })
+      : null;
+
+  const matchedBookMapLocation =
+    bookMapLocations.find(
+      (loc) =>
+        (rawProposedId && loc.id === rawProposedId) ||
+        loc.visualAssetId === candidate.backgroundId ||
+        Boolean(loc.visualAssetIds?.includes(candidate.backgroundId)) ||
+        areLocationsEquivalent(loc.name, candidate.physicalLocationName || candidate.locationName)
+    ) || null;
+
+  // Check if candidate matched a background that strictly belongs to a DIFFERENT book
+  const matchedForeignBookBackground = Boolean(
+    activeBook?.id &&
+      candidate.matchedBackground &&
+      candidate.matchedBackground.bookId &&
+      candidate.matchedBackground.bookId !== activeBook.id &&
+      !activeBook.backgroundIds?.includes(candidate.matchedBackground.id) &&
+      !matchedBookBackground
+  );
+
+  if (matchedForeignBookBackground) {
+    return {
+      validId: true,
+      destinationExistsInBook: false,
+      hierarchyConsistent: false,
+      matchedBookBackground: null,
+      matchedBookScene: null,
+      matchedBookMapLocation: null,
+      failureRule: 'objective_destination_outside_active_book',
+      failureDetail: `Destination "${candidate.physicalLocationName || candidate.locationName}" belongs to a different book and does not exist in "${activeBook?.title || activeBook?.id}".`,
+    };
+  }
+
+  const hasRegisteredBookCatalog =
+    bookBackgrounds.length > 0 || bookScenes.length > 0 || bookMapLocations.length > 0;
+  const destinationExistsInBook = hasRegisteredBookCatalog
+    ? Boolean(matchedBookBackground || matchedBookScene || matchedBookMapLocation)
+    : true;
+
+  if (!destinationExistsInBook) {
+    return {
+      validId: true,
+      destinationExistsInBook: false,
+      hierarchyConsistent: true,
+      matchedBookBackground: null,
+      matchedBookScene: null,
+      matchedBookMapLocation: null,
+      failureRule: 'objective_destination_not_in_book',
+      failureDetail: `Destination "${candidate.physicalLocationName || candidate.locationName}" does not match any registered location or background in this book.`,
+    };
+  }
+
+  // Verify book location hierarchy consistency if mapLocations are provided
+  let hierarchyConsistent = true;
+  if (matchedBookMapLocation && matchedBookMapLocation.parentLocationId && bookMapLocations.length > 0) {
+    const parentInBook = bookMapLocations.some(
+      (loc) => loc.id === matchedBookMapLocation.parentLocationId
+    );
+    if (!parentInBook) {
+      hierarchyConsistent = false;
+      return {
+        validId: true,
+        destinationExistsInBook: true,
+        hierarchyConsistent: false,
+        matchedBookBackground,
+        matchedBookScene,
+        matchedBookMapLocation,
+        failureRule: 'objective_hierarchy_inconsistent',
+        failureDetail: `Destination "${matchedBookMapLocation.name}" references a parent location outside this book's hierarchy.`,
+      };
+    }
+  }
+
+  return {
+    validId: true,
+    destinationExistsInBook: true,
+    hierarchyConsistent,
+    matchedBookBackground,
+    matchedBookScene,
+    matchedBookMapLocation,
+  };
+}
+
+/**
+ * Inspects whether a specific candidate destination is ONLY referenced in recall/memory or
+ * hypothetical/planned clauses (rather than letting an unrelated recall/future clause in
+ * another sentence poison a valid physical transition).
+ */
+function analyzeDestinationSpecificClauses(params: {
+  proseText: string;
+  dialogueText: string;
+  destTerms: string[];
+}): {
+  mentionedInActiveProse: boolean;
+  mentionedInActiveDialogue: boolean;
+  onlyInRecallClauses: boolean;
+  onlyInPlannedOrHypotheticalClauses: boolean;
+  matchedActiveNarrationClause?: string;
+  matchedActiveDialogueClause?: string;
+  matchedNonTransitionClause?: string;
+} {
+  const { proseText, dialogueText, destTerms } = params;
+  const unquotedProse = stripQuotedText(proseText || '');
+  const combinedDialogue = `${extractQuotedText(proseText || '')} ${dialogueText || ''}`.replace(/["“”]/g, ' ').trim();
+
+  const matchesDest = (clause: string): boolean => {
+    const norm = normalizeComparisonKey(clause);
+    if (!norm) return false;
+    return destTerms.some((term) => term.length >= 3 && norm.includes(term));
+  };
+
+  let mentionedInActiveProse = false;
+  let mentionedInActiveDialogue = false;
+  let recallMatches = 0;
+  let plannedMatches = 0;
+  let activeMatches = 0;
+  let matchedActiveNarrationClause: string | undefined;
+  let matchedActiveDialogueClause: string | undefined;
+  let matchedNonTransitionClause: string | undefined;
+
+  for (const clause of splitIntoClauses(unquotedProse)) {
+    if (!matchesDest(clause)) continue;
+    const temporal = classifyClauseTemporality(clause);
+    if (temporal === 'past_memory') {
+      recallMatches++;
+      matchedNonTransitionClause = matchedNonTransitionClause || truncateExcerpt(clause);
+    } else if (temporal === 'hypothetical' || temporal === 'future_planned') {
+      plannedMatches++;
+      matchedNonTransitionClause = matchedNonTransitionClause || truncateExcerpt(clause);
+    } else {
+      activeMatches++;
+      mentionedInActiveProse = true;
+      matchedActiveNarrationClause = matchedActiveNarrationClause || truncateExcerpt(clause);
+    }
+  }
+
+  for (const clause of splitIntoClauses(combinedDialogue)) {
+    if (!matchesDest(clause)) continue;
+    const temporal = classifyClauseTemporality(clause);
+    if (temporal === 'past_memory') {
+      recallMatches++;
+      matchedNonTransitionClause = matchedNonTransitionClause || truncateExcerpt(clause);
+    } else if (
+      (temporal === 'hypothetical' || temporal === 'future_planned') &&
+      !DIALOGUE_TRAVEL_INTENTION_RE.test(clause) &&
+      !DIALOGUE_DEPARTURE_OR_IN_TRANSIT_RE.test(clause)
+    ) {
+      plannedMatches++;
+      matchedNonTransitionClause = matchedNonTransitionClause || truncateExcerpt(clause);
+    } else {
+      activeMatches++;
+      mentionedInActiveDialogue = true;
+      matchedActiveDialogueClause = matchedActiveDialogueClause || truncateExcerpt(clause);
+    }
+  }
+
+  return {
+    mentionedInActiveProse,
+    mentionedInActiveDialogue,
+    onlyInRecallClauses: activeMatches === 0 && recallMatches > 0,
+    onlyInPlannedOrHypotheticalClauses: activeMatches === 0 && plannedMatches > 0 && recallMatches === 0,
+    matchedActiveNarrationClause,
+    matchedActiveDialogueClause,
+    matchedNonTransitionClause,
+  };
+}
+
 /**
  * When a multi-segment response includes a genuine location transition without explicit per-segment
- * `sceneUpdate` tags or `arrivalSegmentIndex`, conservatively detects which segment narrates
- * physically arriving at `destinationName` (ignoring quoted dialogue). Defaults to 0 when arrival
- * happens immediately in the opening narration.
+ * `sceneUpdate` tags or `arrivalSegmentIndex`, detects which segment establishes arrival or presence
+ * at `destinationName` across BOTH narration AND dialogue. Defaults to 0 when arrival happens
+ * immediately in the opening beat.
  */
 function inferArrivalSegmentIndex(
   segments: StoryBeatSegment[],
@@ -1332,34 +2557,50 @@ function inferArrivalSegmentIndex(
 
   for (let i = 0; i < segments.length; i++) {
     const segNar = (segments[i].narration || '').trim();
-    if (!segNar) continue;
+    const segDial = (segments[i].text || '').trim();
+    if (!segNar && !segDial) continue;
 
-    const segTransition = detectPhysicalLocationTransitionInProse({
+    const segAnalysis = analyzeNarrativeMovementInProse({
       proseText: segNar,
+      dialogueText: segDial,
       backgrounds,
       savedScenes,
       activeBook,
       protagonistName,
     });
     if (
-      segTransition &&
-      (areLocationsEquivalent(segTransition.backgroundId, destinationBgId) ||
-        areLocationsEquivalent(segTransition.locationName, destinationName))
+      segAnalysis.arrival &&
+      (areLocationsEquivalent(segAnalysis.arrival.backgroundId, destinationBgId) ||
+        areLocationsEquivalent(segAnalysis.arrival.locationName, destinationName))
     ) {
       return i;
     }
 
-    // Strip quoted dialogue before scanning arrival verbs
+    if (
+      (segAnalysis.dialogueArrival || segAnalysis.dialoguePresence) &&
+      (destTerms.some((term) => normalizeComparisonKey(`${segNar} ${segDial}`).includes(term)) ||
+        DIALOGUE_ARRIVAL_OR_PRESENCE_RE.test(segDial))
+    ) {
+      return i;
+    }
+
+    if (
+      segAnalysis.hasExplicitPlayerMovement &&
+      segAnalysis.hasUnresolvedPlayerArrivalCue
+    ) {
+      return i;
+    }
+
     const outsideQuotes = stripQuotedText(segNar);
     if (
-      !PROSE_CONFIRMED_ARRIVAL_VERB_RE.test(outsideQuotes) ||
-      !isPlayerInvolvedInMovementClause(outsideQuotes, protagonistName)
+      outsideQuotes &&
+      PROSE_CONFIRMED_ARRIVAL_VERB_RE.test(outsideQuotes) &&
+      isPlayerInvolvedInMovementClause(outsideQuotes, protagonistName, activeBook)
     ) {
-      continue;
-    }
-    const normOutside = normalizeComparisonKey(outsideQuotes);
-    if (destTerms.some((term) => normOutside.includes(term))) {
-      return i;
+      const normOutside = normalizeComparisonKey(outsideQuotes);
+      if (destTerms.some((term) => normOutside.includes(term))) {
+        return i;
+      }
     }
   }
 
@@ -1394,12 +2635,14 @@ export function resolveTurnSceneTransition(params: {
   authoritativeLocation?: BookAuthoritativeLocationState | null;
   backgrounds: BackgroundAsset[];
   savedScenes?: SceneConfig[];
+  mapLocations?: MapLocationRecord[];
   activeBook?: BookRecord | null;
   manualLocationOverride?: boolean;
   currentLocationName?: string;
   currentLocationDescription?: string;
   locationTransitionTarget?: ExplicitLocationTransitionTarget;
   protagonistName?: string;
+  protagonistAliases?: string[];
   aiDirectionText?: string;
   playerAction?: string;
   timeOfDay?: string | null;
@@ -1411,12 +2654,14 @@ export function resolveTurnSceneTransition(params: {
     authoritativeLocation: explicitAuthLoc,
     backgrounds,
     savedScenes = [],
+    mapLocations = [],
     activeBook,
     manualLocationOverride: manualOverrideParam = false,
     currentLocationName,
     currentLocationDescription,
     locationTransitionTarget,
     protagonistName,
+    protagonistAliases,
     aiDirectionText,
     playerAction,
     timeOfDay,
@@ -1496,8 +2741,7 @@ export function resolveTurnSceneTransition(params: {
   const lastSegmentTransition =
     segmentTransitions.length > 0 ? segmentTransitions[segmentTransitions.length - 1] : undefined;
 
-  // Gather ALL narrative prose (supporting both `narration`, `narrative`, and narrator `text`)
-  // and separate dialogue text so dialogue mentions never trigger false transitions.
+  // Gather BOTH narration and spoken dialogue so semantic evaluation considers full turn context.
   const proseParts: string[] = [];
   const dialogueParts: string[] = [];
   if (typeof rawTurn?.narration === 'string' && rawTurn.narration.trim()) {
@@ -1514,7 +2758,14 @@ export function resolveTurnSceneTransition(params: {
       dialogueParts.push(rawTurn.text.trim());
     }
   }
-  if (Array.isArray(rawTurn?.dialogue)) {
+  if (typeof rawTurn?.dialogue === 'string' && rawTurn.dialogue.trim()) {
+    const spk = typeof rawTurn?.speaker === 'string' ? rawTurn.speaker.trim().toLowerCase() : '';
+    if (spk === 'narrator' || spk === 'narration') {
+      proseParts.push(rawTurn.dialogue.trim());
+    } else {
+      dialogueParts.push(rawTurn.dialogue.trim());
+    }
+  } else if (Array.isArray(rawTurn?.dialogue)) {
     for (const d of rawTurn.dialogue) {
       if (typeof d?.text === 'string' && d.text.trim()) {
         dialogueParts.push(d.text.trim());
@@ -1539,7 +2790,7 @@ export function resolveTurnSceneTransition(params: {
   const allTurnDialogueText = dialogueParts.join(' ').trim();
   const hasTurnText = Boolean(allTurnProseText || allTurnDialogueText);
 
-  const movementAnalysis = hasValidPrev
+  const movementAnalysis: NarrativeMovementAnalysis = hasValidPrev
     ? analyzeNarrativeMovementInProse({
         proseText: allTurnProseText,
         dialogueText: allTurnDialogueText,
@@ -1549,15 +2800,28 @@ export function resolveTurnSceneTransition(params: {
         prevBgId,
         prevLocName,
         protagonistName,
+        protagonistAliases,
         pendingJourney: prevAuth?.pendingJourney,
       })
     : {
         arrival: null,
+        establishedPresence: null,
+        travelIntention: null,
         journeyPending: null,
         hasRecallMention: false,
+        hasRecallLocationOrMovement: false,
+        hasHypotheticalLocationOrMovement: false,
         hasPlannedOrHypothetical: false,
+        hasExplicitPlayerMovement: false,
+        hasPlayerDepartureFromOrigin: false,
+        hasUnresolvedPlayerArrivalCue: false,
         hasOtherCharacterRoomMovement: false,
         hasDialogueMentionOfPlace: false,
+        dialogueArrival: null,
+        dialoguePresence: null,
+        dialogueDeparture: null,
+        dialogueIntention: null,
+        evidenceSource: 'none',
       };
 
   const proseDetectedTransition = movementAnalysis.arrival;
@@ -1567,6 +2831,7 @@ export function resolveTurnSceneTransition(params: {
   let aiProposedName: string | undefined;
   let aiProposedTransition = false;
   const aiProposedReason = rawSceneUpdate?.reason || lastSegmentTransition?.reason;
+  const aiProposedStage = rawSceneUpdate?.transitionStage || lastSegmentTransition?.transitionStage;
 
   if (rawSceneUpdate && (rawSceneUpdate.locationId || rawSceneUpdate.location)) {
     const prop = resolveLocationCandidate({
@@ -1612,49 +2877,6 @@ export function resolveTurnSceneTransition(params: {
     );
   }
 
-  const buildRejectionReason = (proposedLabel: string): { reason: SceneTransitionReason; detail: string } => {
-    if (movementAnalysis.journeyPending) {
-      return {
-        reason: 'within_same_location',
-        detail: `Journey started toward ${movementAnalysis.journeyPending.destinationName}; holding at ${prevLocName || prevBgId} until physical arrival is narrated.`,
-      };
-    }
-    if (movementAnalysis.hasRecallMention) {
-      return {
-        reason: 'memory_recall',
-        detail: `Rejected AI proposal for ${proposedLabel}: historical memory or recall reference does not change current location.`,
-      };
-    }
-    if (movementAnalysis.hasPlannedOrHypothetical) {
-      return {
-        reason: 'dialogue_mention',
-        detail: `Rejected AI proposal for ${proposedLabel}: hypothetical or planned visit does not change current location.`,
-      };
-    }
-    if (movementAnalysis.hasOtherCharacterRoomMovement) {
-      return {
-        reason: 'within_same_location',
-        detail: `Rejected AI proposal for ${proposedLabel}: another character entering or leaving does not change the player's location.`,
-      };
-    }
-    if (movementAnalysis.hasDialogueMentionOfPlace) {
-      return {
-        reason: 'dialogue_mention',
-        detail: `Rejected AI proposal for ${proposedLabel}: location was only mentioned in dialogue.`,
-      };
-    }
-    if (effectiveManualOverride) {
-      return {
-        reason: 'manual_override',
-        detail: `Rejected AI proposal for ${proposedLabel}: manual location override (${prevLocName || prevBgId}) remains active without confirmed physical arrival.`,
-      };
-    }
-    return {
-      reason: 'scene_continuity',
-      detail: `Rejected AI proposal for ${proposedLabel}: narrative did not establish physical player movement or arrival.`,
-    };
-  };
-
   let resolvedBgId = '';
   let resolvedName = '';
   let resolvedPhysicalName = '';
@@ -1671,6 +2893,7 @@ export function resolveTurnSceneTransition(params: {
   let detectedDestinationDescription: string | undefined;
   let backgroundMatched = true;
   let nextUnmatchedDestination: BookAuthoritativeLocationState['unmatchedDestination'] = null;
+  let nextPendingConfirmation: BookAuthoritativeLocationState['pendingConfirmation'] = null;
   let nextManualOverride = effectiveManualOverride;
   let nextPendingJourney: BookAuthoritativeLocationState['pendingJourney'] = prevAuth?.pendingJourney ?? null;
   let decisionAccepted = true;
@@ -1678,6 +2901,29 @@ export function resolveTurnSceneTransition(params: {
   let nextSource: AuthoritativeLocationSource = effectiveManualOverride
     ? 'manual_override'
     : prevAuth?.source || 'initialization';
+
+  // Rich diagnostic fields for transparency & debugging
+  let effectiveAiInterpretation: string | undefined =
+    rawSceneUpdate?.interpretation || lastSegmentTransition?.interpretation;
+  let effectiveTransitionStage: LocationTransitionStage | undefined = aiProposedStage;
+  let effectiveEvidenceSource: LocationEvidenceSource | undefined =
+    rawSceneUpdate?.evidenceSource ||
+    lastSegmentTransition?.evidenceSource ||
+    (movementAnalysis.evidenceSource !== 'none' ? movementAnalysis.evidenceSource : undefined);
+  let effectiveSupportingEvidence: string | undefined =
+    rawSceneUpdate?.supportingEvidence ||
+    lastSegmentTransition?.supportingEvidence ||
+    movementAnalysis.arrival?.evidenceExcerpt ||
+    movementAnalysis.establishedPresence?.evidenceExcerpt ||
+    movementAnalysis.journeyPending?.evidenceExcerpt ||
+    movementAnalysis.travelIntention?.evidenceExcerpt ||
+    movementAnalysis.narrationEvidenceExcerpt ||
+    movementAnalysis.dialogueEvidenceExcerpt;
+  let effectiveValidationRule: string | undefined;
+  let effectiveRejectionCategory: LocationRejectionCategory | undefined;
+  let requiresUserConfirmation = false;
+  let destinationExistsInBook: boolean | undefined;
+  let hierarchyConsistent: boolean | undefined;
 
   const prevMatchedOrg = prevMatchedBg ? resolveBackgroundOrganization(prevMatchedBg) : null;
   const prevPhysicalName =
@@ -1696,10 +2942,130 @@ export function resolveTurnSceneTransition(params: {
     activeBook?.storyTimeline?.currentTimeOfDay ||
     undefined;
 
-  const isAiPhysicalArrivalCorroboratedByContext = (
+  const formatDefaultAiInterpretation = (proposedLabel: string): string | undefined => {
+    if (effectiveAiInterpretation) return effectiveAiInterpretation;
+    if (!aiProposedTransition && !rawSceneUpdate) return undefined;
+    const stageLabel = aiProposedStage || aiProposedReason;
+    if (stageLabel === 'established_presence') {
+      return `AI interpreted the beat as established physical presence at ${proposedLabel}.`;
+    }
+    if (stageLabel === 'arrival' || stageLabel === 'physical_arrival') {
+      return `AI interpreted the beat as physical arrival at ${proposedLabel}.`;
+    }
+    if (stageLabel === 'travel_intention') {
+      return `AI interpreted the beat as travel intention toward ${proposedLabel}.`;
+    }
+    if (stageLabel === 'departure_or_movement' || stageLabel === 'in_transit') {
+      return `AI interpreted the beat as departure or movement toward ${proposedLabel}.`;
+    }
+    if (stageLabel === 'memory_or_hypothetical' || stageLabel === 'memory_recall') {
+      return `AI classified ${proposedLabel} as a memory or hypothetical reference.`;
+    }
+    if (stageLabel === 'location_mention' || stageLabel === 'dialogue_mention') {
+      return `AI classified ${proposedLabel} as a mention without physical transition.`;
+    }
+    if (stageLabel === 'uncertain') {
+      return `AI marked the possible transition to ${proposedLabel} as uncertain.`;
+    }
+    if (aiProposedTransition) {
+      return `AI proposed transitioning to ${proposedLabel}.`;
+    }
+    return undefined;
+  };
+
+  const isEvidenceGroundedInTurn = (snippet: string | undefined): boolean => {
+    if (!snippet || !snippet.trim()) return false;
+    const combinedNorm = normalizeComparisonKey(`${allTurnProseText} ${allTurnDialogueText}`);
+    if (!combinedNorm) return false;
+    const tokens = normalizeComparisonKey(snippet)
+      .split(' ')
+      .filter((t) => t.length >= 3);
+    if (tokens.length === 0) return false;
+    const hits = tokens.filter((t) => combinedNorm.includes(t)).length;
+    return hits >= Math.min(2, tokens.length) && hits / tokens.length >= 0.4;
+  };
+
+  const contextualNarrationArrivalOrPresenceRe =
+    /\b(?:doors?\s+(?:shut|close[ds]?|swing\s+shut)\s+behind|leav(?:e|es|ing)\s+the|left\s+the|outside\s+(?:the|in|by|beside)|out\s+(?:onto|into)\s+the|now\s+(?:in|at|by|beside|inside|outside)|standing\s+(?:in|at|by|beside|near|along)|sitting\s+(?:in|at|by|beside|near|along|where)|seated\s+(?:in|at|by|beside)|paus(?:e|es|ed)\s+(?:in|at|by|outside)|minutes?\s+later|moments?\s+later|soon\s+after|stretches?\s+ahead|surrounds?\s+(?:you|us|them)|flagstones?\s+of|shore\s+of|edge\s+of|banks?\s+of|waters?\s+of|shingle|beneath\s+the\s+(?:trees|sky|candles|ceiling)|cool\s+air\s+of|step(?:s|ped|ping)?\s+(?:back\s+)?(?:in|into|inside|through|onto|out)|walk(?:s|ed|ing)?\s+(?:back\s+)?(?:in|into|inside|through|onto|out|down|up|to\s+the)|com(?:e|es|ing)\s+(?:back|down|up|out|into|onto|through)|came\s+(?:back|down|up|out|into|onto|through)|(?:go|goes|went)\s+(?:back|down|up|out|into|onto|through)|head(?:s|ed)?\s+(?:back|down|up|out)\s+(?:to|into|onto)|mak(?:e|es)\s+(?:your|our|their|his|her)\s+way\s+(?:back|out|down|up|to|into|onto)|made\s+(?:your|our|their|his|her)\s+way\s+(?:back|out|down|up|to|into|onto)|return(?:s|ed|ing)?\s+(?:to|into)|descend(?:s|ed|ing)?\s+(?:the|into|to)|follow(?:s|ed|ing)?\s+[^,.]{1,25}\s+(?:back|down|up|out|into|onto|through|to)|slipp?(?:s|ed|ing)?\s+(?:back\s+)?(?:in|into|inside|out|behind)|cross(?:es|ed|ing)?\s+(?:into|through|the\s+threshold)|emerg(?:e|es|ed|ing)|arriv(?:e|es|ed|ing)|reach(?:es|ed|ing)?\s+(?:the|a)\s+(?!hand\b)|enter(?:s|ed|ing)?)\b/i;
+
+  const casualMentionOnlyRe =
+    /\b(?:did\s+you\s+hear\s+about|have\s+you\s+(?:ever\s+)?(?:been|seen|heard)|talk(?:ed|ing)\s+about|heard\s+about|rumor|stories\s+about|story\s+about|wonder\s+what|sometime|someday|should\s+visit|ought\s+to\s+visit|want\s+to\s+visit|would\s+love\s+to\s+(?:see|visit)|strange\s+creatures\s+live)\b/i;
+
+  type SemanticProposalEval =
+    | {
+        outcome: 'accept';
+        candidate: ReturnType<typeof resolveLocationCandidate>;
+        stage: 'arrival' | 'established_presence';
+        evidenceSource: LocationEvidenceSource;
+        supportingEvidence?: string;
+        validationRule: string;
+        detail: string;
+        objVal: ObjectiveDestinationValidationResult;
+      }
+    | {
+        outcome: 'objective_error';
+        candidate: ReturnType<typeof resolveLocationCandidate>;
+        objVal: ObjectiveDestinationValidationResult;
+        evidenceSource: LocationEvidenceSource;
+        supportingEvidence?: string;
+      }
+    | {
+        outcome: 'in_transit_or_intention';
+        destinationId: string;
+        destinationName: string;
+        stage: 'travel_intention' | 'departure_or_movement';
+        evidenceSource: LocationEvidenceSource;
+        supportingEvidence?: string;
+        detail: string;
+      }
+    | {
+        outcome: 'uncertain_confirm';
+        candidate: ReturnType<typeof resolveLocationCandidate>;
+        evidenceSource: LocationEvidenceSource;
+        supportingEvidence?: string;
+        detail: string;
+        objVal: ObjectiveDestinationValidationResult;
+      }
+    | {
+        outcome: 'semantic_reject';
+        reason: SceneTransitionReason;
+        stage: LocationTransitionStage;
+        evidenceSource: LocationEvidenceSource;
+        supportingEvidence?: string;
+        validationRule: string;
+        detail: string;
+      }
+    | {
+        outcome: 'same_location';
+      };
+
+  const evaluateAiTransitionProposal = (
     aiCandidate: ReturnType<typeof resolveLocationCandidate>
-  ): boolean => {
-    if (!aiCandidate || isGenericLocationPlaceholder(aiCandidate.backgroundId)) return false;
+  ): SemanticProposalEval => {
+    const proposedLabel =
+      aiCandidate.physicalLocationName || aiCandidate.locationName || aiCandidate.backgroundId;
+
+    // 1. Objective structural validation (valid ID, exists in active book, hierarchy consistency)
+    const objVal = validateObjectiveDestinationInBook({
+      candidate: aiCandidate,
+      rawProposedId: rawSceneUpdate?.locationId || lastSegmentTransition?.locationId || rawBgId,
+      rawProposedName: rawSceneUpdate?.location || lastSegmentTransition?.location || rawLocName,
+      backgrounds,
+      savedScenes,
+      mapLocations,
+      activeBook,
+    });
+
+    if (!objVal.validId) {
+      return {
+        outcome: 'objective_error',
+        candidate: aiCandidate,
+        objVal,
+        evidenceSource: effectiveEvidenceSource || 'none',
+        supportingEvidence: effectiveSupportingEvidence,
+      };
+    }
+
     if (
       arePhysicalLocationsEquivalent(
         prevPhysicalName || prevBgId,
@@ -1707,23 +3073,8 @@ export function resolveTurnSceneTransition(params: {
         backgrounds
       )
     ) {
-      return false;
+      return { outcome: 'same_location' };
     }
-    // Hard safety blocks — never override mentions, memories, planned visits, in-transit journeys, or NPC-only entry
-    if (
-      movementAnalysis.hasRecallMention ||
-      movementAnalysis.hasPlannedOrHypothetical ||
-      movementAnalysis.journeyPending ||
-      movementAnalysis.hasOtherCharacterRoomMovement
-    ) {
-      return false;
-    }
-
-    const unquotedProse = stripQuotedText(allTurnProseText || '');
-    const activeClauses = splitProseActiveClauses(unquotedProse);
-    if (activeClauses.length === 0) return false;
-    const activeProseText = activeClauses.join(' ');
-    const normActiveProse = normalizeComparisonKey(activeProseText);
 
     const destTerms = Array.from(
       new Set(
@@ -1737,11 +3088,18 @@ export function resolveTurnSceneTransition(params: {
       )
     );
 
-    const destMentionedInActiveProse = destTerms.some((term) => normActiveProse.includes(term));
+    const destClauses = analyzeDestinationSpecificClauses({
+      proseText: allTurnProseText,
+      dialogueText: allTurnDialogueText,
+      destTerms,
+    });
 
-    // Presence / arrival / threshold / environmental transition signals in active unquoted prose
-    const contextualArrivalOrPresenceRe =
-      /\b(?:doors?\s+(?:shut|close[ds]?|swing\s+shut)\s+behind|left\s+the|leaving\s+the|outside\s+(?:the|in|by|beside)|now\s+(?:in|at|by|beside|inside|outside)|standing\s+(?:in|at|by|beside|near|along)|sitting\s+(?:in|at|by|beside|near|along)|seated\s+(?:in|at|by|beside)|paus(?:e|es|ed)\s+(?:in|at|by|outside)|minutes?\s+later|moments?\s+later|soon\s+after|stretches?\s+ahead|surrounds?\s+(?:you|us|them)|flagstones?\s+of|shore\s+of|edge\s+of|banks?\s+of|waters?\s+of|beneath\s+the\s+(?:trees|sky|candles|ceiling)|cool\s+air\s+of|stepp(?:ed|ing)\s+(?:in|into|inside|through|onto|out)|walk(?:ed|ing)\s+(?:in|into|inside|through|onto|out)|slipp(?:ed|ing)\s+(?:in|into|inside|out)|cross(?:ed|ing)\s+(?:into|through|the\s+threshold)|emerg(?:ed|ing)|arriv(?:ed|ing)|reach(?:ed|ing)|enter(?:ed|ing))\b/i;
+    const unquotedProse = stripQuotedText(allTurnProseText || '');
+    const activeProseClauses = splitProseActiveClauses(unquotedProse);
+    const activeProseText = activeProseClauses.join(' ');
+    const hasNarrationArrivalCue = Boolean(
+      activeProseText && contextualNarrationArrivalOrPresenceRe.test(activeProseText)
+    );
 
     const directionOrActionContext = `${aiDirectionText || ''} ${playerAction || ''}`.trim();
     const normDirAction = normalizeComparisonKey(directionOrActionContext);
@@ -1762,15 +3120,460 @@ export function resolveTurnSceneTransition(params: {
           ))
     );
 
-    if (destMentionedInActiveProse && (contextualArrivalOrPresenceRe.test(activeProseText) || directionTargetsDest || pendingMatchesDest)) {
-      return true;
+    const dialogueArrivalMatchesDest = Boolean(
+      movementAnalysis.dialogueArrival &&
+        (!movementAnalysis.dialogueArrival.locationName ||
+          arePhysicalLocationsEquivalent(
+            movementAnalysis.dialogueArrival.locationName,
+            aiCandidate.physicalLocationName,
+            backgrounds
+          ) ||
+          areLocationsEquivalent(
+            movementAnalysis.dialogueArrival.backgroundId || '',
+            aiCandidate.backgroundId
+          ))
+    );
+
+    const dialoguePresenceMatchesDest = Boolean(
+      movementAnalysis.dialoguePresence &&
+        (!movementAnalysis.dialoguePresence.locationName ||
+          arePhysicalLocationsEquivalent(
+            movementAnalysis.dialoguePresence.locationName,
+            aiCandidate.physicalLocationName,
+            backgrounds
+          ) ||
+          areLocationsEquivalent(
+            movementAnalysis.dialoguePresence.backgroundId || '',
+            aiCandidate.backgroundId
+          ))
+    );
+
+    const resolveEvidenceSourceForDest = (): LocationEvidenceSource => {
+      const hasNar = Boolean(
+        destClauses.mentionedInActiveProse ||
+          hasNarrationArrivalCue ||
+          movementAnalysis.narrationEvidenceExcerpt
+      );
+      const hasDial = Boolean(
+        destClauses.mentionedInActiveDialogue ||
+          dialogueArrivalMatchesDest ||
+          dialoguePresenceMatchesDest ||
+          movementAnalysis.dialogueDeparture ||
+          movementAnalysis.dialogueIntention
+      );
+      if (hasNar && hasDial) return 'both';
+      if (hasDial) return 'dialogue';
+      if (hasNar) return 'narration';
+      if (pendingMatchesDest || directionTargetsDest) return 'context';
+      if (rawSceneUpdate?.evidenceSource && rawSceneUpdate.evidenceSource !== 'none') {
+        return rawSceneUpdate.evidenceSource;
+      }
+      return 'none';
+    };
+
+    const destEvidenceSource = resolveEvidenceSourceForDest();
+    const destSupportingEvidence =
+      rawSceneUpdate?.supportingEvidence ||
+      movementAnalysis.dialogueArrival?.evidenceExcerpt ||
+      movementAnalysis.dialoguePresence?.evidenceExcerpt ||
+      destClauses.matchedActiveNarrationClause ||
+      destClauses.matchedActiveDialogueClause ||
+      destClauses.matchedNonTransitionClause ||
+      movementAnalysis.journeyPending?.evidenceExcerpt ||
+      movementAnalysis.travelIntention?.evidenceExcerpt ||
+      (pendingMatchesDest
+        ? `Prior pending journey toward ${prevAuth!.pendingJourney!.destinationName}.`
+        : undefined) ||
+      (allTurnDialogueText ? truncateExcerpt(allTurnDialogueText) : undefined) ||
+      (allTurnProseText ? truncateExcerpt(allTurnProseText) : undefined);
+
+    const hasPresentPlayerArrivalEvidence = Boolean(
+      proseDetectedTransition ||
+        dialogueArrivalMatchesDest ||
+        dialoguePresenceMatchesDest ||
+        (movementAnalysis.hasExplicitPlayerMovement &&
+          (movementAnalysis.hasUnresolvedPlayerArrivalCue ||
+            (movementAnalysis.hasPlayerDepartureFromOrigin && hasNarrationArrivalCue)))
+    );
+
+    // 2. Semantic non-transitions (memory / recall / hypothetical / future-planned) take priority
+    //    over objective missing-book checks ONLY when no present-time physical player arrival
+    //    occurred in the same beat.
+    if (destClauses.onlyInRecallClauses && !hasPresentPlayerArrivalEvidence) {
+      return {
+        outcome: 'semantic_reject',
+        reason: 'memory_recall',
+        stage: 'memory_or_hypothetical',
+        evidenceSource: destEvidenceSource,
+        supportingEvidence: destClauses.matchedNonTransitionClause || destSupportingEvidence,
+        validationRule: 'semantic_memory_or_recall_only',
+        detail: `Rejected AI proposal for ${proposedLabel}: destination was only referenced as a memory or past recall, not an active physical transition.`,
+      };
     }
 
-    if (pendingMatchesDest && contextualArrivalOrPresenceRe.test(activeProseText)) {
-      return true;
+    if (destClauses.onlyInPlannedOrHypotheticalClauses && !hasPresentPlayerArrivalEvidence) {
+      return {
+        outcome: 'semantic_reject',
+        reason: 'dialogue_mention',
+        stage: 'memory_or_hypothetical',
+        evidenceSource: destEvidenceSource,
+        supportingEvidence: destClauses.matchedNonTransitionClause || destSupportingEvidence,
+        validationRule: 'semantic_hypothetical_or_planned_only',
+        detail: `Rejected AI proposal for ${proposedLabel}: destination was only mentioned as a hypothetical or future plan without travel or arrival.`,
+      };
     }
 
-    return false;
+    // 3. Travel intention or departure / movement WITHOUT arrival or established presence yet
+    const aiConfirmedArrivalWithoutEnRouteDialogue = Boolean(
+      !movementAnalysis.dialogueDeparture &&
+        movementAnalysis.hasExplicitPlayerMovement &&
+        movementAnalysis.hasPlayerDepartureFromOrigin &&
+        (aiProposedStage === 'arrival' || aiProposedStage === 'established_presence') &&
+        rawSceneUpdate?.transition === true &&
+        rawSceneUpdate?.reason === 'physical_arrival'
+    );
+    const hasDepartureWithoutArrival = Boolean(
+      (movementAnalysis.journeyPending ||
+        movementAnalysis.dialogueDeparture ||
+        aiProposedStage === 'departure_or_movement') &&
+        !dialogueArrivalMatchesDest &&
+        !dialoguePresenceMatchesDest &&
+        !proseDetectedTransition &&
+        !movementAnalysis.hasUnresolvedPlayerArrivalCue &&
+        !aiConfirmedArrivalWithoutEnRouteDialogue
+    );
+    if (hasDepartureWithoutArrival) {
+      const targetDestName =
+        movementAnalysis.journeyPending?.destinationName ||
+        movementAnalysis.dialogueDeparture?.destinationName ||
+        proposedLabel;
+      const targetDestId =
+        movementAnalysis.journeyPending?.destinationId ||
+        movementAnalysis.dialogueDeparture?.destinationId ||
+        aiCandidate.backgroundId;
+      return {
+        outcome: 'in_transit_or_intention',
+        destinationId: targetDestId,
+        destinationName: targetDestName,
+        stage: 'departure_or_movement',
+        evidenceSource:
+          movementAnalysis.journeyPending?.source ||
+          (movementAnalysis.dialogueDeparture && movementAnalysis.narrationEvidenceExcerpt
+            ? 'both'
+            : movementAnalysis.dialogueDeparture
+              ? 'dialogue'
+              : destEvidenceSource),
+        supportingEvidence:
+          movementAnalysis.journeyPending?.evidenceExcerpt ||
+          movementAnalysis.dialogueDeparture?.evidenceExcerpt ||
+          destSupportingEvidence,
+        detail: `Departure/movement toward ${targetDestName} established; holding at ${prevPhysicalName || prevLocName || prevBgId} until arrival or established presence is confirmed.`,
+      };
+    }
+
+    const hasIntentionWithoutArrival = Boolean(
+      (movementAnalysis.travelIntention ||
+        movementAnalysis.dialogueIntention ||
+        aiProposedStage === 'travel_intention') &&
+        !dialogueArrivalMatchesDest &&
+        !dialoguePresenceMatchesDest &&
+        !proseDetectedTransition &&
+        !hasNarrationArrivalCue
+    );
+    if (hasIntentionWithoutArrival) {
+      const targetDestName =
+        movementAnalysis.travelIntention?.destinationName ||
+        movementAnalysis.dialogueIntention?.destinationName ||
+        proposedLabel;
+      const targetDestId =
+        movementAnalysis.travelIntention?.destinationId ||
+        movementAnalysis.dialogueIntention?.destinationId ||
+        aiCandidate.backgroundId;
+      return {
+        outcome: 'in_transit_or_intention',
+        destinationId: targetDestId,
+        destinationName: targetDestName,
+        stage: 'travel_intention',
+        evidenceSource:
+          movementAnalysis.travelIntention?.source ||
+          (movementAnalysis.dialogueIntention ? 'dialogue' : destEvidenceSource),
+        supportingEvidence:
+          movementAnalysis.travelIntention?.evidenceExcerpt ||
+          movementAnalysis.dialogueIntention?.evidenceExcerpt ||
+          destSupportingEvidence,
+        detail: `Travel intention toward ${targetDestName} recorded; holding at ${prevPhysicalName || prevLocName || prevBgId} until arrival is established.`,
+      };
+    }
+
+    // 4. Objective book existence & hierarchy structural check (before accepting any arrival!)
+    if (!objVal.destinationExistsInBook || !objVal.hierarchyConsistent) {
+      return {
+        outcome: 'objective_error',
+        candidate: aiCandidate,
+        objVal,
+        evidenceSource: destEvidenceSource,
+        supportingEvidence: destSupportingEvidence,
+      };
+    }
+
+    // 5. Explicit uncertainty from AI (confidence === 'low' or stage === 'uncertain')
+    if (
+      rawSceneUpdate?.confidence === 'low' ||
+      aiProposedStage === 'uncertain' ||
+      rawSceneUpdate?.reason === 'uncertain'
+    ) {
+      return {
+        outcome: 'uncertain_confirm',
+        candidate: aiCandidate,
+        evidenceSource: destEvidenceSource,
+        supportingEvidence: destSupportingEvidence,
+        detail: `AI proposed ${proposedLabel} with uncertain arrival evidence; awaiting user confirmation before changing location.`,
+        objVal,
+      };
+    }
+
+    // 6. Confirmed Arrival or Established Presence (across narration, dialogue, or combined context!)
+    //    Dialogue is treated as FIRST-CLASS evidence alongside narration.
+    if (dialogueArrivalMatchesDest) {
+      const evSource: LocationEvidenceSource = hasNarrationArrivalCue || destClauses.mentionedInActiveProse
+        ? 'both'
+        : 'dialogue';
+      return {
+        outcome: 'accept',
+        candidate: aiCandidate,
+        stage: 'arrival',
+        evidenceSource: evSource,
+        supportingEvidence: movementAnalysis.dialogueArrival?.evidenceExcerpt || destSupportingEvidence,
+        validationRule:
+          evSource === 'both'
+            ? 'corroborated_combined_context_arrival'
+            : 'corroborated_dialogue_arrival',
+        detail: `Accepted arrival at ${proposedLabel} established through ${evSource === 'both' ? 'narration and dialogue' : 'dialogue'}${effectiveManualOverride ? ' (released prior manual override)' : ''}.`,
+        objVal,
+      };
+    }
+
+    if (dialoguePresenceMatchesDest) {
+      const evSource: LocationEvidenceSource = hasNarrationArrivalCue || destClauses.mentionedInActiveProse
+        ? 'both'
+        : 'dialogue';
+      return {
+        outcome: 'accept',
+        candidate: aiCandidate,
+        stage: 'established_presence',
+        evidenceSource: evSource,
+        supportingEvidence: movementAnalysis.dialoguePresence?.evidenceExcerpt || destSupportingEvidence,
+        validationRule:
+          evSource === 'both'
+            ? 'corroborated_combined_context_presence'
+            : 'corroborated_dialogue_established_presence',
+        detail: `Accepted established presence at ${proposedLabel} supported by ${evSource === 'both' ? 'narration and dialogue' : 'dialogue'}${effectiveManualOverride ? ' (released prior manual override)' : ''}.`,
+        objVal,
+      };
+    }
+
+    const hasGroundedAiEvidence = isEvidenceGroundedInTurn(rawSceneUpdate?.supportingEvidence);
+    const hasPlayerMovementNotBlockedByNpc = Boolean(
+      movementAnalysis.hasExplicitPlayerMovement || !movementAnalysis.hasOtherCharacterRoomMovement
+    );
+    const playerCompletedPhysicalArrivalCue = Boolean(
+      movementAnalysis.hasExplicitPlayerMovement &&
+        (movementAnalysis.hasUnresolvedPlayerArrivalCue ||
+          (movementAnalysis.hasPlayerDepartureFromOrigin && hasNarrationArrivalCue))
+    );
+
+    if (
+      hasPlayerMovementNotBlockedByNpc &&
+      ((hasNarrationArrivalCue &&
+        (destClauses.mentionedInActiveProse ||
+          destClauses.mentionedInActiveDialogue ||
+          directionTargetsDest ||
+          pendingMatchesDest)) ||
+        (playerCompletedPhysicalArrivalCue &&
+          (destClauses.mentionedInActiveProse ||
+            destClauses.mentionedInActiveDialogue ||
+            directionTargetsDest ||
+            pendingMatchesDest ||
+            hasGroundedAiEvidence ||
+            aiProposedStage === 'arrival' ||
+            aiProposedStage === 'established_presence' ||
+            rawSceneUpdate?.reason === 'physical_arrival')))
+    ) {
+      const evSource: LocationEvidenceSource = destClauses.mentionedInActiveDialogue
+        ? 'both'
+        : destClauses.mentionedInActiveProse || movementAnalysis.hasExplicitPlayerMovement
+          ? 'narration'
+          : 'context';
+      return {
+        outcome: 'accept',
+        candidate: aiCandidate,
+        stage: aiProposedStage === 'established_presence' ? 'established_presence' : 'arrival',
+        evidenceSource: evSource,
+        supportingEvidence:
+          destClauses.matchedActiveNarrationClause ||
+          movementAnalysis.playerMovementExcerpt ||
+          destSupportingEvidence,
+        validationRule:
+          evSource === 'both'
+            ? 'corroborated_combined_context_arrival'
+            : 'corroborated_narration_arrival',
+        detail: `Accepted validated physical arrival at ${proposedLabel}${effectiveManualOverride ? ' (released prior manual override)' : ''}.`,
+        objVal,
+      };
+    }
+
+    // 7. Other character entering/leaving room while player stayed put
+    //    CRITICAL: ONLY classify as semantic_other_character_movement_only when NO explicit
+    //    player physical movement occurred in the turn. Another character moving in the same
+    //    paragraph or being present at the destination never invalidates explicit player movement.
+    if (
+      movementAnalysis.hasOtherCharacterRoomMovement &&
+      !movementAnalysis.hasExplicitPlayerMovement
+    ) {
+      return {
+        outcome: 'semantic_reject',
+        reason: 'within_same_location',
+        stage: 'same_location',
+        evidenceSource: destEvidenceSource,
+        supportingEvidence:
+          movementAnalysis.otherCharacterMovementExcerpt || destSupportingEvidence,
+        validationRule: 'semantic_other_character_movement_only',
+        detail: `Rejected AI proposal for ${proposedLabel}: another character entering or leaving does not change the player's physical location.`,
+      };
+    }
+
+    // 8. Grounded high-confidence AI semantic interpretation for arrival / established presence
+    //    (e.g., environmental/dialogue context clues without a literal regex arrival phrase)
+    const combinedTurnText = `${allTurnProseText} ${allTurnDialogueText}`.trim();
+    const isCasualMentionText = Boolean(
+      combinedTurnText &&
+        casualMentionOnlyRe.test(combinedTurnText) &&
+        !pendingMatchesDest &&
+        !directionTargetsDest
+    );
+
+    if (
+      (aiProposedStage === 'arrival' || aiProposedStage === 'established_presence') &&
+      rawSceneUpdate?.confidence === 'high' &&
+      hasGroundedAiEvidence &&
+      !isCasualMentionText &&
+      !effectiveManualOverride
+    ) {
+      return {
+        outcome: 'accept',
+        candidate: aiCandidate,
+        stage: aiProposedStage,
+        evidenceSource: rawSceneUpdate?.evidenceSource || destEvidenceSource,
+        supportingEvidence: rawSceneUpdate?.supportingEvidence || destSupportingEvidence,
+        validationRule: 'corroborated_ai_contextual_interpretation',
+        detail: `Accepted ${aiProposedStage === 'established_presence' ? 'established presence' : 'arrival'} at ${proposedLabel} based on grounded story context.`,
+        objVal,
+      };
+    }
+
+    // 9. Pure casual mention / discussion without travel, arrival, or presence
+    if (
+      (destClauses.mentionedInActiveDialogue || destClauses.mentionedInActiveProse) &&
+      !hasNarrationArrivalCue &&
+      !pendingMatchesDest &&
+      !directionTargetsDest
+    ) {
+      if (isCasualMentionText || !hasGroundedAiEvidence || effectiveManualOverride) {
+        return {
+          outcome: 'semantic_reject',
+          reason: 'dialogue_mention',
+          stage: 'location_mention',
+          evidenceSource: destEvidenceSource,
+          supportingEvidence:
+            destClauses.matchedActiveDialogueClause ||
+            destClauses.matchedActiveNarrationClause ||
+            destSupportingEvidence,
+          validationRule: 'semantic_mention_without_travel',
+          detail: `Rejected AI proposal for ${proposedLabel}: destination was only mentioned or discussed without travel, arrival, or established presence.`,
+        };
+      }
+      // Ambiguous grounded reference -> ask user to confirm rather than silently dropping!
+      return {
+        outcome: 'uncertain_confirm',
+        candidate: aiCandidate,
+        evidenceSource: destEvidenceSource,
+        supportingEvidence: rawSceneUpdate?.supportingEvidence || destSupportingEvidence,
+        detail: `Arrival at ${proposedLabel} could not be confirmed decisively from the current beat; confirm to switch location or keep ${prevPhysicalName || prevLocName}.`,
+        objVal,
+      };
+    }
+
+    // 10. Active pending journey or player action targeting this destination, but beat didn't clearly confirm arrival
+    if (pendingMatchesDest || directionTargetsDest) {
+      if (effectiveManualOverride) {
+        return {
+          outcome: 'semantic_reject',
+          reason: 'manual_override',
+          stage: 'uncertain',
+          evidenceSource: destEvidenceSource,
+          supportingEvidence: destSupportingEvidence,
+          validationRule: 'manual_override_requires_confirmed_arrival',
+          detail: `Held manual location override (${prevPhysicalName || prevLocName}) because arrival at ${proposedLabel} was not clearly established.`,
+        };
+      }
+      return {
+        outcome: 'uncertain_confirm',
+        candidate: aiCandidate,
+        evidenceSource: destEvidenceSource === 'none' ? 'context' : destEvidenceSource,
+        supportingEvidence: destSupportingEvidence,
+        detail: `Story context points toward ${proposedLabel}, but arrival is not explicitly confirmed yet; confirm to switch location or remain at ${prevPhysicalName || prevLocName}.`,
+        objVal,
+      };
+    }
+
+    // 11. Recall/planned cues elsewhere ONLY when no present-time player movement occurred
+    //     and the recall/hypothetical reference actually concerns a location or movement.
+    if (
+      !movementAnalysis.hasExplicitPlayerMovement &&
+      (movementAnalysis.hasRecallLocationOrMovement ||
+        (movementAnalysis.hasRecallMention &&
+          !destClauses.mentionedInActiveProse &&
+          !destClauses.mentionedInActiveDialogue))
+    ) {
+      return {
+        outcome: 'semantic_reject',
+        reason: 'memory_recall',
+        stage: 'memory_or_hypothetical',
+        evidenceSource: destEvidenceSource,
+        supportingEvidence: destSupportingEvidence,
+        validationRule: 'semantic_memory_or_recall_only',
+        detail: `Rejected AI proposal for ${proposedLabel}: historical memory or recall reference does not change current location.`,
+      };
+    }
+    if (
+      !movementAnalysis.hasExplicitPlayerMovement &&
+      (movementAnalysis.hasHypotheticalLocationOrMovement || movementAnalysis.hasPlannedOrHypothetical)
+    ) {
+      return {
+        outcome: 'semantic_reject',
+        reason: 'dialogue_mention',
+        stage: 'memory_or_hypothetical',
+        evidenceSource: destEvidenceSource,
+        supportingEvidence: destSupportingEvidence,
+        validationRule: 'semantic_hypothetical_or_planned_only',
+        detail: `Rejected AI proposal for ${proposedLabel}: hypothetical or planned visit does not change current location.`,
+      };
+    }
+
+    // 12. Zero supporting evidence anywhere in turn or context
+    return {
+      outcome: 'semantic_reject',
+      reason: effectiveManualOverride ? 'manual_override' : 'scene_continuity',
+      stage: 'same_location',
+      evidenceSource: 'none',
+      supportingEvidence: undefined,
+      validationRule: effectiveManualOverride
+        ? 'manual_override_no_supporting_evidence'
+        : 'semantic_no_supporting_evidence',
+      detail: effectiveManualOverride
+        ? `Rejected AI proposal for ${proposedLabel}: manual location override (${prevPhysicalName || prevLocName || prevBgId}) remains active with no supporting transition evidence.`
+        : `Rejected AI proposal for ${proposedLabel}: neither narration, dialogue, nor prior travel context provided supporting evidence for moving there.`,
+    };
   };
 
   if (locationTransitionTarget && locationTransitionTarget.destinationName?.trim()) {
@@ -1815,6 +3618,11 @@ export function resolveTurnSceneTransition(params: {
       : Boolean(resolvedBgId && !isGenericLocationPlaceholder(resolvedBgId));
     transitionReason = didTransition ? 'physical_arrival' : 'scene_continuity';
     detectionStatus = didTransition ? 'transition_detected' : 'no_change';
+    effectiveTransitionStage = didTransition ? 'arrival' : 'same_location';
+    effectiveEvidenceSource = 'context';
+    effectiveValidationRule = 'player_explicit_travel_target';
+    destinationExistsInBook = true;
+    hierarchyConsistent = true;
     if (didTransition) {
       detectedDestinationId = resolvedBgId;
       detectedDestinationName = resolvedPhysicalName;
@@ -1822,6 +3630,7 @@ export function resolveTurnSceneTransition(params: {
     }
     nextManualOverride = false;
     nextPendingJourney = null;
+    nextPendingConfirmation = null;
     nextUnmatchedDestination = null;
     nextSource = didTransition ? 'automatic_transition' : prevAuth?.source || 'initialization';
     decisionAccepted = true;
@@ -1874,12 +3683,17 @@ export function resolveTurnSceneTransition(params: {
     didTransition = false;
     transitionReason = rawSceneUpdate?.reason || 'scene_continuity';
     detectionStatus = 'no_change';
+    effectiveTransitionStage = 'same_location';
+    effectiveValidationRule = 'scene_initialization';
+    destinationExistsInBook = true;
+    hierarchyConsistent = true;
     nextSource = 'initialization';
     decisionAccepted = true;
     decisionReason = `Initialized authoritative location to ${resolvedPhysicalName || resolvedName || resolvedBgId}.`;
   } else {
     // Authoritative current location exists (`hasValidPrev === true`).
-    // Evaluate physical arrival using both narrative prose AND contextual AI scene understanding.
+    // Evaluate transition using holistic semantic context (narration + dialogue + prior journey)
+    // paired with objective structural validation (book existence, valid ID, hierarchy consistency).
     const blockedByReason = Boolean(
       rawSceneUpdate?.reason && NON_PHYSICAL_TRANSITION_REASONS.has(rawSceneUpdate.reason)
     );
@@ -1892,164 +3706,30 @@ export function resolveTurnSceneTransition(params: {
       Boolean(rawSceneUpdate?.transition) &&
       rawSceneUpdate?.reason === 'physical_arrival';
 
-    const aiSuDest = aiExplicitTransition
-      ? resolveLocationCandidate({
-          idCandidate:
-            rawSceneUpdate?.locationId ||
-            lastSegmentTransition?.locationId ||
-            (rawBgId && !arePhysicalLocationsEquivalent(rawBgId, prevBgId, backgrounds) ? rawBgId : undefined),
-          nameCandidate: rawSceneUpdate?.location || lastSegmentTransition?.location || rawLocName,
-          descriptionCandidate:
-            rawSceneUpdate?.sceneDescription ||
-            lastSegmentTransition?.sceneDescription ||
-            rawLocDesc,
-          backgrounds,
-          savedScenes,
-          activeBook,
-          timeOfDay: effectiveTimeOfDay,
-          narrativeText: allTurnProseText,
-          preferContextualVariant: true,
-        })
-      : null;
-
-    const contextualAiArrival =
-      !proseDetectedTransition &&
-      aiSuDest &&
-      rawSceneUpdate?.reason === 'physical_arrival' &&
-      isAiPhysicalArrivalCorroboratedByContext(aiSuDest)
-        ? aiSuDest
+    const aiSuDest =
+      aiExplicitTransition || aiProposedTransition
+        ? resolveLocationCandidate({
+            idCandidate:
+              rawSceneUpdate?.locationId ||
+              lastSegmentTransition?.locationId ||
+              (rawBgId && !arePhysicalLocationsEquivalent(rawBgId, prevBgId, backgrounds)
+                ? rawBgId
+                : undefined),
+            nameCandidate: rawSceneUpdate?.location || lastSegmentTransition?.location || rawLocName,
+            descriptionCandidate:
+              rawSceneUpdate?.sceneDescription ||
+              lastSegmentTransition?.sceneDescription ||
+              rawLocDesc,
+            backgrounds,
+            savedScenes,
+            activeBook,
+            timeOfDay: effectiveTimeOfDay,
+            narrativeText: allTurnProseText,
+            preferContextualVariant: true,
+          })
         : null;
 
-    const resolvedArrivalCandidate = (() => {
-      if (proseDetectedTransition) {
-        const proseResolved = resolveLocationCandidate({
-          idCandidate: proseDetectedTransition.backgroundId,
-          nameCandidate: proseDetectedTransition.locationName,
-          descriptionCandidate: proseDetectedTransition.locationDescription || rawLocDesc,
-          backgrounds,
-          savedScenes,
-          activeBook,
-          timeOfDay: effectiveTimeOfDay,
-          narrativeText: allTurnProseText,
-          preferContextualVariant: true,
-        });
-        const aiMatchesProse =
-          aiSuDest &&
-          !isGenericLocationPlaceholder(aiSuDest.backgroundId) &&
-          !arePhysicalLocationsEquivalent(prevPhysicalName || prevBgId, aiSuDest.physicalLocationName || aiSuDest.backgroundId, backgrounds) &&
-          (arePhysicalLocationsEquivalent(aiSuDest.physicalLocationName, proseResolved.physicalLocationName, backgrounds) ||
-            areLocationsEquivalent(aiSuDest.backgroundId, proseResolved.backgroundId));
-        return aiMatchesProse && aiSuDest ? aiSuDest : proseResolved;
-      }
-      if (contextualAiArrival) {
-        return contextualAiArrival;
-      }
-      if (syntheticNoTextPhysicalArrival && rawSceneUpdate) {
-        const preferTopBg =
-          rawBgId &&
-          !isGenericLocationPlaceholder(rawBgId) &&
-          !arePhysicalLocationsEquivalent(rawBgId, prevBgId, backgrounds);
-        return resolveLocationCandidate({
-          idCandidate:
-            rawSceneUpdate.locationId ||
-            (preferTopBg ? rawBgId : normalizeAssetSlug(rawSceneUpdate.location)),
-          nameCandidate: rawSceneUpdate.location || rawLocName,
-          descriptionCandidate: rawSceneUpdate.sceneDescription || rawLocDesc,
-          backgrounds,
-          savedScenes,
-          activeBook,
-          timeOfDay: effectiveTimeOfDay,
-          narrativeText: allTurnProseText,
-          preferContextualVariant: true,
-        });
-      }
-      return null;
-    })();
-
-    if (resolvedArrivalCandidate) {
-      const isDifferentPhysical = !arePhysicalLocationsEquivalent(
-        prevPhysicalName || prevBgId,
-        resolvedArrivalCandidate.physicalLocationName || resolvedArrivalCandidate.backgroundId,
-        backgrounds
-      );
-
-      // Scenario 9: Unmatched destination protection!
-      // When registered backgrounds exist in the library, NEVER silently switch to an unrelated
-      // background or wipe out the current visual scene when the destination has no matching background.
-      const isUnmatchedDestination =
-        isDifferentPhysical &&
-        backgrounds.length > 0 &&
-        !resolvedArrivalCandidate.matchedBackground &&
-        !syntheticNoTextPhysicalArrival;
-
-      if (isUnmatchedDestination) {
-        resolvedBgId = prevBgId;
-        resolvedName = prevLocName;
-        resolvedPhysicalName = prevPhysicalName;
-        resolvedPhysicalKey = prevPhysicalKey;
-        resolvedVisualVariant = prevVisualVariant;
-        resolvedCategory = prevCategory;
-        resolvedDesc = prevDesc || rawLocDesc;
-        resolvedSceneId = prevSceneId;
-        didTransition = false;
-        transitionReason = 'unmatched_destination';
-        detectionStatus = 'unmatched_destination';
-        detectedDestinationId = resolvedArrivalCandidate.backgroundId;
-        detectedDestinationName = resolvedArrivalCandidate.physicalLocationName || resolvedArrivalCandidate.locationName;
-        detectedDestinationDescription = resolvedArrivalCandidate.locationDescription;
-        backgroundMatched = false;
-        decisionAccepted = false;
-        nextPendingJourney = null;
-        nextUnmatchedDestination = {
-          locationId: resolvedArrivalCandidate.backgroundId,
-          locationName: detectedDestinationName,
-          ...(detectedDestinationDescription
-            ? { locationDescription: detectedDestinationDescription }
-            : {}),
-          detectedAt: now,
-          reason: `Detected arrival at "${detectedDestinationName}", which has no registered background. Current scene preserved so you can register or assign a background.`,
-        };
-        decisionReason = `Detected physical arrival at "${detectedDestinationName}", but no registered background matches it. Preserved "${prevPhysicalName || prevLocName}" without selecting an unrelated image.`;
-      } else if (isDifferentPhysical) {
-        resolvedBgId = resolvedArrivalCandidate.backgroundId;
-        resolvedName = resolvedArrivalCandidate.locationName;
-        resolvedPhysicalName = resolvedArrivalCandidate.physicalLocationName;
-        resolvedPhysicalKey = resolvedArrivalCandidate.physicalLocationKey;
-        resolvedVisualVariant = resolvedArrivalCandidate.visualVariant || '';
-        resolvedCategory = resolvedArrivalCandidate.category;
-        resolvedDesc = resolvedArrivalCandidate.locationDescription || rawLocDesc;
-        resolvedSceneId = resolvedArrivalCandidate.sceneId;
-        didTransition = true;
-        transitionReason = 'physical_arrival';
-        detectionStatus = 'transition_detected';
-        detectedDestinationId = resolvedBgId;
-        detectedDestinationName = resolvedPhysicalName;
-        detectedDestinationDescription = resolvedDesc;
-        backgroundMatched = Boolean(resolvedArrivalCandidate.matchedBackground);
-        nextManualOverride = false;
-        nextPendingJourney = null;
-        nextUnmatchedDestination = null;
-        nextSource = 'automatic_transition';
-        decisionAccepted = true;
-        decisionReason = `Accepted validated physical arrival at ${resolvedPhysicalName}${resolvedVisualVariant ? ` (${resolvedVisualVariant} variant)` : ''}${effectiveManualOverride ? ' (released prior manual override)' : ''}.`;
-      } else {
-        resolvedBgId = prevBgId;
-        resolvedName = prevLocName;
-        resolvedPhysicalName = prevPhysicalName;
-        resolvedPhysicalKey = prevPhysicalKey;
-        resolvedVisualVariant = prevVisualVariant;
-        resolvedCategory = prevCategory;
-        resolvedDesc = prevDesc || rawLocDesc;
-        resolvedSceneId = prevSceneId;
-        didTransition = false;
-        transitionReason = 'scene_continuity';
-        detectionStatus = 'no_change';
-        backgroundMatched = Boolean(prevMatchedBg);
-        decisionAccepted = true;
-        decisionReason = `Maintained authoritative location ${prevPhysicalName || prevLocName || prevBgId}.`;
-      }
-    } else {
-      // No confirmed player physical arrival -> HOLD authoritative location!
+    const holdCurrentLocation = () => {
       resolvedBgId = prevBgId;
       resolvedName = prevLocName;
       resolvedPhysicalName = prevPhysicalName;
@@ -2060,11 +3740,364 @@ export function resolveTurnSceneTransition(params: {
       resolvedSceneId = prevSceneId;
       didTransition = false;
       backgroundMatched = Boolean(prevMatchedBg);
+    };
+
+    const applyObjectiveStructuralRejection = (
+      cand: ReturnType<typeof resolveLocationCandidate>,
+      objVal: ObjectiveDestinationValidationResult,
+      evSource: LocationEvidenceSource,
+      suppEv?: string
+    ) => {
+      holdCurrentLocation();
+      const targetName = cand.physicalLocationName || cand.locationName || cand.backgroundId;
+      const isMissingInBook = !objVal.destinationExistsInBook;
+      transitionReason = isMissingInBook ? 'unmatched_destination' : 'scene_continuity';
+      detectionStatus = isMissingInBook ? 'unmatched_destination' : 'no_change';
+      detectedDestinationId = cand.backgroundId;
+      detectedDestinationName = targetName;
+      detectedDestinationDescription = cand.locationDescription;
+      backgroundMatched = isMissingInBook ? false : Boolean(prevMatchedBg);
+      decisionAccepted = false;
+      nextPendingJourney = null;
+      nextPendingConfirmation = null;
+      destinationExistsInBook = objVal.destinationExistsInBook;
+      hierarchyConsistent = objVal.hierarchyConsistent;
+      effectiveValidationRule = objVal.failureRule || 'objective_structural_validation_failed';
+      effectiveRejectionCategory = 'objective_structural_error';
+      effectiveEvidenceSource = evSource;
+      if (suppEv) effectiveSupportingEvidence = suppEv;
+      effectiveAiInterpretation = formatDefaultAiInterpretation(targetName);
+      if (isMissingInBook) {
+        nextUnmatchedDestination = {
+          locationId: cand.backgroundId,
+          locationName: targetName,
+          ...(cand.locationDescription ? { locationDescription: cand.locationDescription } : {}),
+          detectedAt: now,
+          reason:
+            objVal.failureDetail ||
+            `Proposed destination "${targetName}" does not exist in this book's registered locations. Current scene preserved.`,
+        };
+      }
+      decisionReason =
+        objVal.failureDetail ||
+        `Rejected AI proposal for "${targetName}": objective structural validation failed. Preserved "${prevPhysicalName || prevLocName}".`;
+    };
+
+    const applyValidatedTransition = (
+      cand: ReturnType<typeof resolveLocationCandidate>,
+      meta: {
+        stage: 'arrival' | 'established_presence';
+        evidenceSource: LocationEvidenceSource;
+        supportingEvidence?: string;
+        validationRule: string;
+        detail: string;
+      }
+    ) => {
+      resolvedBgId = cand.backgroundId;
+      resolvedName = cand.locationName;
+      resolvedPhysicalName = cand.physicalLocationName;
+      resolvedPhysicalKey = cand.physicalLocationKey;
+      resolvedVisualVariant = cand.visualVariant || '';
+      resolvedCategory = cand.category;
+      resolvedDesc = cand.locationDescription || rawLocDesc;
+      resolvedSceneId = cand.sceneId;
+      didTransition = true;
+      transitionReason = 'physical_arrival';
+      detectionStatus = 'transition_detected';
+      detectedDestinationId = resolvedBgId;
+      detectedDestinationName = resolvedPhysicalName;
+      detectedDestinationDescription = resolvedDesc;
+      backgroundMatched = Boolean(cand.matchedBackground);
+      nextManualOverride = false;
+      nextPendingJourney = null;
+      nextPendingConfirmation = null;
+      nextUnmatchedDestination = null;
+      nextSource = 'automatic_transition';
+      decisionAccepted = true;
+      effectiveTransitionStage = meta.stage;
+      effectiveEvidenceSource = meta.evidenceSource;
+      if (meta.supportingEvidence) effectiveSupportingEvidence = meta.supportingEvidence;
+      effectiveValidationRule = meta.validationRule;
+      effectiveAiInterpretation = formatDefaultAiInterpretation(resolvedPhysicalName);
+      destinationExistsInBook = true;
+      hierarchyConsistent = true;
+      decisionReason = meta.detail;
+    };
+
+    // Case 1: Explicit arrival detected directly across narration or dialogue (`proseDetectedTransition`).
+    // If prose only extracted an unregistered generic terrain word (e.g. "shingle") while the AI
+    // explicitly proposed a valid registered book location (e.g. "The Black Lake Shore"), defer
+    // to Case 2 so the AI's registered book destination is evaluated with full player-movement corroboration.
+    const proseResolvedEarly = proseDetectedTransition
+      ? resolveLocationCandidate({
+          idCandidate: proseDetectedTransition.backgroundId,
+          nameCandidate: proseDetectedTransition.locationName,
+          descriptionCandidate: proseDetectedTransition.locationDescription || rawLocDesc,
+          backgrounds,
+          savedScenes,
+          activeBook,
+          timeOfDay: effectiveTimeOfDay,
+          narrativeText: allTurnProseText,
+          preferContextualVariant: true,
+        })
+      : null;
+    const deferGenericProseToRegisteredAiProposal = Boolean(
+      proseResolvedEarly &&
+        !proseResolvedEarly.matchedBackground &&
+        !proseResolvedEarly.sceneId &&
+        !blockedByReason &&
+        aiSuDest &&
+        (aiExplicitTransition || aiProposedTransition) &&
+        !arePhysicalLocationsEquivalent(
+          prevPhysicalName || prevBgId,
+          aiSuDest.physicalLocationName || aiSuDest.backgroundId,
+          backgrounds
+        ) &&
+        validateObjectiveDestinationInBook({
+          candidate: aiSuDest,
+          rawProposedId: rawSceneUpdate?.locationId || lastSegmentTransition?.locationId || rawBgId,
+          rawProposedName: rawSceneUpdate?.location || lastSegmentTransition?.location || rawLocName,
+          backgrounds,
+          savedScenes,
+          mapLocations,
+          activeBook,
+        }).destinationExistsInBook
+    );
+
+    if (proseDetectedTransition && proseResolvedEarly && !deferGenericProseToRegisteredAiProposal) {
+      const proseResolved = proseResolvedEarly;
+      const aiMatchesProse =
+        aiSuDest &&
+        !isGenericLocationPlaceholder(aiSuDest.backgroundId) &&
+        !arePhysicalLocationsEquivalent(
+          prevPhysicalName || prevBgId,
+          aiSuDest.physicalLocationName || aiSuDest.backgroundId,
+          backgrounds
+        ) &&
+        (arePhysicalLocationsEquivalent(
+          aiSuDest.physicalLocationName,
+          proseResolved.physicalLocationName,
+          backgrounds
+        ) ||
+          areLocationsEquivalent(aiSuDest.backgroundId, proseResolved.backgroundId));
+      const arrivalCand = aiMatchesProse && aiSuDest ? aiSuDest : proseResolved;
+      const isDifferentPhysical = !arePhysicalLocationsEquivalent(
+        prevPhysicalName || prevBgId,
+        arrivalCand.physicalLocationName || arrivalCand.backgroundId,
+        backgrounds
+      );
+
+      if (!isDifferentPhysical) {
+        holdCurrentLocation();
+        transitionReason = 'scene_continuity';
+        detectionStatus = 'no_change';
+        effectiveTransitionStage = 'same_location';
+        effectiveValidationRule = 'already_at_destination';
+        destinationExistsInBook = true;
+        hierarchyConsistent = true;
+        decisionAccepted = true;
+        decisionReason = `Maintained authoritative location ${prevPhysicalName || prevLocName || prevBgId}.`;
+      } else {
+        const objVal = validateObjectiveDestinationInBook({
+          candidate: arrivalCand,
+          rawProposedId: aiMatchesProse ? rawSceneUpdate?.locationId : proseDetectedTransition.backgroundId,
+          rawProposedName: aiMatchesProse ? rawSceneUpdate?.location : proseDetectedTransition.locationName,
+          backgrounds,
+          savedScenes,
+          mapLocations,
+          activeBook,
+        });
+        if (!objVal.validId || !objVal.destinationExistsInBook || !objVal.hierarchyConsistent) {
+          applyObjectiveStructuralRejection(
+            arrivalCand,
+            objVal,
+            proseDetectedTransition.source || 'narration',
+            proseDetectedTransition.evidenceExcerpt
+          );
+        } else {
+          const evSource: LocationEvidenceSource = proseDetectedTransition.source || 'narration';
+          applyValidatedTransition(arrivalCand, {
+            stage: 'arrival',
+            evidenceSource: evSource,
+            supportingEvidence: proseDetectedTransition.evidenceExcerpt,
+            validationRule:
+              evSource === 'dialogue'
+                ? 'corroborated_dialogue_arrival'
+                : evSource === 'both'
+                  ? 'corroborated_combined_context_arrival'
+                  : 'corroborated_narration_arrival',
+            detail: `Accepted validated physical arrival at ${arrivalCand.physicalLocationName}${arrivalCand.visualVariant ? ` (${arrivalCand.visualVariant} variant)` : ''} supported by ${evSource === 'both' ? 'narration and dialogue' : evSource}${effectiveManualOverride ? ' (released prior manual override)' : ''}.`,
+          });
+        }
+      }
+    } else if (syntheticNoTextPhysicalArrival && rawSceneUpdate) {
+      // Synthetic unit-test / metadata-only transition without prose text
+      const preferTopBg =
+        rawBgId &&
+        !isGenericLocationPlaceholder(rawBgId) &&
+        !arePhysicalLocationsEquivalent(rawBgId, prevBgId, backgrounds);
+      const synthCand = resolveLocationCandidate({
+        idCandidate:
+          rawSceneUpdate.locationId ||
+          (preferTopBg ? rawBgId : normalizeAssetSlug(rawSceneUpdate.location)),
+        nameCandidate: rawSceneUpdate.location || rawLocName,
+        descriptionCandidate: rawSceneUpdate.sceneDescription || rawLocDesc,
+        backgrounds,
+        savedScenes,
+        activeBook,
+        timeOfDay: effectiveTimeOfDay,
+        narrativeText: allTurnProseText,
+        preferContextualVariant: true,
+      });
+      const isDifferentPhysical = !arePhysicalLocationsEquivalent(
+        prevPhysicalName || prevBgId,
+        synthCand.physicalLocationName || synthCand.backgroundId,
+        backgrounds
+      );
+      if (isDifferentPhysical) {
+        applyValidatedTransition(synthCand, {
+          stage: 'arrival',
+          evidenceSource: 'context',
+          supportingEvidence: rawSceneUpdate.supportingEvidence,
+          validationRule: 'synthetic_metadata_arrival',
+          detail: `Accepted physical arrival at ${synthCand.physicalLocationName}${synthCand.visualVariant ? ` (${synthCand.visualVariant} variant)` : ''}.`,
+        });
+      } else {
+        holdCurrentLocation();
+        transitionReason = 'scene_continuity';
+        detectionStatus = 'no_change';
+        decisionAccepted = true;
+        decisionReason = `Maintained authoritative location ${prevPhysicalName || prevLocName || prevBgId}.`;
+      }
+    } else if (
+      !blockedByReason &&
+      aiSuDest &&
+      (aiExplicitTransition || aiProposedTransition)
+    ) {
+      // Case 2: Evaluate AI's proposed transition holistically (narration + dialogue + context + objective rules)
+      const proposedLabel = aiSuDest.physicalLocationName || aiSuDest.locationName || aiProposedName || 'new location';
+      effectiveAiInterpretation = formatDefaultAiInterpretation(proposedLabel);
+
+      const evalResult = evaluateAiTransitionProposal(aiSuDest);
+
+      if (evalResult.outcome === 'accept') {
+        applyValidatedTransition(evalResult.candidate, {
+          stage: evalResult.stage,
+          evidenceSource: evalResult.evidenceSource,
+          supportingEvidence: evalResult.supportingEvidence,
+          validationRule: evalResult.validationRule,
+          detail: evalResult.detail,
+        });
+      } else if (evalResult.outcome === 'objective_error') {
+        applyObjectiveStructuralRejection(
+          evalResult.candidate,
+          evalResult.objVal,
+          evalResult.evidenceSource,
+          evalResult.supportingEvidence
+        );
+      } else if (evalResult.outcome === 'in_transit_or_intention') {
+        holdCurrentLocation();
+        nextPendingJourney = {
+          destinationId: evalResult.destinationId,
+          destinationName: evalResult.destinationName,
+          startedAt: now,
+        };
+        nextPendingConfirmation = null;
+        transitionReason = 'in_transit';
+        detectionStatus = 'uncertain';
+        detectedDestinationId = evalResult.destinationId;
+        detectedDestinationName = evalResult.destinationName;
+        effectiveTransitionStage = evalResult.stage;
+        effectiveEvidenceSource = evalResult.evidenceSource;
+        if (evalResult.supportingEvidence) {
+          effectiveSupportingEvidence = evalResult.supportingEvidence;
+        }
+        effectiveValidationRule = 'semantic_in_transit_or_travel_intention';
+        effectiveRejectionCategory = 'semantic_non_transition';
+        destinationExistsInBook = true;
+        hierarchyConsistent = true;
+        decisionAccepted = !aiProposedTransition;
+        decisionReason = evalResult.detail;
+      } else if (evalResult.outcome === 'uncertain_confirm') {
+        holdCurrentLocation();
+        const targetName =
+          evalResult.candidate.physicalLocationName || evalResult.candidate.locationName;
+        transitionReason = 'uncertain';
+        detectionStatus = 'uncertain';
+        detectedDestinationId = evalResult.candidate.backgroundId;
+        detectedDestinationName = targetName;
+        detectedDestinationDescription = evalResult.candidate.locationDescription;
+        effectiveTransitionStage = 'uncertain';
+        effectiveEvidenceSource = evalResult.evidenceSource;
+        if (evalResult.supportingEvidence) {
+          effectiveSupportingEvidence = evalResult.supportingEvidence;
+        }
+        effectiveValidationRule = 'uncertainty_confirmation_requested';
+        effectiveRejectionCategory = 'uncertainty_requires_confirmation';
+        requiresUserConfirmation = true;
+        destinationExistsInBook = evalResult.objVal.destinationExistsInBook;
+        hierarchyConsistent = evalResult.objVal.hierarchyConsistent;
+        nextPendingConfirmation = {
+          locationId: evalResult.candidate.backgroundId,
+          locationName: targetName,
+          backgroundId: evalResult.candidate.backgroundId,
+          ...(evalResult.candidate.locationDescription
+            ? { locationDescription: evalResult.candidate.locationDescription }
+            : {}),
+          ...(evalResult.candidate.sceneId ? { sceneId: evalResult.candidate.sceneId } : {}),
+          ...(effectiveAiInterpretation
+            ? { interpretation: effectiveAiInterpretation, aiInterpretation: effectiveAiInterpretation }
+            : {}),
+          ...(evalResult.supportingEvidence ? { supportingEvidence: evalResult.supportingEvidence } : {}),
+          evidenceSource: evalResult.evidenceSource,
+          validationRule: 'uncertainty_confirmation_requested',
+          detectedAt: now,
+          reason: evalResult.detail,
+        };
+        decisionAccepted = false;
+        decisionReason = evalResult.detail;
+      } else if (evalResult.outcome === 'semantic_reject') {
+        holdCurrentLocation();
+        transitionReason = evalResult.reason;
+        detectionStatus = 'no_change';
+        effectiveTransitionStage = evalResult.stage;
+        effectiveEvidenceSource = evalResult.evidenceSource;
+        if (evalResult.supportingEvidence) {
+          effectiveSupportingEvidence = evalResult.supportingEvidence;
+        }
+        effectiveValidationRule = evalResult.validationRule;
+        effectiveRejectionCategory = 'semantic_non_transition';
+        decisionAccepted = false;
+        decisionReason = evalResult.detail;
+      } else {
+        // same_location
+        holdCurrentLocation();
+        transitionReason = 'scene_continuity';
+        detectionStatus = 'no_change';
+        effectiveTransitionStage = 'same_location';
+        effectiveValidationRule = 'already_at_destination';
+        destinationExistsInBook = true;
+        hierarchyConsistent = true;
+        decisionAccepted = true;
+        decisionReason = `Maintained authoritative location ${prevPhysicalName || prevLocName || prevBgId}.`;
+      }
+    } else {
+      // Case 3: No AI transition proposal (or AI explicitly marked a non-physical reason like
+      // in_transit / dialogue_mention / memory_recall / within_same_location / uncertain)
+      holdCurrentLocation();
 
       if (movementAnalysis.journeyPending) {
         nextPendingJourney = {
           destinationId: movementAnalysis.journeyPending.destinationId,
           destinationName: movementAnalysis.journeyPending.destinationName,
+          startedAt: now,
+        };
+      } else if (movementAnalysis.travelIntention?.destinationName) {
+        nextPendingJourney = {
+          destinationId:
+            movementAnalysis.travelIntention.destinationId ||
+            normalizeAssetSlug(movementAnalysis.travelIntention.destinationName),
+          destinationName: movementAnalysis.travelIntention.destinationName,
           startedAt: now,
         };
       } else if (
@@ -2089,34 +4122,122 @@ export function resolveTurnSceneTransition(params: {
         detectionStatus = 'uncertain';
         detectedDestinationName = nextPendingJourney?.destinationName || aiProposedName;
         detectedDestinationId = nextPendingJourney?.destinationId || aiProposedId;
+        effectiveTransitionStage =
+          aiProposedStage ||
+          (rawSceneUpdate.reason === 'in_transit'
+            ? movementAnalysis.travelIntention && !movementAnalysis.journeyPending
+              ? 'travel_intention'
+              : 'departure_or_movement'
+            : 'uncertain');
+        effectiveValidationRule =
+          rawSceneUpdate.reason === 'uncertain'
+            ? 'uncertainty_confirmation_requested'
+            : 'semantic_in_transit_or_travel_intention';
+        effectiveAiInterpretation = formatDefaultAiInterpretation(
+          detectedDestinationName || prevPhysicalName || prevLocName
+        );
+        if (
+          rawSceneUpdate.reason === 'uncertain' &&
+          aiProposedName &&
+          aiProposedId &&
+          !arePhysicalLocationsEquivalent(prevPhysicalName || prevBgId, aiProposedName, backgrounds)
+        ) {
+          const uncCand = resolveLocationCandidate({
+            idCandidate: aiProposedId,
+            nameCandidate: aiProposedName,
+            backgrounds,
+            savedScenes,
+            activeBook,
+          });
+          const objVal = validateObjectiveDestinationInBook({
+            candidate: uncCand,
+            rawProposedId: aiProposedId,
+            rawProposedName: aiProposedName,
+            backgrounds,
+            savedScenes,
+            mapLocations,
+            activeBook,
+          });
+          if (objVal.validId && objVal.destinationExistsInBook && objVal.hierarchyConsistent) {
+            requiresUserConfirmation = true;
+            effectiveRejectionCategory = 'uncertainty_requires_confirmation';
+            destinationExistsInBook = true;
+            hierarchyConsistent = true;
+            nextPendingConfirmation = {
+              locationId: uncCand.backgroundId,
+              locationName: uncCand.physicalLocationName || uncCand.locationName,
+              backgroundId: uncCand.backgroundId,
+              ...(uncCand.locationDescription ? { locationDescription: uncCand.locationDescription } : {}),
+              ...(uncCand.sceneId ? { sceneId: uncCand.sceneId } : {}),
+              ...(effectiveAiInterpretation
+                ? { interpretation: effectiveAiInterpretation, aiInterpretation: effectiveAiInterpretation }
+                : {}),
+              ...(effectiveSupportingEvidence ? { supportingEvidence: effectiveSupportingEvidence } : {}),
+              evidenceSource: effectiveEvidenceSource || 'context',
+              validationRule: 'uncertainty_confirmation_requested',
+              detectedAt: now,
+              reason: `AI marked transition to ${uncCand.physicalLocationName || uncCand.locationName} as uncertain; confirm to switch location.`,
+            };
+          }
+        }
         decisionAccepted = !aiProposedTransition;
-        decisionReason = nextPendingJourney
-          ? `Travel in progress toward ${nextPendingJourney.destinationName}; keeping current location ${prevPhysicalName || prevLocName} until arrival.`
-          : `Location transition uncertain; preserved current location ${prevPhysicalName || prevLocName}.`;
+        decisionReason = nextPendingConfirmation
+          ? `Location transition to ${nextPendingConfirmation.locationName} is uncertain; awaiting user confirmation while keeping ${prevPhysicalName || prevLocName}.`
+          : nextPendingJourney
+            ? `Travel in progress toward ${nextPendingJourney.destinationName}; keeping current location ${prevPhysicalName || prevLocName} until arrival.`
+            : `Location transition uncertain; preserved current location ${prevPhysicalName || prevLocName}.`;
       } else if (movementAnalysis.journeyPending) {
         transitionReason = 'in_transit';
         detectionStatus = 'uncertain';
         detectedDestinationName = movementAnalysis.journeyPending.destinationName;
         detectedDestinationId = movementAnalysis.journeyPending.destinationId;
+        effectiveTransitionStage = 'departure_or_movement';
+        effectiveEvidenceSource = movementAnalysis.journeyPending.source;
+        effectiveSupportingEvidence = movementAnalysis.journeyPending.evidenceExcerpt;
+        effectiveValidationRule = 'semantic_in_transit_or_travel_intention';
+        effectiveRejectionCategory = aiProposedTransition ? 'semantic_non_transition' : undefined;
         decisionAccepted = !aiProposedTransition;
         decisionReason = `Journey started toward ${movementAnalysis.journeyPending.destinationName}; holding at ${prevPhysicalName || prevLocName || prevBgId} until physical arrival is established.`;
+      } else if (movementAnalysis.travelIntention?.destinationName) {
+        transitionReason = 'in_transit';
+        detectionStatus = 'uncertain';
+        detectedDestinationName = movementAnalysis.travelIntention.destinationName;
+        detectedDestinationId =
+          movementAnalysis.travelIntention.destinationId ||
+          normalizeAssetSlug(movementAnalysis.travelIntention.destinationName);
+        effectiveTransitionStage = 'travel_intention';
+        effectiveEvidenceSource = movementAnalysis.travelIntention.source;
+        effectiveSupportingEvidence = movementAnalysis.travelIntention.evidenceExcerpt;
+        effectiveValidationRule = 'semantic_in_transit_or_travel_intention';
+        effectiveRejectionCategory = aiProposedTransition ? 'semantic_non_transition' : undefined;
+        decisionAccepted = !aiProposedTransition;
+        decisionReason = `Travel intention expressed toward ${movementAnalysis.travelIntention.destinationName}; holding at ${prevPhysicalName || prevLocName || prevBgId} until arrival is established.`;
       } else if (blockedByReason) {
         transitionReason = rawSceneUpdate!.reason!;
         detectionStatus = 'no_change';
+        effectiveTransitionStage =
+          aiProposedStage ||
+          (rawSceneUpdate!.reason === 'memory_recall'
+            ? 'memory_or_hypothetical'
+            : rawSceneUpdate!.reason === 'dialogue_mention'
+              ? 'location_mention'
+              : 'same_location');
+        effectiveValidationRule = 'semantic_ai_declared_non_physical';
+        effectiveRejectionCategory = aiProposedTransition ? 'semantic_non_transition' : undefined;
+        effectiveAiInterpretation = formatDefaultAiInterpretation(
+          aiProposedName || aiProposedId || prevPhysicalName || prevLocName
+        );
         decisionAccepted = !aiProposedTransition;
         decisionReason = aiProposedTransition
-          ? `Rejected AI proposal for ${aiProposedName || aiProposedId}: non-physical reason (${rawSceneUpdate!.reason}).`
+          ? `Rejected AI proposal for ${aiProposedName || aiProposedId}: AI classified it as non-physical (${rawSceneUpdate!.reason}).`
           : `Maintained ${prevPhysicalName || prevLocName || prevBgId} (${rawSceneUpdate!.reason}).`;
-      } else if (aiProposedTransition || aiExplicitTransition) {
-        const proposedLabel = aiProposedName || aiProposedId || 'new location';
-        const rejection = buildRejectionReason(proposedLabel);
-        transitionReason = rejection.reason;
-        detectionStatus = 'no_change';
-        decisionAccepted = false;
-        decisionReason = rejection.detail;
       } else {
         transitionReason = effectiveManualOverride ? 'manual_override' : 'scene_continuity';
         detectionStatus = 'no_change';
+        effectiveTransitionStage = 'same_location';
+        effectiveValidationRule = effectiveManualOverride
+          ? 'manual_override_maintained'
+          : 'scene_continuity';
         decisionAccepted = true;
         decisionReason = effectiveManualOverride
           ? `Maintained manually overridden location ${prevPhysicalName || prevLocName || prevBgId}.`
@@ -2135,6 +4256,15 @@ export function resolveTurnSceneTransition(params: {
     ...(aiProposedName ? { aiProposedLocationName: aiProposedName } : {}),
     aiProposedTransition,
     ...(aiProposedReason ? { aiProposedReason } : {}),
+    ...(effectiveAiInterpretation ? { aiInterpretation: effectiveAiInterpretation } : {}),
+    ...(effectiveTransitionStage ? { transitionStage: effectiveTransitionStage } : {}),
+    ...(effectiveEvidenceSource ? { evidenceSource: effectiveEvidenceSource } : {}),
+    ...(effectiveSupportingEvidence ? { supportingEvidence: effectiveSupportingEvidence } : {}),
+    ...(effectiveValidationRule ? { validationRule: effectiveValidationRule } : {}),
+    ...(effectiveRejectionCategory ? { rejectionCategory: effectiveRejectionCategory } : {}),
+    ...(requiresUserConfirmation ? { requiresUserConfirmation: true } : {}),
+    ...(destinationExistsInBook !== undefined ? { destinationExistsInBook } : {}),
+    ...(hierarchyConsistent !== undefined ? { hierarchyConsistent } : {}),
     acceptedLocationId: resolvedBgId,
     acceptedLocationName: resolvedName || prettifyAssetName(resolvedBgId),
     accepted: decisionAccepted,
@@ -2151,7 +4281,7 @@ export function resolveTurnSceneTransition(params: {
     selectedBackgroundId: resolvedBgId,
     ...(resolvedVisualVariant ? { selectedVisualVariant: resolvedVisualVariant } : {}),
     backgroundMatched,
-    unmatchedDestination: detectionStatus === 'unmatched_destination',
+    unmatchedDestination: (detectionStatus as LocationDetectionStatus) === 'unmatched_destination',
     locationSource: nextManualOverride ? 'manual_override' : nextSource,
     overrideActive: nextManualOverride,
     decisionReason,
@@ -2195,6 +4325,7 @@ export function resolveTurnSceneTransition(params: {
         },
     pendingJourney: nextPendingJourney,
     unmatchedDestination: nextUnmatchedDestination,
+    pendingConfirmation: nextPendingConfirmation,
     lastDecision: locationDecision,
   };
 
@@ -2209,6 +4340,10 @@ export function resolveTurnSceneTransition(params: {
       : {}),
     ...(resolvedDesc ? { sceneDescription: resolvedDesc } : {}),
     reason: transitionReason,
+    ...(effectiveTransitionStage ? { transitionStage: effectiveTransitionStage } : {}),
+    ...(effectiveEvidenceSource ? { evidenceSource: effectiveEvidenceSource } : {}),
+    ...(effectiveSupportingEvidence ? { supportingEvidence: effectiveSupportingEvidence } : {}),
+    ...(effectiveAiInterpretation ? { interpretation: effectiveAiInterpretation } : {}),
     ...(rawSceneUpdate?.arrivalSegmentIndex !== undefined
       ? { arrivalSegmentIndex: rawSceneUpdate.arrivalSegmentIndex }
       : {}),
@@ -2259,11 +4394,13 @@ export function resolveTurnSceneTransition(params: {
         // Either turn-level validation confirmed a physical transition OR this is an initial turn
         // whose later segment narrates a genuine validated physical arrival.
         const segNar = (seg.narration || '').trim();
+        const segDial = (seg.text || '').trim();
         const allowProseCheck = didTransition || (!hasValidPrev && idx > 0);
         const segProseArrival =
-          allowProseCheck && segNar
+          allowProseCheck && (segNar || segDial)
             ? detectPhysicalLocationTransitionInProse({
                 proseText: segNar,
+                dialogueText: segDial,
                 backgrounds,
                 savedScenes,
                 activeBook,

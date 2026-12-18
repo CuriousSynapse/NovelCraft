@@ -14,7 +14,9 @@ import {
   CanonImportRollbackBackup,
   CanonImportValidationResult,
   CanonVerificationStatus,
+  CharacterAsset,
   ImportedStoryRecord,
+  StoryMemoryState,
 } from '../../types/vn';
 import {
   analyzeBookAuDeviations,
@@ -38,7 +40,9 @@ import {
 } from '../../services/canonLookupService';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   BookMarked,
+  Calendar,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -55,23 +59,42 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
+import {
+  BookCanonCodexWorkspace,
+  CodexSectionTab,
+} from './BookCanonCodexWorkspace';
+import { ensureBookCanonCodex } from '../../services/bookCanonCodexService';
 
 interface CanonKnowledgeModalProps {
   collections: CanonCollection[];
   activeBook?: BookRecord | null;
   activeStory?: ImportedStoryRecord | null;
+  characters?: CharacterAsset[];
   bookConfig: BookCanonConfig;
   selectedCollection: CanonCollection | null;
   onUpdateCollections: (nextCollections: CanonCollection[]) => Promise<void> | void;
   onUpdateBookCanonConfig: (nextConfig: BookCanonConfig) => Promise<void> | void;
+  onUpdateStoryMemory?: (nextMemory: StoryMemoryState) => Promise<void> | void;
   onClose: () => void;
 }
 
-type CanonTab = 'browse' | 'deviations' | 'add_import' | 'lookup' | 'rollback';
+type CanonTab =
+  | 'codex_characters'
+  | 'codex_relationships'
+  | 'codex_world_lore'
+  | 'codex_timeline'
+  | 'codex_general_facts'
+  | 'browse'
+  | 'deviations'
+  | 'add_import'
+  | 'lookup'
+  | 'rollback';
 
 const CATEGORY_LABELS: Record<CanonEntityCategory, string> = {
   character: 'Character',
@@ -146,13 +169,36 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = React.mem
   collections,
   activeBook,
   activeStory,
+  characters,
   bookConfig,
   selectedCollection,
   onUpdateCollections,
   onUpdateBookCanonConfig,
+  onUpdateStoryMemory,
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<CanonTab>('browse');
+  const [activeTab, setActiveTab] = useState<CanonTab>('codex_characters');
+  const codexCounts = useMemo(() => {
+    const c = ensureBookCanonCodex(bookConfig.codex);
+    return {
+      characters: c.characters.length,
+      relationships: c.relationships.length,
+      worldLore: c.worldLore.length,
+      timeline: c.timelineEvents.length,
+      generalFacts: c.generalFacts.length,
+    };
+  }, [bookConfig.codex]);
+  const isCodexTab = activeTab.startsWith('codex_');
+  const activeCodexSection: CodexSectionTab =
+    activeTab === 'codex_relationships'
+      ? 'relationships'
+      : activeTab === 'codex_world_lore'
+      ? 'world_lore'
+      : activeTab === 'codex_timeline'
+      ? 'timeline'
+      : activeTab === 'codex_general_facts'
+      ? 'general_facts'
+      : 'characters';
   const [searchQuery, setSearchQuery] = useState('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [categoryFilter, setCategoryFilter] = useState<CanonEntityCategory | 'all'>('all');
@@ -797,7 +843,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = React.mem
                 id="canon-knowledge-modal-title"
                 className="text-base font-bold text-slate-100 flex items-center gap-2"
               >
-                Canon Knowledge Base
+                Book Canon &amp; Character Codex
                 {activeCollection && (
                   <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-amber-500/15 border border-amber-500/40 text-amber-300">
                     {activeCollection.name} ({activeCollection.entries.length} entries)
@@ -805,7 +851,7 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = React.mem
                 )}
               </h2>
               <p className="text-xs text-slate-400">
-                Reference facts from established fictional universes — strictly separated from Book-Specific Story Memory &amp; AU Overrides.
+                Structured Character &amp; Relationship Codex, World &amp; Lore, Timeline, General Canon Facts, and Universe Reference — separated from dynamic Story Memory.
               </p>
             </div>
           </div>
@@ -920,55 +966,109 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = React.mem
             </form>
           )}
 
-          {/* Tab Navigation */}
-          <div className="flex flex-wrap items-center gap-1.5 pt-1">
-            {[
-              { id: 'browse', label: 'Browse & Search', icon: Search },
-              {
-                id: 'deviations',
-                label: `Book AU Overrides (${effectiveDeviations.length})${
-                  pendingAuSuggestions.length + suspiciousPersistedAudits.length > 0
-                    ? ` · ${pendingAuSuggestions.length + suspiciousPersistedAudits.length} Review`
-                    : ''
-                }`,
-                icon: GitBranch,
-              },
-              { id: 'add_import', label: editingEntryId ? 'Edit Entry' : 'Add / Import Facts', icon: Upload },
-              { id: 'lookup', label: 'External Reference Lookup', icon: Globe },
-              {
-                id: 'rollback',
-                label: `Import Rollback & Audit${detectedBatches.length > 0 ? ` (${detectedBatches.length})` : ''}`,
-                icon: History,
-              },
-            ].map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              const isAlertRollback =
-                tab.id === 'rollback' && suspiciousBatches.length > 0 && !isActive;
-              const isAlertDeviations =
-                tab.id === 'deviations' &&
-                (pendingAuSuggestions.length > 0 || suspiciousPersistedAudits.length > 0) &&
-                !isActive;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id as CanonTab)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    isActive
-                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50'
-                      : isAlertRollback
-                      ? 'bg-red-500/15 hover:bg-red-500/25 text-red-200 border border-red-500/40'
-                      : isAlertDeviations
-                      ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/40'
-                      : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
+          {/* Primary 5-Section Book Canon Codex Navigation */}
+          <div className="space-y-2 pt-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                {
+                  id: 'codex_characters' as CanonTab,
+                  label: `Characters (${codexCounts.characters})`,
+                  icon: Users,
+                },
+                {
+                  id: 'codex_relationships' as CanonTab,
+                  label: `Relationships (${codexCounts.relationships})`,
+                  icon: ArrowLeftRight,
+                },
+                {
+                  id: 'codex_world_lore' as CanonTab,
+                  label: `World & Lore (${codexCounts.worldLore})`,
+                  icon: Globe,
+                },
+                {
+                  id: 'codex_timeline' as CanonTab,
+                  label: `Timeline & Events (${codexCounts.timeline})`,
+                  icon: Calendar,
+                },
+                {
+                  id: 'codex_general_facts' as CanonTab,
+                  label: `General Canon Facts (${codexCounts.generalFacts})`,
+                  icon: Tag,
+                },
+              ].map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-amber-500/20 text-amber-200 border border-amber-500/60 shadow-sm'
+                        : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700/80'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Universe Reference & AU Override Tools */}
+            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-800/80">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mr-1">
+                Universe &amp; AU Tools:
+              </span>
+              {[
+                { id: 'browse', label: 'Universe Browse', icon: Search },
+                {
+                  id: 'deviations',
+                  label: `Book AU Overrides (${effectiveDeviations.length})${
+                    pendingAuSuggestions.length + suspiciousPersistedAudits.length > 0
+                      ? ` · ${pendingAuSuggestions.length + suspiciousPersistedAudits.length} Review`
+                      : ''
+                  }`,
+                  icon: GitBranch,
+                },
+                { id: 'add_import', label: editingEntryId ? 'Edit Entry' : 'Add / Import Facts', icon: Upload },
+                { id: 'lookup', label: 'External Lookup', icon: BookMarked },
+                {
+                  id: 'rollback',
+                  label: `Import Rollback${detectedBatches.length > 0 ? ` (${detectedBatches.length})` : ''}`,
+                  icon: History,
+                },
+              ].map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                const isAlertRollback =
+                  tab.id === 'rollback' && suspiciousBatches.length > 0 && !isActive;
+                const isAlertDeviations =
+                  tab.id === 'deviations' &&
+                  (pendingAuSuggestions.length > 0 || suspiciousPersistedAudits.length > 0) &&
+                  !isActive;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id as CanonTab)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-500/50'
+                        : isAlertRollback
+                        ? 'bg-red-500/15 hover:bg-red-500/25 text-red-200 border border-red-500/40'
+                        : isAlertDeviations
+                        ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/40'
+                        : 'bg-slate-900/70 hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-slate-800'
+                    }`}
+                  >
+                    <Icon className="w-3 h-3" />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
 
@@ -1067,6 +1167,32 @@ export const CanonKnowledgeModal: React.FC<CanonKnowledgeModalProps> = React.mem
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-4">
+          {isCodexTab && (
+            <BookCanonCodexWorkspace
+              activeSection={activeCodexSection}
+              onChangeSection={(sec) =>
+                setActiveTab(
+                  sec === 'relationships'
+                    ? 'codex_relationships'
+                    : sec === 'world_lore'
+                    ? 'codex_world_lore'
+                    : sec === 'timeline'
+                    ? 'codex_timeline'
+                    : sec === 'general_facts'
+                    ? 'codex_general_facts'
+                    : 'codex_characters'
+                )
+              }
+              bookConfig={bookConfig}
+              activeBook={activeBook}
+              activeStory={activeStory}
+              selectedCollection={activeCollection}
+              characters={characters}
+              onUpdateBookCanonConfig={onUpdateBookCanonConfig}
+              onUpdateStoryMemory={onUpdateStoryMemory}
+            />
+          )}
+
           {activeTab === 'browse' && (
             <div className="space-y-4">
               <div className="flex flex-col sm:flex-row gap-2.5">

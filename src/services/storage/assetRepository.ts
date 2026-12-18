@@ -12,6 +12,9 @@ import {
   DiaryEntry,
   CustomFontAsset,
   InteractionAsset,
+  WorldMapRecord,
+  MapLocationRecord,
+  MapMarkerRecord,
 } from '../../types/vn';
 import { DeepSeekParser } from '../deepseekParser';
 import {
@@ -105,6 +108,19 @@ export interface IAssetRepository {
   getInteraction?(id: string): Promise<InteractionAsset | null>;
   saveInteraction?(interaction: InteractionAsset, imageBlob?: Blob): Promise<void>;
   deleteInteraction?(id: string): Promise<void>;
+  // Hierarchical World Maps, Independent Locations & Normalized Map Markers (Additive v8 stores)
+  getWorldMaps?(bookId?: string): Promise<WorldMapRecord[]>;
+  getWorldMap?(id: string): Promise<WorldMapRecord | null>;
+  saveWorldMap?(map: WorldMapRecord): Promise<void>;
+  deleteWorldMap?(id: string): Promise<void>;
+  getMapLocations?(bookId?: string): Promise<MapLocationRecord[]>;
+  getMapLocation?(id: string): Promise<MapLocationRecord | null>;
+  saveMapLocation?(location: MapLocationRecord): Promise<void>;
+  deleteMapLocation?(id: string): Promise<void>;
+  getMapMarkers?(bookId?: string): Promise<MapMarkerRecord[]>;
+  getMapMarker?(id: string): Promise<MapMarkerRecord | null>;
+  saveMapMarker?(marker: MapMarkerRecord): Promise<void>;
+  deleteMapMarker?(id: string): Promise<void>;
 
   replaceWorkspaceStores?(data: {
     backgrounds: BackgroundAsset[];
@@ -118,6 +134,9 @@ export interface IAssetRepository {
     diary_entries?: DiaryEntry[];
     custom_fonts?: CustomFontAsset[];
     interactions?: InteractionAsset[];
+    world_maps?: WorldMapRecord[];
+    map_locations?: MapLocationRecord[];
+    map_markers?: MapMarkerRecord[];
   }): Promise<void>;
 
   // Export / Import
@@ -149,7 +168,7 @@ export interface IAssetRepository {
 }
 
 const DB_NAME = 'novelcraft_engine_db';
-const DB_VERSION = 7;
+const DB_VERSION = 8;
 
 export class IndexedDBAssetRepository implements IAssetRepository {
   private dbPromise: Promise<IDBDatabase> | null = null;
@@ -215,6 +234,24 @@ export class IndexedDBAssetRepository implements IAssetRepository {
         if (!db.objectStoreNames.contains('recovery_snapshots')) {
           const snapStore = db.createObjectStore('recovery_snapshots', { keyPath: 'id' });
           snapStore.createIndex('by_createdAt', 'createdAt', { unique: false });
+        }
+        // Additive v8 stores for book-scoped Hierarchical World Maps, Independent Locations, and Map Markers.
+        // Never alters or clears any existing v1-v7 object stores.
+        if (!db.objectStoreNames.contains('world_maps')) {
+          const mapStore = db.createObjectStore('world_maps', { keyPath: 'id' });
+          mapStore.createIndex('by_bookId', 'bookId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('map_locations')) {
+          const locStore = db.createObjectStore('map_locations', { keyPath: 'id' });
+          locStore.createIndex('by_bookId', 'bookId', { unique: false });
+          locStore.createIndex('by_parentLocationId', 'parentLocationId', { unique: false });
+          locStore.createIndex('by_mapId', 'mapId', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('map_markers')) {
+          const markerStore = db.createObjectStore('map_markers', { keyPath: 'id' });
+          markerStore.createIndex('by_bookId', 'bookId', { unique: false });
+          markerStore.createIndex('by_mapId', 'mapId', { unique: false });
+          markerStore.createIndex('by_locationId', 'locationId', { unique: false });
         }
       };
 
@@ -1066,6 +1103,148 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     }
   }
 
+  // --- Hierarchical World Maps, Independent Locations & Normalized Map Markers (v8) ---
+  async getWorldMaps(bookId?: string): Promise<WorldMapRecord[]> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('world_maps')) return [];
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('world_maps', 'readonly');
+      const store = tx.objectStore('world_maps');
+      const req =
+        bookId && store.indexNames.contains('by_bookId')
+          ? store.index('by_bookId').getAll(bookId)
+          : store.getAll();
+      req.onsuccess = () => {
+        const rows = (req.result || []) as WorldMapRecord[];
+        resolve(bookId ? rows.filter((r) => r.bookId === bookId) : rows);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getWorldMap(id: string): Promise<WorldMapRecord | null> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('world_maps')) return null;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('world_maps', 'readonly');
+      const store = tx.objectStore('world_maps');
+      const req = store.get(id);
+      req.onsuccess = () => resolve((req.result as WorldMapRecord) || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveWorldMap(map: WorldMapRecord): Promise<void> {
+    const db = await this.getDB();
+    const tx = db.transaction('world_maps', 'readwrite');
+    const store = tx.objectStore('world_maps');
+    const req = store.put(map);
+    return this.waitTransaction(tx, req, `saveWorldMap(${map.id})`);
+  }
+
+  async deleteWorldMap(id: string): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('world_maps')) return;
+    const tx = db.transaction('world_maps', 'readwrite');
+    const store = tx.objectStore('world_maps');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteWorldMap(${id})`);
+  }
+
+  async getMapLocations(bookId?: string): Promise<MapLocationRecord[]> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('map_locations')) return [];
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('map_locations', 'readonly');
+      const store = tx.objectStore('map_locations');
+      const req =
+        bookId && store.indexNames.contains('by_bookId')
+          ? store.index('by_bookId').getAll(bookId)
+          : store.getAll();
+      req.onsuccess = () => {
+        const rows = (req.result || []) as MapLocationRecord[];
+        resolve(bookId ? rows.filter((r) => r.bookId === bookId) : rows);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getMapLocation(id: string): Promise<MapLocationRecord | null> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('map_locations')) return null;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('map_locations', 'readonly');
+      const store = tx.objectStore('map_locations');
+      const req = store.get(id);
+      req.onsuccess = () => resolve((req.result as MapLocationRecord) || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveMapLocation(location: MapLocationRecord): Promise<void> {
+    const db = await this.getDB();
+    const tx = db.transaction('map_locations', 'readwrite');
+    const store = tx.objectStore('map_locations');
+    const req = store.put(location);
+    return this.waitTransaction(tx, req, `saveMapLocation(${location.id})`);
+  }
+
+  async deleteMapLocation(id: string): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('map_locations')) return;
+    const tx = db.transaction('map_locations', 'readwrite');
+    const store = tx.objectStore('map_locations');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteMapLocation(${id})`);
+  }
+
+  async getMapMarkers(bookId?: string): Promise<MapMarkerRecord[]> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('map_markers')) return [];
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('map_markers', 'readonly');
+      const store = tx.objectStore('map_markers');
+      const req =
+        bookId && store.indexNames.contains('by_bookId')
+          ? store.index('by_bookId').getAll(bookId)
+          : store.getAll();
+      req.onsuccess = () => {
+        const rows = (req.result || []) as MapMarkerRecord[];
+        resolve(bookId ? rows.filter((r) => r.bookId === bookId) : rows);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async getMapMarker(id: string): Promise<MapMarkerRecord | null> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('map_markers')) return null;
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('map_markers', 'readonly');
+      const store = tx.objectStore('map_markers');
+      const req = store.get(id);
+      req.onsuccess = () => resolve((req.result as MapMarkerRecord) || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async saveMapMarker(marker: MapMarkerRecord): Promise<void> {
+    const db = await this.getDB();
+    const tx = db.transaction('map_markers', 'readwrite');
+    const store = tx.objectStore('map_markers');
+    const req = store.put(marker);
+    return this.waitTransaction(tx, req, `saveMapMarker(${marker.id})`);
+  }
+
+  async deleteMapMarker(id: string): Promise<void> {
+    const db = await this.getDB();
+    if (!db.objectStoreNames.contains('map_markers')) return;
+    const tx = db.transaction('map_markers', 'readwrite');
+    const store = tx.objectStore('map_markers');
+    const req = store.delete(id);
+    return this.waitTransaction(tx, req, `deleteMapMarker(${id})`);
+  }
+
   async replaceWorkspaceStores(data: {
     backgrounds: BackgroundAsset[];
     characters: CharacterAsset[];
@@ -1078,6 +1257,9 @@ export class IndexedDBAssetRepository implements IAssetRepository {
     diary_entries?: DiaryEntry[];
     custom_fonts?: CustomFontAsset[];
     interactions?: InteractionAsset[];
+    world_maps?: WorldMapRecord[];
+    map_locations?: MapLocationRecord[];
+    map_markers?: MapMarkerRecord[];
   }): Promise<void> {
     const db = await this.getDB();
     const storeNames = [
@@ -1092,6 +1274,9 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       'diary_entries',
       'custom_fonts',
       'interactions',
+      'world_maps',
+      'map_locations',
+      'map_markers',
     ].filter((name) => db.objectStoreNames.contains(name));
 
     await new Promise<void>((resolve, reject) => {
@@ -1157,6 +1342,18 @@ export class IndexedDBAssetRepository implements IAssetRepository {
         if (data.interactions && storeNames.includes('interactions')) {
           const s = tx.objectStore('interactions');
           for (const item of data.interactions) s.put(item);
+        }
+        if (data.world_maps && storeNames.includes('world_maps')) {
+          const s = tx.objectStore('world_maps');
+          for (const item of data.world_maps) s.put(item);
+        }
+        if (data.map_locations && storeNames.includes('map_locations')) {
+          const s = tx.objectStore('map_locations');
+          for (const item of data.map_locations) s.put(item);
+        }
+        if (data.map_markers && storeNames.includes('map_markers')) {
+          const s = tx.objectStore('map_markers');
+          for (const item of data.map_markers) s.put(item);
         }
       } catch (err) {
         try {
@@ -1421,6 +1618,9 @@ export class IndexedDBAssetRepository implements IAssetRepository {
       'diary_entries',
       'custom_fonts',
       'interactions',
+      'world_maps',
+      'map_locations',
+      'map_markers',
     ].filter((name) => db.objectStoreNames.contains(name));
     for (const storeName of storesToClear) {
       await new Promise<void>((resolve, reject) => {

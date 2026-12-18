@@ -74,6 +74,7 @@ interface TimelineScheduleWorkspaceProps {
   initialTabNonce?: number;
   onNavigateToBooks: () => void;
   onNavigateToPlay: () => void;
+  onLocateOnMap?: (locationId: string) => void;
 }
 
 type WorkspaceTab = TimelineWorkspaceTab;
@@ -90,6 +91,7 @@ export const TimelineScheduleWorkspace: React.FC<TimelineScheduleWorkspaceProps>
   initialTabNonce = 0,
   onNavigateToBooks,
   onNavigateToPlay,
+  onLocateOnMap,
 }) => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(initialTab);
 
@@ -925,6 +927,7 @@ export const TimelineScheduleWorkspace: React.FC<TimelineScheduleWorkspaceProps>
           onUpdateBook={onUpdateBook}
           onUpdateBookAndStory={onUpdateBookAndStory}
           onOpenEventLedger={() => setActiveTab('ledger')}
+          onLocateOnMap={onLocateOnMap}
         />
       )}
 

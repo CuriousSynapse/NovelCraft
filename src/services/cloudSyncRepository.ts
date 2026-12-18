@@ -25,6 +25,9 @@ export type CloudSyncEntityType =
   | 'diary_entries'
   | 'interactions'
   | 'custom_fonts'
+  | 'world_maps'
+  | 'map_locations'
+  | 'map_markers'
   | 'user_settings'
   | 'user_preferences';
 
@@ -38,9 +41,30 @@ export const ALL_CLOUD_SYNC_ENTITY_TYPES: readonly CloudSyncEntityType[] = [
   'diary_entries',
   'interactions',
   'custom_fonts',
+  'world_maps',
+  'map_locations',
+  'map_markers',
   'user_settings',
   'user_preferences',
 ] as const;
+
+export const OPTIONAL_MAP_CLOUD_ENTITY_TYPES = new Set<CloudSyncEntityType>([
+  'world_maps',
+  'map_locations',
+  'map_markers',
+]);
+
+function isMissingCloudTableError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the table')
+  );
+}
 
 export const LIGHTWEIGHT_ENTITY_COLUMNS =
   'user_id, id, version, content_hash, client_updated_at, updated_at, deleted_at, last_device_id';
@@ -462,6 +486,9 @@ function extractIndexedColumns(
     case 'imported_sources':
     case 'scenes':
     case 'diary_entries':
+    case 'world_maps':
+    case 'map_locations':
+    case 'map_markers':
       return {
         book_id: typeof payload.bookId === 'string' ? payload.bookId : null,
       };
@@ -739,6 +766,9 @@ export class CloudSyncRepository {
       diary_entries: 0,
       interactions: 0,
       custom_fonts: 0,
+      world_maps: 0,
+      map_locations: 0,
+      map_markers: 0,
       user_settings: 0,
       user_preferences: 0,
       asset_blobs: 0,
@@ -752,6 +782,10 @@ export class CloudSyncRepository {
         .is('deleted_at', null);
 
       if (error) {
+        if (OPTIONAL_MAP_CLOUD_ENTITY_TYPES.has(entityType) && isMissingCloudTableError(error)) {
+          counts[entityType] = 0;
+          continue;
+        }
         throw new Error(`Failed to count cloud "${entityType}": ${error.message}`);
       }
       counts[entityType] = count || 0;
@@ -783,6 +817,9 @@ export class CloudSyncRepository {
       counts.diary_entries > 0 ||
       counts.interactions > 0 ||
       counts.custom_fonts > 0 ||
+      counts.world_maps > 0 ||
+      counts.map_locations > 0 ||
+      counts.map_markers > 0 ||
       counts.imported_sources > 0 ||
       counts.asset_blobs > 0;
 
@@ -879,6 +916,12 @@ export class CloudSyncRepository {
             if (row?.id) map.set(row.id, row);
           }
           return map;
+        }
+        if (
+          OPTIONAL_MAP_CLOUD_ENTITY_TYPES.has(params.entityType) &&
+          isMissingCloudTableError(error)
+        ) {
+          return new Map<string, CloudEntityMetaRow>();
         }
         lastErr = error;
         if (!isTransientCloudError(error) || attempt === maxAttempts) {
@@ -1343,6 +1386,12 @@ export class CloudSyncRepository {
 
     const { data, error } = await query;
     if (error) {
+      if (
+        OPTIONAL_MAP_CLOUD_ENTITY_TYPES.has(params.entityType) &&
+        isMissingCloudTableError(error)
+      ) {
+        return [];
+      }
       throw new Error(
         `Failed to fetch delta for "${params.entityType}": ${formatSupabaseErrorDetails(error)}`
       );

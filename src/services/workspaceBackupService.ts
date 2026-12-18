@@ -21,6 +21,9 @@ import {
   DiaryEntry,
   CustomFontAsset,
   InteractionAsset,
+  WorldMapRecord,
+  MapLocationRecord,
+  MapMarkerRecord,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
 import {
@@ -31,8 +34,10 @@ import {
 import {
   FISH_AUDIO_SETTINGS_STORAGE_KEY,
   FishAudioStoredSettings,
+  remapBookVoiceRouting,
 } from '../config/characterVoices';
 import { PLAYER_PROFILE_STORAGE_KEY_PREFIX } from './playerCharacterProfileService';
+import { remapBookCanonCodex } from './bookCanonCodexService';
 import {
   DIARY_ENTRIES_FALLBACK_SETTING_KEY,
   getAllDiaryEntries,
@@ -52,6 +57,22 @@ import {
   remapInteractionParticipantIds,
   saveInteractionAssetRecord,
 } from './interactionAssetService';
+import {
+  WORLD_MAPS_FALLBACK_SETTING_KEY,
+  MAP_LOCATIONS_FALLBACK_SETTING_KEY,
+  MAP_MARKERS_FALLBACK_SETTING_KEY,
+  collectWorldMapBlobIds,
+  deleteMapLocationRecordOnly,
+  deleteMapMarkerRecordOnly,
+  deleteWorldMapRecordOnly,
+  listAllMapLocations,
+  listAllMapMarkers,
+  listAllWorldMaps,
+  saveMapLocationRecord,
+  saveMapMarkerRecord,
+  saveWorldMapRecord,
+} from './worldMapService';
+import { remapBookWorldMapState } from './worldMapGameplayService';
 
 export const WORKSPACE_BACKUP_FORMAT = 'novelcraft_workspace_backup' as const;
 export const WORKSPACE_BACKUP_VERSION = 1;
@@ -64,6 +85,9 @@ const EXCLUDED_SETTING_KEYS = new Set([
   DIARY_ENTRIES_FALLBACK_SETTING_KEY,
   CUSTOM_FONTS_FALLBACK_SETTING_KEY,
   INTERACTION_ASSETS_FALLBACK_SETTING_KEY,
+  WORLD_MAPS_FALLBACK_SETTING_KEY,
+  MAP_LOCATIONS_FALLBACK_SETTING_KEY,
+  MAP_MARKERS_FALLBACK_SETTING_KEY,
 ]);
 
 const KNOWN_SETTING_KEYS = [
@@ -129,6 +153,9 @@ export interface WorkspaceSafetySnapshot {
   diaryEntries?: DiaryEntry[];
   customFonts?: CustomFontAsset[];
   interactions?: InteractionAsset[];
+  worldMaps?: WorldMapRecord[];
+  mapLocations?: MapLocationRecord[];
+  mapMarkers?: MapMarkerRecord[];
 }
 
 const textEncoder = new TextEncoder();
@@ -601,6 +628,9 @@ export async function exportFullWorkspaceBackup(
     diaryEntries,
     customFonts,
     interactions,
+    worldMaps,
+    mapLocations,
+    mapMarkers,
   ] = await Promise.all([
     repo.getBooks(),
     repo.getImportedStories(),
@@ -612,6 +642,9 @@ export async function exportFullWorkspaceBackup(
     getAllDiaryEntries(repo),
     listCustomFonts(repo),
     listAllInteractionAssets(repo),
+    listAllWorldMaps(repo),
+    listAllMapLocations(repo),
+    listAllMapMarkers(repo),
   ]);
 
   const localStorageEntries = collectNovelCraftLocalStorage(storage);
@@ -633,6 +666,9 @@ export async function exportFullWorkspaceBackup(
     if (font.blobId) blobIdSet.add(font.blobId);
   }
   for (const bId of collectInteractionBlobIds(interactions)) {
+    blobIdSet.add(bId);
+  }
+  for (const bId of collectWorldMapBlobIds(worldMaps)) {
     blobIdSet.add(bId);
   }
   for (const bk of books) {
@@ -732,6 +768,15 @@ export async function exportFullWorkspaceBackup(
   for (const inter of interactions) {
     await appendRecordLine({ recordType: 'interaction', data: inter });
   }
+  for (const wm of worldMaps) {
+    await appendRecordLine({ recordType: 'world_map', data: wm });
+  }
+  for (const loc of mapLocations) {
+    await appendRecordLine({ recordType: 'map_location', data: loc });
+  }
+  for (const marker of mapMarkers) {
+    await appendRecordLine({ recordType: 'map_marker', data: marker });
+  }
   for (const setting of rawSettings) {
     await appendRecordLine({
       recordType: 'setting',
@@ -798,6 +843,9 @@ export async function exportFullWorkspaceBackup(
     localStorageKeys: localStorageEntries.length,
     diaryEntries: diaryEntries.length,
     customFonts: customFonts.length,
+    worldMaps: worldMaps.length,
+    mapLocations: mapLocations.length,
+    mapMarkers: mapMarkers.length,
   };
 
   const header: WorkspaceBackupHeader = {
@@ -929,6 +977,9 @@ export async function validateAndPreviewWorkspaceBackup(
     localStorageKeys: 0,
     diaryEntries: 0,
     customFonts: 0,
+    worldMaps: 0,
+    mapLocations: 0,
+    mapMarkers: 0,
   };
   const warnings: string[] = [];
 
@@ -1015,6 +1066,15 @@ export async function validateAndPreviewWorkspaceBackup(
       case 'custom_font':
         actualCounts.customFonts = (actualCounts.customFonts || 0) + 1;
         break;
+      case 'world_map':
+        actualCounts.worldMaps = (actualCounts.worldMaps || 0) + 1;
+        break;
+      case 'map_location':
+        actualCounts.mapLocations = (actualCounts.mapLocations || 0) + 1;
+        break;
+      case 'map_marker':
+        actualCounts.mapMarkers = (actualCounts.mapMarkers || 0) + 1;
+        break;
       case 'setting':
         actualCounts.settingsKeys++;
         break;
@@ -1084,6 +1144,9 @@ export async function validateAndPreviewWorkspaceBackup(
     'localStorageKeys',
     'diaryEntries',
     'customFonts',
+    'worldMaps',
+    'mapLocations',
+    'mapMarkers',
   ];
   for (const field of countFields) {
     if (
@@ -1137,6 +1200,9 @@ export async function createWorkspaceSafetySnapshot(
     diaryEntries,
     customFonts,
     interactions,
+    worldMaps,
+    mapLocations,
+    mapMarkers,
   ] = await Promise.all([
     repo.getBooks(),
     repo.getImportedStories(),
@@ -1148,6 +1214,9 @@ export async function createWorkspaceSafetySnapshot(
     getAllDiaryEntries(repo),
     listCustomFonts(repo),
     listAllInteractionAssets(repo),
+    listAllWorldMaps(repo),
+    listAllMapLocations(repo),
+    listAllMapMarkers(repo),
   ]);
 
   const blobIds = new Set<string>();
@@ -1166,6 +1235,9 @@ export async function createWorkspaceSafetySnapshot(
     if (font.blobId) blobIds.add(font.blobId);
   }
   for (const bId of collectInteractionBlobIds(interactions)) {
+    blobIds.add(bId);
+  }
+  for (const bId of collectWorldMapBlobIds(worldMaps)) {
     blobIds.add(bId);
   }
   for (const bk of books) {
@@ -1197,6 +1269,9 @@ export async function createWorkspaceSafetySnapshot(
     diaryEntries,
     customFonts,
     interactions,
+    worldMaps,
+    mapLocations,
+    mapMarkers,
   };
 }
 
@@ -1214,6 +1289,9 @@ async function clearAndPopulateRepoFallback(
     diary_entries?: DiaryEntry[];
     custom_fonts?: CustomFontAsset[];
     interactions?: InteractionAsset[];
+    world_maps?: WorldMapRecord[];
+    map_locations?: MapLocationRecord[];
+    map_markers?: MapMarkerRecord[];
   }
 ): Promise<void> {
   if (typeof repo.replaceWorkspaceStores === 'function') {
@@ -1222,18 +1300,33 @@ async function clearAndPopulateRepoFallback(
   }
 
   // Fallback for mock/in-memory IAssetRepository implementations in tests
-  const [oldBgs, oldChars, oldScenes, oldStories, oldSources, oldBooks, oldDiaryEntries, oldFonts, oldInteractions] =
-    await Promise.all([
-      repo.getBackgrounds(),
-      repo.getCharacters(),
-      repo.getScenes(),
-      repo.getImportedStories(),
-      repo.getImportedSources(),
-      repo.getBooks(),
-      getAllDiaryEntries(repo),
-      listCustomFonts(repo),
-      listAllInteractionAssets(repo),
-    ]);
+  const [
+    oldBgs,
+    oldChars,
+    oldScenes,
+    oldStories,
+    oldSources,
+    oldBooks,
+    oldDiaryEntries,
+    oldFonts,
+    oldInteractions,
+    oldWorldMaps,
+    oldMapLocations,
+    oldMapMarkers,
+  ] = await Promise.all([
+    repo.getBackgrounds(),
+    repo.getCharacters(),
+    repo.getScenes(),
+    repo.getImportedStories(),
+    repo.getImportedSources(),
+    repo.getBooks(),
+    getAllDiaryEntries(repo),
+    listCustomFonts(repo),
+    listAllInteractionAssets(repo),
+    listAllWorldMaps(repo),
+    listAllMapLocations(repo),
+    listAllMapMarkers(repo),
+  ]);
 
   const oldBlobIds = new Set<string>();
   if (typeof repo.getAllBlobIds === 'function') {
@@ -1243,6 +1336,7 @@ async function clearAndPopulateRepoFallback(
   for (const ch of oldChars) collectCharacterBlobIds(ch, oldBlobIds);
   for (const ft of oldFonts) if (ft.blobId) oldBlobIds.add(ft.blobId);
   for (const bId of collectInteractionBlobIds(oldInteractions)) oldBlobIds.add(bId);
+  for (const bId of collectWorldMapBlobIds(oldWorldMaps)) oldBlobIds.add(bId);
   for (const bk of oldBooks) {
     if (bk.diarySettings?.backgroundBlobId) oldBlobIds.add(bk.diarySettings.backgroundBlobId);
   }
@@ -1255,6 +1349,9 @@ async function clearAndPopulateRepoFallback(
   for (const ch of oldChars) await repo.deleteCharacter(ch.id);
   for (const inter of oldInteractions) await deleteInteractionAsset(inter.id, repo);
   for (const d of oldDiaryEntries) await deleteDiaryEntryRecord(d.id, repo);
+  for (const m of oldMapMarkers) await deleteMapMarkerRecordOnly(m.id, repo);
+  for (const l of oldMapLocations) await deleteMapLocationRecordOnly(l.id, repo);
+  for (const wm of oldWorldMaps) await deleteWorldMapRecordOnly(wm.id, repo);
   for (const ft of oldFonts) {
     if (typeof repo.deleteCustomFont === 'function') {
       await repo.deleteCustomFont(ft.id);
@@ -1266,6 +1363,9 @@ async function clearAndPopulateRepoFallback(
     await repo.deleteSetting(DIARY_ENTRIES_FALLBACK_SETTING_KEY);
     await repo.deleteSetting(CUSTOM_FONTS_FALLBACK_SETTING_KEY);
     await repo.deleteSetting(INTERACTION_ASSETS_FALLBACK_SETTING_KEY);
+    await repo.deleteSetting(WORLD_MAPS_FALLBACK_SETTING_KEY);
+    await repo.deleteSetting(MAP_LOCATIONS_FALLBACK_SETTING_KEY);
+    await repo.deleteSetting(MAP_MARKERS_FALLBACK_SETTING_KEY);
   } else {
     await repo.setActiveBookId(null);
     await repo.setActiveStoryId(null);
@@ -1297,6 +1397,21 @@ async function clearAndPopulateRepoFallback(
   if (data.interactions?.length) {
     for (const inter of data.interactions) {
       await saveInteractionAssetRecord(inter, undefined, repo);
+    }
+  }
+  if (data.world_maps?.length) {
+    for (const wm of data.world_maps) {
+      await saveWorldMapRecord(wm, repo);
+    }
+  }
+  if (data.map_locations?.length) {
+    for (const loc of data.map_locations) {
+      await saveMapLocationRecord(loc, repo);
+    }
+  }
+  if (data.map_markers?.length) {
+    for (const mkr of data.map_markers) {
+      await saveMapMarkerRecord(mkr, repo);
     }
   }
 }
@@ -1339,6 +1454,9 @@ export async function restoreWorkspaceSafetySnapshot(
     diary_entries: snapshot.diaryEntries || [],
     custom_fonts: snapshot.customFonts || [],
     interactions: snapshot.interactions || [],
+    world_maps: snapshot.worldMaps || [],
+    map_locations: snapshot.mapLocations || [],
+    map_markers: snapshot.mapMarkers || [],
   });
   replaceLocalStorageEntries(snapshot.localStorageEntries, targetStorage);
 }
@@ -1357,6 +1475,9 @@ function emptyCategoryCounts(): WorkspaceRestoreCategoryCounts {
     localStorageKeys: 0,
     diaryEntries: 0,
     customFonts: 0,
+    worldMaps: 0,
+    mapLocations: 0,
+    mapMarkers: 0,
   };
 }
 
@@ -1564,6 +1685,9 @@ export async function restoreFullWorkspaceBackup(
   const backupDiaryEntries: DiaryEntry[] = [];
   const backupCustomFonts: CustomFontAsset[] = [];
   const backupInteractions: InteractionAsset[] = [];
+  const backupWorldMaps: WorldMapRecord[] = [];
+  const backupMapLocations: MapLocationRecord[] = [];
+  const backupMapMarkers: MapMarkerRecord[] = [];
   const backupSettings: Array<{ key: string; value: any }> = [];
   const backupLocalStorage: Array<{ key: string; value: string }> = [];
   let encryptedCreds: EncryptedWorkspaceCredentials | null = null;
@@ -1600,6 +1724,15 @@ export async function restoreFullWorkspaceBackup(
         break;
       case 'custom_font':
         backupCustomFonts.push(parsed.data as CustomFontAsset);
+        break;
+      case 'world_map':
+        backupWorldMaps.push(parsed.data as WorldMapRecord);
+        break;
+      case 'map_location':
+        backupMapLocations.push(parsed.data as MapLocationRecord);
+        break;
+      case 'map_marker':
+        backupMapMarkers.push(parsed.data as MapMarkerRecord);
         break;
       case 'setting':
         if (
@@ -1711,6 +1844,9 @@ export async function restoreFullWorkspaceBackup(
         diary_entries: backupDiaryEntries,
         custom_fonts: backupCustomFonts,
         interactions: backupInteractions,
+        world_maps: backupWorldMaps,
+        map_locations: backupMapLocations,
+        map_markers: backupMapMarkers,
       });
 
       if (options.__simulateFailureAfterClearForTest) {
@@ -1762,6 +1898,9 @@ export async function restoreFullWorkspaceBackup(
       imported.localStorageKeys = backupLocalStorage.length;
       imported.diaryEntries = backupDiaryEntries.length;
       imported.customFonts = backupCustomFonts.length;
+      imported.worldMaps = backupWorldMaps.length;
+      imported.mapLocations = backupMapLocations.length;
+      imported.mapMarkers = backupMapMarkers.length;
 
       emit?.({
         phase: 'complete',
@@ -1818,6 +1957,9 @@ export async function restoreFullWorkspaceBackup(
     existingDiaryEntries,
     existingFonts,
     existingInteractions,
+    existingWorldMaps,
+    existingMapLocations,
+    existingMapMarkers,
   ] = await Promise.all([
     repo.getBooks(),
     repo.getImportedStories(),
@@ -1829,6 +1971,9 @@ export async function restoreFullWorkspaceBackup(
     getAllDiaryEntries(repo),
     listCustomFonts(repo),
     listAllInteractionAssets(repo),
+    listAllWorldMaps(repo),
+    listAllMapLocations(repo),
+    listAllMapMarkers(repo),
   ]);
 
   const usedBookIds = new Set(existingBooks.map((b) => b.id));
@@ -1840,6 +1985,9 @@ export async function restoreFullWorkspaceBackup(
   const usedInteractionIds = new Set(existingInteractions.map((i) => i.id));
   const usedDiaryIds = new Set(existingDiaryEntries.map((d) => d.id));
   const usedFontIds = new Set(existingFonts.map((f) => f.id));
+  const usedWorldMapIds = new Set(existingWorldMaps.map((m) => m.id));
+  const usedMapLocationIds = new Set(existingMapLocations.map((l) => l.id));
+  const usedMapMarkerIds = new Set(existingMapMarkers.map((m) => m.id));
   const usedBlobIds = new Set<string>();
   if (typeof repo.getAllBlobIds === 'function') {
     for (const id of await repo.getAllBlobIds()) usedBlobIds.add(id);
@@ -1848,6 +1996,7 @@ export async function restoreFullWorkspaceBackup(
   for (const ch of existingCharacters) collectCharacterBlobIds(ch, usedBlobIds);
   for (const ft of existingFonts) if (ft.blobId) usedBlobIds.add(ft.blobId);
   for (const bId of collectInteractionBlobIds(existingInteractions)) usedBlobIds.add(bId);
+  for (const bId of collectWorldMapBlobIds(existingWorldMaps)) usedBlobIds.add(bId);
 
   // 1. Plan Book IDs (never overwrite existing books)
   const bookIdMap = new Map<string, string>();
@@ -2254,6 +2403,88 @@ export async function restoreFullWorkspaceBackup(
     fontsToSave.push(nextFont);
   }
 
+  // 6c. Plan Hierarchical World Maps, Independent Locations, and Markers with book-scoped ID remapping
+  const worldMapIdMap = new Map<string, string>();
+  const mapLocationIdMap = new Map<string, string>();
+  const worldMapsToSave: WorldMapRecord[] = [];
+  const mapLocationsToSave: MapLocationRecord[] = [];
+  const mapMarkersToSave: MapMarkerRecord[] = [];
+
+  for (const wm of backupWorldMaps) {
+    let targetId = wm.id;
+    if (usedWorldMapIds.has(wm.id)) {
+      targetId = allocateUniqueId(wm.id, usedWorldMapIds, 'restored');
+      duplicated.worldMaps = (duplicated.worldMaps || 0) + 1;
+    } else {
+      usedWorldMapIds.add(wm.id);
+      imported.worldMaps = (imported.worldMaps || 0) + 1;
+    }
+    worldMapIdMap.set(wm.id, targetId);
+  }
+  for (const loc of backupMapLocations) {
+    let targetId = loc.id;
+    if (usedMapLocationIds.has(loc.id)) {
+      targetId = allocateUniqueId(loc.id, usedMapLocationIds, 'restored');
+      duplicated.mapLocations = (duplicated.mapLocations || 0) + 1;
+    } else {
+      usedMapLocationIds.add(loc.id);
+      imported.mapLocations = (imported.mapLocations || 0) + 1;
+    }
+    mapLocationIdMap.set(loc.id, targetId);
+  }
+  for (const wm of backupWorldMaps) {
+    const targetBlobId = ensureMappedBlobId(wm.blobId);
+    worldMapsToSave.push({
+      ...wm,
+      id: worldMapIdMap.get(wm.id) || wm.id,
+      bookId: bookIdMap.get(wm.bookId) || wm.bookId,
+      blobId: targetBlobId,
+      parentMapId: wm.parentMapId ? worldMapIdMap.get(wm.parentMapId) || wm.parentMapId : null,
+      parentLocationId: wm.parentLocationId
+        ? mapLocationIdMap.get(wm.parentLocationId) || wm.parentLocationId
+        : null,
+    });
+  }
+  for (const loc of backupMapLocations) {
+    mapLocationsToSave.push({
+      ...loc,
+      id: mapLocationIdMap.get(loc.id) || loc.id,
+      bookId: bookIdMap.get(loc.bookId) || loc.bookId,
+      parentLocationId: loc.parentLocationId
+        ? mapLocationIdMap.get(loc.parentLocationId) || loc.parentLocationId
+        : null,
+      mapId: loc.mapId ? worldMapIdMap.get(loc.mapId) || loc.mapId : null,
+      visualAssetId: loc.visualAssetId
+        ? bgIdMap.get(loc.visualAssetId) || loc.visualAssetId
+        : null,
+      ...(loc.visualAssetIds?.length
+        ? {
+            visualAssetIds: Array.from(
+              new Set(loc.visualAssetIds.map((bid) => bgIdMap.get(bid) || bid).filter(Boolean))
+            ),
+          }
+        : {}),
+      associatedSceneIds: (loc.associatedSceneIds || []).map((sid) => sceneIdMap.get(sid) || sid),
+    });
+  }
+  for (const mkr of backupMapMarkers) {
+    let targetId = mkr.id;
+    if (usedMapMarkerIds.has(mkr.id)) {
+      targetId = allocateUniqueId(mkr.id, usedMapMarkerIds, 'restored');
+      duplicated.mapMarkers = (duplicated.mapMarkers || 0) + 1;
+    } else {
+      usedMapMarkerIds.add(mkr.id);
+      imported.mapMarkers = (imported.mapMarkers || 0) + 1;
+    }
+    mapMarkersToSave.push({
+      ...mkr,
+      id: targetId,
+      bookId: bookIdMap.get(mkr.bookId) || mkr.bookId,
+      mapId: worldMapIdMap.get(mkr.mapId) || mkr.mapId,
+      locationId: mapLocationIdMap.get(mkr.locationId) || mkr.locationId,
+    });
+  }
+
   for (const bk of backupBooks) {
     if (bk.diarySettings?.backgroundBlobId) {
       ensureMappedBlobId(bk.diarySettings.backgroundBlobId);
@@ -2310,6 +2541,15 @@ export async function restoreFullWorkspaceBackup(
   }
   for (const inter of interactionsToSave) {
     await saveInteractionAssetRecord(inter, undefined, repo);
+  }
+  for (const wm of worldMapsToSave) {
+    await saveWorldMapRecord(wm, repo);
+  }
+  for (const loc of mapLocationsToSave) {
+    await saveMapLocationRecord(loc, repo);
+  }
+  for (const mkr of mapMarkersToSave) {
+    await saveMapMarkerRecord(mkr, repo);
   }
   for (const src of backupSources) {
     await repo.saveImportedSource({
@@ -2375,6 +2615,14 @@ export async function restoreFullWorkspaceBackup(
       ...(st.importedSourceIds
         ? { importedSourceIds: st.importedSourceIds.map((id) => sourceIdMap.get(id) || id) }
         : {}),
+      ...(st.canonSettings?.codex
+        ? {
+            canonSettings: {
+              ...st.canonSettings,
+              codex: remapBookCanonCodex(st.canonSettings.codex, charIdMap),
+            },
+          }
+        : {}),
       continuationPoint: remappedCp,
     });
   }
@@ -2428,8 +2676,35 @@ export async function restoreFullWorkspaceBackup(
         }
       : undefined;
 
+    const remappedVoiceRouting = remapBookVoiceRouting(bk.voiceRouting, charIdMap);
+    const remappedWorldMapState = remapBookWorldMapState(bk.worldMapState, {
+      targetBookId,
+      locationIdMap: mapLocationIdMap,
+      characterIdMap: charIdMap,
+      regenerateConnectionIds: wasDup,
+    });
+    const remappedPlannedEvents = Array.isArray(bk.plannedEvents)
+      ? bk.plannedEvents.map((ev) => ({
+          ...ev,
+          bookId: targetBookId,
+          ...(ev.mapLocationId
+            ? { mapLocationId: mapLocationIdMap.get(ev.mapLocationId) || ev.mapLocationId }
+            : {}),
+        }))
+      : undefined;
+
+    const remappedCanonSettings = bk.canonSettings
+      ? {
+          ...bk.canonSettings,
+          ...(bk.canonSettings.codex
+            ? { codex: remapBookCanonCodex(bk.canonSettings.codex, charIdMap) }
+            : {}),
+        }
+      : undefined;
+
     await repo.saveBook({
       ...bk,
+      ...(remappedCanonSettings ? { canonSettings: remappedCanonSettings } : {}),
       id: targetBookId,
       title: wasDup ? `${bk.title} (Restored)` : bk.title,
       activeStoryId: storyIdMap.get(bk.activeStoryId) || bk.activeStoryId,
@@ -2474,12 +2749,22 @@ export async function restoreFullWorkspaceBackup(
                       bk.authoritativeLocation.sceneId,
                   }
                 : {}),
+              ...(bk.authoritativeLocation.mapLocationId
+                ? {
+                    mapLocationId:
+                      mapLocationIdMap.get(bk.authoritativeLocation.mapLocationId) ||
+                      bk.authoritativeLocation.mapLocationId,
+                  }
+                : {}),
             },
           }
         : {}),
       ...(remappedStaging ? { characterStagingDefaults: remappedStaging } : {}),
       ...(remappedAgeStates ? { characterAgeStates: remappedAgeStates } : {}),
       ...(remappedDiarySettings ? { diarySettings: remappedDiarySettings } : {}),
+      ...(remappedVoiceRouting ? { voiceRouting: remappedVoiceRouting } : {}),
+      ...(remappedWorldMapState ? { worldMapState: remappedWorldMapState } : {}),
+      ...(remappedPlannedEvents ? { plannedEvents: remappedPlannedEvents } : {}),
       ...(credsForBook
         ? {
             aiConfiguration: {

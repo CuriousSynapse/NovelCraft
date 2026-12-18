@@ -28,6 +28,10 @@ import {
   detectCanonFactsConflicts,
   textMentionsEntityName,
 } from './canonFactsAuthority';
+import {
+  buildCodexPromptContext,
+  hasCodexContent,
+} from './bookCanonCodexService';
 
 export const CANON_COLLECTIONS_SETTING_KEY = 'canon_knowledge_collections_v1';
 export const CANON_IMPORT_ROLLBACK_BACKUP_KEY = 'canon_import_rollback_backup_v1';
@@ -894,6 +898,7 @@ export function resolveBookCanonConfig(params: {
         explicit.rejectedAuSuggestions.length > 0
           ? { rejectedAuSuggestions: explicit.rejectedAuSuggestions }
           : {}),
+        ...(explicit.codex ? { codex: explicit.codex } : {}),
         updatedAt: explicit.updatedAt,
       },
       collection: matchedCol,
@@ -1975,8 +1980,9 @@ export function retrieveRelevantCanonForPrompt(params: {
       params.bookConfig.enabled &&
       params.bookConfig.adherenceMode !== 'disabled'
   );
+  const codexActive = hasCodexContent(params.bookConfig.codex);
 
-  if (!universeCanonActive && normalizedBookCanonRules.length === 0) {
+  if (!universeCanonActive && normalizedBookCanonRules.length === 0 && !codexActive) {
     const excludedUniverse: CanonFactAuditItem[] = (params.collection?.entries || []).map(
       (entry) => ({
         id: entry.id,
@@ -2001,6 +2007,11 @@ export function retrieveRelevantCanonForPrompt(params: {
         bookCanonRules: 0,
         bookAuOverrides: 0,
         universeEntries: excludedUniverse.length,
+        codexCharacters: 0,
+        codexRelationships: 0,
+        codexWorldLore: 0,
+        codexTimelineEvents: 0,
+        codexGeneralFacts: 0,
       },
       includedCount: 0,
       excludedCount: excludedUniverse.length,
@@ -2027,6 +2038,17 @@ export function retrieveRelevantCanonForPrompt(params: {
       canonFactsReport: emptyReport,
     };
   }
+
+  // Relevance-aware Book Canon Codex retrieval (Characters, Relationships, World & Lore, Timeline, General Facts)
+  const codexRetrieval = codexActive
+    ? buildCodexPromptContext({
+        codex: params.bookConfig.codex,
+        currentScene: params.currentScene,
+        playerAction: params.playerAction,
+        history: params.history,
+        storyMemory: params.storyMemory,
+      })
+    : null;
 
   const effectiveDeviations = universeCanonActive
     ? collectEffectiveBookDeviations({
@@ -2196,18 +2218,25 @@ export function retrieveRelevantCanonForPrompt(params: {
     storySoFarSummary: params.storySoFarSummary,
   });
 
-  if (ranked.length === 0 && effectiveDeviations.length === 0 && normalizedBookCanonRules.length === 0) {
-    const excludedUniverse: CanonFactAuditItem[] = (params.collection?.entries || []).map(
-      (entry) => ({
+  if (
+    ranked.length === 0 &&
+    effectiveDeviations.length === 0 &&
+    normalizedBookCanonRules.length === 0 &&
+    !codexRetrieval?.promptSection
+  ) {
+    const excludedUniverse: CanonFactAuditItem[] = [
+      ...(codexRetrieval?.excludedAudit || []),
+      ...(params.collection?.entries || []).map((entry) => ({
         id: entry.id,
         label: entry.canonicalName,
         factText: entry.description || entry.canonicalName,
-        sourceKind: 'universe_canon_entry',
-        authorityTier: entry.isCustomOrEdited ? 1 : 5,
+        sourceKind: 'universe_canon_entry' as const,
+        authorityTier: (entry.isCustomOrEdited ? 1 : 5) as 1 | 5,
         included: false,
         exclusionReason: 'Not relevant to current scene, active characters, or recent conversation',
-      })
-    );
+      })),
+    ];
+    const codexData = params.bookConfig.codex;
     const emptyReport: CanonFactsAssemblyReport = {
       assembledAt: now,
       bookId: params.bookId,
@@ -2217,7 +2246,12 @@ export function retrieveRelevantCanonForPrompt(params: {
       loadedCounts: {
         bookCanonRules: 0,
         bookAuOverrides: 0,
-        universeEntries: excludedUniverse.length,
+        universeEntries: params.collection?.entries.length || 0,
+        codexCharacters: codexData?.characters.length || 0,
+        codexRelationships: codexData?.relationships.length || 0,
+        codexWorldLore: codexData?.worldLore.length || 0,
+        codexTimelineEvents: codexData?.timelineEvents.length || 0,
+        codexGeneralFacts: codexData?.generalFacts.length || 0,
       },
       includedCount: 0,
       excludedCount: excludedUniverse.length,
@@ -2234,7 +2268,7 @@ export function retrieveRelevantCanonForPrompt(params: {
       providerParitySignature: 'empty',
     };
     return {
-      enabled: universeCanonActive,
+      enabled: universeCanonActive || codexActive,
       collectionName: params.collection?.name,
       adherenceMode: params.bookConfig.adherenceMode,
       retrievedEntries: [],
@@ -2383,8 +2417,13 @@ export function retrieveRelevantCanonForPrompt(params: {
       ? `[CANON AUTHORITY RULE]: Treat Book Canon Facts, Confirmed AU Overrides, and established canon facts (relationships, feelings, houses, identities) as authoritative constraints. Never casually contradict them.`
       : `[CANON AUTHORITY RULE]: Treat Explicit Book-Specific Canon Facts, Confirmed AU Overrides, and established canonical facts (relationships, romantic feelings, motivations, Hogwarts houses, family ties, identities, affiliations, and location rules) as authoritative world constraints. NEVER contradict them in dialogue, narration, internal thoughts, or events merely for conversational flow. A character may only express a mistaken belief if grounded in explicit story evidence — NEVER invent casual denials that contradict an established Canon Fact.`;
 
-  // Assemble in strict Authority-First order so Tier 1–2 Book Canon Facts & AU Overrides are NEVER cut off!
+  // Assemble in strict Authority-First order so Tier 1–2 Book Canon Codex, Rules & AU Overrides are NEVER cut off!
   const topBlocks: string[] = [header];
+  if (codexRetrieval?.promptSection) {
+    topBlocks.push(codexRetrieval.promptSection);
+    includedAudit.push(...codexRetrieval.includedAudit);
+    excludedAudit.push(...codexRetrieval.excludedAudit);
+  }
   if (bookRuleLines.length > 0) {
     topBlocks.push(
       `[BOOK-SPECIFIC CANON FACTS & RULES — TIER 1 HIGHEST AUTHORITY (NEVER CONTRADICT)]:\n${bookRuleLines.join('\n')}`
@@ -2496,6 +2535,9 @@ export function retrieveRelevantCanonForPrompt(params: {
 
   const promptSection = `${promptBody}\n\n`;
   const summaryParts: string[] = [];
+  if (codexRetrieval && codexRetrieval.summaryParts.length > 0) {
+    summaryParts.push(...codexRetrieval.summaryParts);
+  }
   if (normalizedBookCanonRules.length > 0) {
     summaryParts.push(`${normalizedBookCanonRules.length} book rules`);
   }
@@ -2507,10 +2549,16 @@ export function retrieveRelevantCanonForPrompt(params: {
   }
   const summaryPreview = summaryParts.join(', ');
 
+  const codexData = params.bookConfig.codex;
   const totalLoadedCount =
     normalizedBookCanonRules.length +
     effectiveDeviations.length +
-    (params.collection?.entries.length || 0);
+    (params.collection?.entries.length || 0) +
+    (codexData?.characters.length || 0) +
+    (codexData?.relationships.length || 0) +
+    (codexData?.worldLore.length || 0) +
+    (codexData?.timelineEvents.length || 0) +
+    (codexData?.generalFacts.length || 0);
 
   const canonFactsReport: CanonFactsAssemblyReport = {
     assembledAt: now,
@@ -2522,6 +2570,11 @@ export function retrieveRelevantCanonForPrompt(params: {
       bookCanonRules: normalizedBookCanonRules.length,
       bookAuOverrides: effectiveDeviations.length,
       universeEntries: params.collection?.entries.length || 0,
+      codexCharacters: codexData?.characters.length || 0,
+      codexRelationships: codexData?.relationships.length || 0,
+      codexWorldLore: codexData?.worldLore.length || 0,
+      codexTimelineEvents: codexData?.timelineEvents.length || 0,
+      codexGeneralFacts: codexData?.generalFacts.length || 0,
     },
     includedCount: includedAudit.length,
     excludedCount: excludedAudit.length,

@@ -1,4 +1,4 @@
-import {
+import type {
   BookCanonDeviation,
   CanonAuthorityTier,
   CanonEntityEntry,
@@ -6,7 +6,7 @@ import {
   CanonFactSourceKind,
   CharacterFact,
   StoryMemoryState,
-} from '../types/vn';
+} from '../types/vn.ts';
 
 /**
  * Shared 5-tier Source-of-Truth Hierarchy injected identically into BOTH DeepSeek and Gemini prompts.

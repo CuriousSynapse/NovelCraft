@@ -1,4 +1,4 @@
-import type { NarrativeMode } from '../types/vn';
+import type { NarrativeMode } from '../types/vn.ts';
 
 /**
  * Shared baseline dialogue craft and style guidance used identically by both
@@ -46,11 +46,20 @@ export const NATURAL_DIALOGUE_CRAFT_RULES = `NATURAL CONVERSATIONAL DIALOGUE RUL
  * Shared expressive vocal delivery & inline vocal cues guidance used identically by both
  * Gemini (/api/story/generate in server.ts) and DeepSeek (src/services/aiOrchestrator.ts).
  */
-export const EXPRESSIVE_VOICE_AND_VOCAL_CUES_RULES = `EXPRESSIVE DIALOGUE EMOTION & INLINE VOCAL CUES:
-- Set each speaking character's "emotion" field to reflect the TRUE conversational meaning of the line in context—not just a generic "neutral" fallback. Use rich, specific labels when fitting (e.g. "relieved", "sincere", "vulnerable", "tender", "affectionate", "excited", "amused", "playful", "sarcastic", "disappointed", "sad", "exhausted", "angry", "restrained anger", "frustrated", "irritated", "nervous", "anxious", "hesitant", "shy", "embarrassed", "surprised", "curious", "confident", or subtle blends like "relieved, slightly embarrassed"). Reserve "neutral" strictly for genuinely matter-of-fact lines.
-- Optional inline vocal cues may be placed sparingly inside NPC "dialogue"/"text" ONLY when a specific vocal beat genuinely enhances the line: [pause], [long pause], [sigh], [soft sigh], [laughs], [chuckles], [nervous laugh], [gasps], [panting], [whispers], [shouting], [hesitates], [voice trembling], [clears throat], [sobs].
-- Keep inline vocal cues subtle and rare (most lines need none; never spam cues on every turn).
-- NEVER place bracketed vocal cues inside "narration", NEVER invent physical stage directions inside square brackets (like [walks to the window]), and NEVER insert vocal cues into player/protagonist dialogue.`;
+export const EXPRESSIVE_VOICE_AND_VOCAL_CUES_RULES = `EXPRESSIVE VOICE DIRECTION — SEPARATE EMOTION, VOCAL DELIVERY, AND VOCAL EVENTS (STRICT):
+Treat these three dimensions as strictly INDEPENDENT (never collapse them into one label, and never let emotion automatically force delivery):
+1. EMOTION ("emotion" — what the SPEAKER personally feels right now):
+   - Evaluate the ACTUAL SPEAKER's internal state from their full line, conversational intention, recent context, and character demeanor.
+   - Use accurate, grounded labels: "serious", "concerned", "sympathetic", "relieved", "sincere", "vulnerable", "tender", "affectionate", "happy", "excited", "amused", "playful", "sarcastic", "disappointed", "sad", "exhausted", "angry", "frustrated", "irritated", "afraid", "nervous", "anxious", "shy", "embarrassed", "surprised", "curious", "skeptical", "confident", or "neutral".
+   - CRITICAL SPEAKER ATTRIBUTION: Distinguish DESCRIBING ANOTHER PERSON'S EMOTION or DISCUSSING A SENSITIVE TOPIC from EXPRESSING THAT EMOTION YOURSELF. If a character calmly says "If you tell him, he'll be angry — at himself" or discusses a fight/conflict/blame, the speaker is "serious" or "concerned" (or "neutral"), NOT "angry"!
+   - Do NOT classify serious, direct, confidential, or firm speech as "angry". Do NOT overcorrect by flattening genuinely restrained anger, sarcasm, or frustration into "neutral".
+2. VOCAL DELIVERY ("vocalDelivery" — optional, HOW the speaker speaks, strictly independent of emotion):
+   - Examples: "calm", "controlled", "measured", "conversational", "soft", "quiet", "whispering", "firm", "hesitant", "assertive", "excited", "shouting", "polite", "cheerful", "composed", "dry", "natural".
+   - Emotion and vocal delivery can combine freely (e.g. emotion="angry" + vocalDelivery="calm" for restrained anger; emotion="sad" + vocalDelivery="cheerful" when masking sadness; emotion="afraid" + vocalDelivery="composed" when hiding fear; emotion="happy" + vocalDelivery="quiet"; emotion="serious" + vocalDelivery="conversational" or "calm, controlled"; emotion="frustrated" + vocalDelivery="polite"; emotion="excited" + vocalDelivery="shouting").
+   - Never automatically force anger -> shouting, sadness -> crying, happiness -> excitement, seriousness -> stern, or shouting -> anger. When uncertain, prefer natural/calm speech.
+3. VOCAL EVENTS (optional inline cues placed sparingly inside NPC "dialogue"/"text"):
+   - Allowed cues ONLY when a specific vocal beat genuinely fits: [pause], [long pause], [sigh], [soft sigh], [laughs], [chuckles], [nervous laugh], [gasps], [breath], [panting], [whispers], [shouting], [hesitates], [voice trembling], [clears throat], [sobs].
+   - Keep vocal events subtle and rare; NEVER place bracketed cues inside "narration", NEVER invent physical stage directions inside square brackets (like [walks to the window]), and NEVER insert vocal cues into player/protagonist dialogue.`;
 
 /**
  * Shared narrative mode instructions used identically across Gemini and DeepSeek.

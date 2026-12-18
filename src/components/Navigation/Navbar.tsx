@@ -10,14 +10,15 @@ import {
   Upload,
   Feather,
   CalendarClock,
+  Map as MapIcon,
 } from 'lucide-react';
 import type { AuthState } from '../../services/authService';
 import type { CloudSyncStatusSnapshot } from '../../services/cloudSyncEngine';
 import { SyncStatusControl } from '../Account/SyncStatusControl';
 
 interface NavbarProps {
-  activeView: 'books' | 'play' | 'editor' | 'assets' | 'diary' | 'timeline';
-  onSelectView: (view: 'books' | 'play' | 'editor' | 'assets' | 'diary' | 'timeline') => void;
+  activeView: 'books' | 'play' | 'editor' | 'assets' | 'diary' | 'timeline' | 'maps';
+  onSelectView: (view: 'books' | 'play' | 'editor' | 'assets' | 'diary' | 'timeline' | 'maps') => void;
   onOpenAiSettings: () => void;
   onQuickExport: () => void;
   onOpenStoryImport?: () => void;
@@ -142,6 +143,18 @@ export const Navbar: React.FC<NavbarProps> = ({
             <CalendarClock className="w-3.5 h-3.5" />
             <span className="hidden xl:inline">Timeline &amp; Schedule</span>
             <span className="xl:hidden">Schedule</span>
+          </button>
+          <button
+            onClick={() => onSelectView('maps')}
+            className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+              activeView === 'maps'
+                ? 'bg-amber-500 text-slate-950 font-semibold shadow-sm'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+            title="Open Book-Scoped Hierarchical World Maps"
+          >
+            <MapIcon className="w-3.5 h-3.5" />
+            <span>Map</span>
           </button>
         </nav>
 

@@ -224,6 +224,36 @@ export function wrapRepositoryWithSyncTracking(
             await orig.call(target, id);
             await notify('interactions', id, 'delete');
           };
+        case 'saveWorldMap':
+          return async (map: any) => {
+            await orig.call(target, map);
+            if (map?.id) await notify('world_maps', map.id, 'upsert');
+          };
+        case 'deleteWorldMap':
+          return async (id: string) => {
+            await orig.call(target, id);
+            await notify('world_maps', id, 'delete');
+          };
+        case 'saveMapLocation':
+          return async (loc: any) => {
+            await orig.call(target, loc);
+            if (loc?.id) await notify('map_locations', loc.id, 'upsert');
+          };
+        case 'deleteMapLocation':
+          return async (id: string) => {
+            await orig.call(target, id);
+            await notify('map_locations', id, 'delete');
+          };
+        case 'saveMapMarker':
+          return async (marker: any) => {
+            await orig.call(target, marker);
+            if (marker?.id) await notify('map_markers', marker.id, 'upsert');
+          };
+        case 'deleteMapMarker':
+          return async (id: string) => {
+            await orig.call(target, id);
+            await notify('map_markers', id, 'delete');
+          };
         case 'saveAiSettings':
           return async (settings: any) => {
             await orig.call(target, settings);

@@ -56,6 +56,7 @@ export interface UpsertPlannedEventInput {
   startTime?: string;
   endTime?: string;
   location?: string;
+  mapLocationId?: string;
   participants?: string[];
   description?: string;
   importance?: PlannedEventImportance;
@@ -174,6 +175,9 @@ export function normalizePlannedEventsForBook(
       ...(raw.location && String(raw.location).trim()
         ? { location: String(raw.location).trim() }
         : {}),
+      ...(typeof raw.mapLocationId === 'string' && raw.mapLocationId.trim()
+        ? { mapLocationId: raw.mapLocationId.trim() }
+        : {}),
       ...(participants.length > 0 ? { participants } : {}),
       ...(raw.description && String(raw.description).trim()
         ? { description: String(raw.description).trim() }
@@ -264,6 +268,7 @@ export function upsertPlannedEventOnBook(
     ...(startTime ? { startTime } : {}),
     ...(endTime ? { endTime } : {}),
     ...(input.location?.trim() ? { location: input.location.trim() } : {}),
+    ...(input.mapLocationId?.trim() ? { mapLocationId: input.mapLocationId.trim() } : {}),
     ...(participants.length > 0 ? { participants } : {}),
     ...(input.description?.trim() ? { description: input.description.trim() } : {}),
     ...(input.importance ? { importance: input.importance } : {}),

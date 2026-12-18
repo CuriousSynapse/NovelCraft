@@ -15,6 +15,7 @@ export interface StageNarrationOverlayProps {
   canScroll?: boolean;
   isAtBottom?: boolean;
   audioControls?: React.ReactNode;
+  navigationControls?: React.ReactNode;
   testId?: string;
 }
 
@@ -43,6 +44,7 @@ export const StageNarrationOverlay: React.FC<StageNarrationOverlayProps> = ({
   canScroll = false,
   isAtBottom = true,
   audioControls,
+  navigationControls,
   testId = 'narrative-stage-overlay',
 }) => {
   return (
@@ -110,6 +112,12 @@ export const StageNarrationOverlay: React.FC<StageNarrationOverlayProps> = ({
         {audioControls && (
           <div className="relative z-10 shrink-0 pt-2 flex items-center justify-center">
             {audioControls}
+          </div>
+        )}
+
+        {navigationControls && (
+          <div className="relative z-10 shrink-0 pt-2 flex items-center justify-center max-w-full">
+            {navigationControls}
           </div>
         )}
 

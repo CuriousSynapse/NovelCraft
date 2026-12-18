@@ -8,7 +8,10 @@ import type {
   ImportedSourceRecord,
   ImportedStoryRecord,
   InteractionAsset,
+  MapLocationRecord,
+  MapMarkerRecord,
   SceneConfig,
+  WorldMapRecord,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
 import type { LocalStorageLike } from './workspaceBackupService';
@@ -19,6 +22,17 @@ import {
   listAllInteractionAssets,
   saveInteractionAssetRecord,
 } from './interactionAssetService';
+import {
+  deleteMapLocationRecordOnly,
+  deleteMapMarkerRecordOnly,
+  deleteWorldMapRecordOnly,
+  getMapLocationById,
+  getMapMarkerById,
+  getWorldMapById,
+  saveMapLocationRecord,
+  saveMapMarkerRecord,
+  saveWorldMapRecord,
+} from './worldMapService';
 import {
   isLocalStorageKeySyncable,
   isSettingKeySyncable,
@@ -113,6 +127,9 @@ export const DUPLICABLE_CONFLICT_ENTITY_TYPES = new Set<CloudSyncEntityType>([
   'scenes',
   'diary_entries',
   'interactions',
+  'world_maps',
+  'map_locations',
+  'map_markers',
 ]);
 
 export interface CloudSyncEngineOptions {
@@ -198,6 +215,12 @@ async function readLocalEntity(
       const all = await listCustomFonts(repo);
       return all.find((f) => f.id === id) ?? null;
     }
+    case 'world_maps':
+      return getWorldMapById(id, repo);
+    case 'map_locations':
+      return getMapLocationById(id, repo);
+    case 'map_markers':
+      return getMapMarkerById(id, repo);
     case 'user_settings':
       if (!isSettingKeySyncable(id)) return null;
       return repo.getSetting(id);
@@ -267,6 +290,15 @@ async function writeLocalEntitySuppressed(
         }
         return;
       }
+      case 'world_maps':
+        await saveWorldMapRecord(payload as WorldMapRecord, repo);
+        return;
+      case 'map_locations':
+        await saveMapLocationRecord(payload as MapLocationRecord, repo);
+        return;
+      case 'map_markers':
+        await saveMapMarkerRecord(payload as MapMarkerRecord, repo);
+        return;
       case 'user_settings': {
         if (!isSettingKeySyncable(id)) return;
         const existing = await repo.getSetting(id);
@@ -330,6 +362,15 @@ async function deleteLocalEntitySuppressed(
             );
           }
           return;
+        case 'world_maps':
+          await deleteWorldMapRecordOnly(id, repo);
+          return;
+        case 'map_locations':
+          await deleteMapLocationRecordOnly(id, repo);
+          return;
+        case 'map_markers':
+          await deleteMapMarkerRecordOnly(id, repo);
+          return;
         case 'user_settings':
           if (isSettingKeySyncable(id) && typeof repo.deleteSetting === 'function') {
             await repo.deleteSetting(id);
@@ -366,6 +407,18 @@ function buildDuplicateCopyPayload(
   // Keep book/story linkage clear when duplicating a book
   if (entityType === 'books') {
     clone.createdAt = clone.createdAt || Date.now();
+    if (clone.worldMapState && Array.isArray(clone.worldMapState.connections)) {
+      clone.worldMapState.connections = clone.worldMapState.connections.map((c: any) => ({
+        ...c,
+        bookId: copyId,
+      }));
+    }
+    if (Array.isArray(clone.plannedEvents)) {
+      clone.plannedEvents = clone.plannedEvents.map((ev: any) => ({
+        ...ev,
+        bookId: copyId,
+      }));
+    }
   }
   return { copyId, copyPayload: clone };
 }

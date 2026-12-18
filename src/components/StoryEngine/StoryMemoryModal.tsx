@@ -793,7 +793,7 @@ export const StoryMemoryModal: React.FC<StoryMemoryModalProps> = React.memo(({
             <div className="flex items-start gap-2">
               <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <span>
-                <strong>{needsReviewCount} item(s)</strong> were conservatively initialized from earlier history and marked{' '}
+                <strong>{needsReviewCount} item(s)</strong> were flagged from earlier history or unverified AI claims as{' '}
                 <code className="px-1 py-0.5 rounded bg-slate-900 text-amber-300">Needs Review</code>. Confirm accurate items or remove false positives.
               </span>
             </div>

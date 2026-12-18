@@ -1,8 +1,11 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   AiProviderConfig,
   BackgroundAsset,
+  BookVoiceRoutingConfig,
   CharacterAsset,
+  CharacterVoiceModelTier,
+  CharacterVoicePerformanceMode,
   ImportedStoryRecord,
   BookRecord,
   NarrativeMode,
@@ -19,15 +22,27 @@ import { formatFailureStateLabel } from '../../services/streamReliability';
 import {
   CHARACTER_VOICES,
   DEFAULT_FISH_AUDIO_VOICE_ID,
-  FISH_AUDIO_MODELS,
+  DEFAULT_S3_PRO_PERFORMANCE_MODE,
+  DRAMA_3_FISH_AUDIO_MODEL,
   FishAudioModel,
+  FishAudioStandardModel,
+  RECOMMENDED_NEW_CHARACTER_VOICE_TIER,
+  S3_PRO_FISH_AUDIO_MODEL,
+  STANDARD_FISH_AUDIO_MODELS,
+  buildCharacterVoiceRoutingKey,
   clearFishAudioSettings,
+  getBookVoiceRoutingConfig,
+  isValidCharacterVoicePerformanceMode,
   loadFishAudioSettings,
   normalizeSpeakerKey,
   resolveCharacterVoiceId,
+  resolveDefaultPerformanceModeForTier,
   resolveNarratorVoiceId,
+  resolveStandardFishAudioModel,
   saveFishAudioSettings,
 } from '../../config/characterVoices';
+import { TtsUsageBreakdownPanel } from './TtsUsageBreakdownPanel';
+import { VoiceComparisonLab } from './VoiceComparisonLab';
 import {
   Sliders,
   Sparkles,
@@ -52,6 +67,8 @@ import {
   Play,
   Square,
   Loader2,
+  Search,
+  User,
 } from 'lucide-react';
 
 interface VoicePreviewPreset {
@@ -117,19 +134,83 @@ const VOICE_PREVIEW_PRESETS: VoicePreviewPreset[] = [
 
 interface VoiceMappingRow {
   rowId: string;
+  characterId?: string;
   speaker: string;
   referenceId: string;
+  voiceModelTier: CharacterVoiceModelTier;
+  performanceMode: CharacterVoicePerformanceMode;
   source: 'registered' | 'story' | 'default' | 'custom';
   editableName: boolean;
+}
+
+function resolveInitialTierForRow(
+  characterId: string | undefined,
+  speakerName: string,
+  bookRouting: BookVoiceRoutingConfig | null
+): CharacterVoiceModelTier {
+  const tiers = bookRouting?.characterModelTiers;
+  if (!tiers) return 'standard';
+  if (characterId && tiers[characterId]) {
+    return tiers[characterId];
+  }
+  const norm = normalizeSpeakerKey(speakerName);
+  const speakerKey = norm ? `speaker:${norm}` : '';
+  if (speakerKey && tiers[speakerKey]) {
+    return tiers[speakerKey];
+  }
+  if (tiers[speakerName.trim()]) {
+    return tiers[speakerName.trim()];
+  }
+  if (norm) {
+    const matched = Object.entries(tiers).find(
+      ([k]) => normalizeSpeakerKey(k.replace(/^speaker:/, '')) === norm
+    );
+    if (matched) return matched[1];
+  }
+  return 'standard';
+}
+
+function resolveInitialPerformanceModeForRow(
+  characterId: string | undefined,
+  speakerName: string,
+  tier: CharacterVoiceModelTier,
+  bookRouting: BookVoiceRoutingConfig | null
+): CharacterVoicePerformanceMode {
+  const modes = bookRouting?.characterPerformanceModes;
+  if (modes) {
+    if (characterId && isValidCharacterVoicePerformanceMode(modes[characterId])) {
+      return modes[characterId];
+    }
+    const norm = normalizeSpeakerKey(speakerName);
+    const speakerKey = norm ? `speaker:${norm}` : '';
+    if (speakerKey && isValidCharacterVoicePerformanceMode(modes[speakerKey])) {
+      return modes[speakerKey];
+    }
+    if (isValidCharacterVoicePerformanceMode(modes[speakerName.trim()])) {
+      return modes[speakerName.trim()];
+    }
+    if (norm) {
+      const matched = Object.entries(modes).find(
+        ([k]) => normalizeSpeakerKey(k.replace(/^speaker:/, '')) === norm
+      );
+      if (matched && isValidCharacterVoicePerformanceMode(matched[1])) {
+        return matched[1];
+      }
+    }
+  }
+  return resolveDefaultPerformanceModeForTier(tier);
 }
 
 function buildInitialVoiceRows(
   registeredCharacters: CharacterAsset[],
   activeStory: ImportedStoryRecord | null | undefined,
-  savedMap: Record<string, string>
+  savedMap: Record<string, string>,
+  bookRouting: BookVoiceRoutingConfig | null,
+  playerName?: string | null
 ): VoiceMappingRow[] {
   const rows: VoiceMappingRow[] = [];
   const seenKeys = new Set<string>();
+  const normalizedPlayerName = playerName ? normalizeSpeakerKey(playerName) : '';
 
   const findSavedOverride = (name: string): string => {
     if (savedMap[name]?.trim()) return savedMap[name].trim();
@@ -145,17 +226,29 @@ function buildInitialVoiceRows(
   const addRow = (
     name: string,
     source: VoiceMappingRow['source'],
-    editableName: boolean
+    editableName: boolean,
+    characterId?: string
   ) => {
     const trimmed = name.trim();
     if (!trimmed) return;
     const norm = normalizeSpeakerKey(trimmed);
-    if (!norm || seenKeys.has(norm)) return;
+    if (!norm || norm === 'narrator' || seenKeys.has(norm)) return;
+    // Player character has its own dedicated row at the top defaulting strictly to No Voice
+    if (normalizedPlayerName && norm === normalizedPlayerName && !characterId) return;
     seenKeys.add(norm);
+    const resolvedTier = resolveInitialTierForRow(characterId, trimmed, bookRouting);
     rows.push({
       rowId: `voice_row_${rows.length}_${norm.replace(/\W+/g, '_')}`,
+      characterId,
       speaker: trimmed,
       referenceId: findSavedOverride(trimmed),
+      voiceModelTier: resolvedTier,
+      performanceMode: resolveInitialPerformanceModeForRow(
+        characterId,
+        trimmed,
+        resolvedTier,
+        bookRouting
+      ),
       source,
       editableName,
     });
@@ -163,7 +256,7 @@ function buildInitialVoiceRows(
 
   // 1. Registered characters from Asset Library / active book
   for (const ch of registeredCharacters) {
-    addRow(ch.name, 'registered', false);
+    addRow(ch.name, 'registered', false, ch.id);
   }
 
   // 2. Story characters detected in transcript or Story Bible profiles
@@ -174,7 +267,7 @@ function buildInitialVoiceRows(
     addRow(prof.name, 'story', false);
   }
 
-  // 3. Static defaults defined in CHARACTER_VOICES
+  // 3. Static defaults defined in CHARACTER_VOICES (Narrator excluded — configured above)
   for (const defaultName of Object.keys(CHARACTER_VOICES)) {
     addRow(defaultName, 'default', false);
   }
@@ -193,7 +286,10 @@ interface AiSettingsModalProps {
   backgrounds: BackgroundAsset[];
   characters: CharacterAsset[];
   activeStory?: ImportedStoryRecord | null;
-  onSave: (config: AiProviderConfig) => Promise<void>;
+  onSave: (
+    config: AiProviderConfig,
+    bookVoiceRouting?: BookVoiceRoutingConfig
+  ) => Promise<void>;
   onClose: () => void;
 }
 
@@ -206,6 +302,30 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   onSave,
   onClose,
 }) => {
+  const initialFishSettings = useMemo(() => loadFishAudioSettings(), []);
+  const initialBookRouting = useMemo(
+    () =>
+      getBookVoiceRoutingConfig({
+        bookId: activeBook?.id,
+        explicitBookRouting: activeBook?.voiceRouting,
+        settings: initialFishSettings,
+      }),
+    [activeBook?.id, activeBook?.voiceRouting, initialFishSettings]
+  );
+  const resolvedPlayerName = useMemo(
+    () =>
+      activeStory?.playerCharacterProfile?.name?.trim() ||
+      (activeStory?.playerCharacterProfile?.characterId
+        ? characters.find((c) => c.id === activeStory.playerCharacterProfile?.characterId)?.name?.trim()
+        : undefined) ||
+      undefined,
+    [
+      activeStory?.playerCharacterProfile?.name,
+      activeStory?.playerCharacterProfile?.characterId,
+      characters,
+    ]
+  );
+
   const [provider, setProvider] = useState<'gemini' | 'deepseek'>(config.provider || 'deepseek');
   const [deepseekApiKey, setDeepseekApiKey] = useState(config.deepseekApiKey || '');
   const [deepseekBaseUrl, setDeepseekBaseUrl] = useState(
@@ -214,39 +334,65 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   const [deepseekModel, setDeepseekModel] = useState(config.deepseekModel || 'deepseek-chat');
   const [fishAudioApiKey, setFishAudioApiKey] = useState(config.fishAudioApiKey || '');
   const [fishEnvConfigured, setFishEnvConfigured] = useState<boolean | null>(null);
-  const [fishAudioModel, setFishAudioModel] = useState<FishAudioModel>(
-    () => loadFishAudioSettings().model
+  const [fishStandardModel, setFishStandardModel] = useState<FishAudioStandardModel>(() =>
+    resolveStandardFishAudioModel(initialFishSettings)
   );
+  const [allowDrama3Fallback, setAllowDrama3Fallback] = useState<boolean>(() =>
+    Boolean(
+      initialBookRouting?.allowDrama3FallbackToStandard ??
+        initialFishSettings.allowDrama3FallbackToStandard ??
+        false
+    )
+  );
+  const [playerVoiceTier, setPlayerVoiceTier] = useState<CharacterVoiceModelTier>(
+    () => initialBookRouting?.playerVoiceTier || 'none'
+  );
+  const [playerPerformanceMode, setPlayerPerformanceMode] =
+    useState<CharacterVoicePerformanceMode>(() =>
+      initialBookRouting?.playerPerformanceMode &&
+      isValidCharacterVoicePerformanceMode(initialBookRouting.playerPerformanceMode)
+        ? initialBookRouting.playerPerformanceMode
+        : resolveDefaultPerformanceModeForTier(initialBookRouting?.playerVoiceTier || 'none')
+    );
+  const [voiceSearchQuery, setVoiceSearchQuery] = useState<string>('');
+  const [voiceTierFilter, setVoiceTierFilter] = useState<'all' | CharacterVoiceModelTier>('all');
   const [fishDefaultVoiceId, setFishDefaultVoiceId] = useState<string>(
-    () => loadFishAudioSettings().defaultVoiceId
+    () => initialFishSettings.defaultVoiceId
   );
   const [fishNarratorVoiceId, setFishNarratorVoiceId] = useState<string>(() => {
-    const loaded = loadFishAudioSettings();
-    return loaded.narratorVoiceId || loaded.characterVoices['Narrator'] || '';
+    return initialFishSettings.narratorVoiceId || initialFishSettings.characterVoices['Narrator'] || '';
   });
   const [fishNarrativeTtsEnabled, setFishNarrativeTtsEnabled] = useState<boolean>(
-    () => loadFishAudioSettings().narrativeTtsEnabled !== false
+    () => initialFishSettings.narrativeTtsEnabled !== false
   );
   const [fishDialogueTtsEnabled, setFishDialogueTtsEnabled] = useState<boolean>(
-    () => loadFishAudioSettings().dialogueTtsEnabled !== false
+    () => initialFishSettings.dialogueTtsEnabled !== false
   );
   const [fishAutoPlayNarrative, setFishAutoPlayNarrative] = useState<boolean>(
-    () => loadFishAudioSettings().autoPlayNarrative !== false
+    () => initialFishSettings.autoPlayNarrative !== false
   );
   const [fishAutoEmotionEnabled, setFishAutoEmotionEnabled] = useState<boolean>(
-    () => loadFishAudioSettings().autoEmotionEnabled !== false
+    () => initialFishSettings.autoEmotionEnabled !== false
   );
   const [fishInlineVocalCuesEnabled, setFishInlineVocalCuesEnabled] = useState<boolean>(
-    () => loadFishAudioSettings().inlineVocalCuesEnabled !== false
+    () => initialFishSettings.inlineVocalCuesEnabled !== false
   );
   const [voiceRows, setVoiceRows] = useState<VoiceMappingRow[]>(() =>
-    buildInitialVoiceRows(characters, activeStory, loadFishAudioSettings().characterVoices)
+    buildInitialVoiceRows(
+      characters,
+      activeStory,
+      initialFishSettings.characterVoices,
+      initialBookRouting,
+      resolvedPlayerName
+    )
   );
   const [previewSpeaker, setPreviewSpeaker] = useState<string>(() => {
     const initialRows = buildInitialVoiceRows(
       characters,
       activeStory,
-      loadFishAudioSettings().characterVoices
+      initialFishSettings.characterVoices,
+      initialBookRouting,
+      resolvedPlayerName
     );
     return initialRows[0]?.speaker || 'Narrator';
   });
@@ -323,6 +469,8 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
         rowId: `custom_voice_${Date.now()}_${prev.length}`,
         speaker: '',
         referenceId: '',
+        voiceModelTier: RECOMMENDED_NEW_CHARACTER_VOICE_TIER,
+        performanceMode: DEFAULT_S3_PRO_PERFORMANCE_MODE,
         source: 'custom',
         editableName: true,
       },
@@ -331,11 +479,55 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
 
   const handleUpdateVoiceRow = (
     rowId: string,
-    field: 'speaker' | 'referenceId',
+    field: 'speaker' | 'referenceId' | 'voiceModelTier' | 'performanceMode',
     value: string
   ) => {
     setVoiceRows((prev) =>
-      prev.map((row) => (row.rowId === rowId ? { ...row, [field]: value } : row))
+      prev.map((row) => {
+        if (row.rowId !== rowId) return row;
+        if (field === 'voiceModelTier') {
+          const nextTier = value as CharacterVoiceModelTier;
+          const nextMode =
+            nextTier === 's3_pro'
+              ? DEFAULT_S3_PRO_PERFORMANCE_MODE
+              : row.voiceModelTier === 's3_pro'
+              ? resolveDefaultPerformanceModeForTier(nextTier)
+              : row.performanceMode;
+          return {
+            ...row,
+            voiceModelTier: nextTier,
+            performanceMode: nextMode,
+          };
+        }
+        if (field === 'performanceMode') {
+          return {
+            ...row,
+            performanceMode: value as CharacterVoicePerformanceMode,
+          };
+        }
+        return {
+          ...row,
+          [field]: value,
+        };
+      })
+    );
+  };
+
+  const handleApplyComparisonToCharacter = (params: {
+    rowId: string;
+    tier: CharacterVoiceModelTier;
+    performanceMode: CharacterVoicePerformanceMode;
+  }) => {
+    setVoiceRows((prev) =>
+      prev.map((row) =>
+        row.rowId === params.rowId
+          ? {
+              ...row,
+              voiceModelTier: params.tier,
+              performanceMode: params.performanceMode,
+            }
+          : row
+      )
     );
   };
 
@@ -345,7 +537,10 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
 
   const handleResetVoiceMappings = () => {
     clearFishAudioSettings();
-    setFishAudioModel('s2-pro');
+    setFishStandardModel('s2-pro');
+    setAllowDrama3Fallback(false);
+    setPlayerVoiceTier('none');
+    setPlayerPerformanceMode('minimal_direction');
     setFishDefaultVoiceId('');
     setFishNarratorVoiceId('');
     setFishNarrativeTtsEnabled(true);
@@ -353,7 +548,15 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     setFishAutoPlayNarrative(true);
     setFishAutoEmotionEnabled(true);
     setFishInlineVocalCuesEnabled(true);
-    setVoiceRows(buildInitialVoiceRows(characters, activeStory, {}));
+    setVoiceRows(
+      buildInitialVoiceRows(
+        characters,
+        activeStory,
+        {},
+        null,
+        resolvedPlayerName
+      )
+    );
   };
 
   const selectedPreviewPreset =
@@ -368,6 +571,25 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     }
   }
 
+  const previewSpeakerRow = voiceRows.find(
+    (r) => normalizeSpeakerKey(r.speaker) === normalizeSpeakerKey(previewSpeaker)
+  );
+  const previewResolvedTier: CharacterVoiceModelTier =
+    previewSpeaker === 'Narrator'
+      ? 'standard'
+      : previewSpeakerRow?.voiceModelTier || 'standard';
+  const previewPerformanceMode: CharacterVoicePerformanceMode =
+    previewSpeaker === 'Narrator'
+      ? 'minimal_direction'
+      : previewSpeakerRow?.performanceMode ||
+        resolveDefaultPerformanceModeForTier(previewResolvedTier);
+  const previewEffectiveModel: FishAudioModel =
+    previewResolvedTier === 's3_pro'
+      ? S3_PRO_FISH_AUDIO_MODEL
+      : previewResolvedTier === 'drama_3'
+      ? DRAMA_3_FISH_AUDIO_MODEL
+      : fishStandardModel;
+
   const previewPreparedDialogue =
     previewSpeaker === 'Narrator'
       ? null
@@ -380,15 +602,55 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
             characters.find(
               (c) => normalizeSpeakerKey(c.name) === normalizeSpeakerKey(previewSpeaker)
             ) || null,
-          model: fishAudioModel,
+          model: previewEffectiveModel,
+          performanceMode: previewPerformanceMode,
           autoToneEnabled: fishAutoEmotionEnabled,
           inlineVocalCuesEnabled: fishInlineVocalCuesEnabled,
         });
+
+  const voiceTierCounts = useMemo(() => {
+    let s3Pro = 0;
+    let drama3 = 0;
+    let standard = 0;
+    let none = 0;
+    for (const r of voiceRows) {
+      if (r.voiceModelTier === 's3_pro') s3Pro++;
+      else if (r.voiceModelTier === 'drama_3') drama3++;
+      else if (r.voiceModelTier === 'none') none++;
+      else standard++;
+    }
+    if (playerVoiceTier === 's3_pro') s3Pro++;
+    else if (playerVoiceTier === 'drama_3') drama3++;
+    else if (playerVoiceTier === 'none') none++;
+    else standard++;
+    return { s3Pro, drama3, standard, none };
+  }, [voiceRows, playerVoiceTier]);
+
+  const filteredVoiceRows = useMemo(() => {
+    const q = voiceSearchQuery.trim().toLowerCase();
+    return voiceRows.filter((row) => {
+      if (voiceTierFilter !== 'all' && row.voiceModelTier !== voiceTierFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        row.speaker.toLowerCase().includes(q) ||
+        row.referenceId.toLowerCase().includes(q)
+      );
+    });
+  }, [voiceRows, voiceSearchQuery, voiceTierFilter]);
 
   const handleToggleVoicePreview = async () => {
     setPreviewError(null);
     if (previewStatus === 'playing' || previewStatus === 'loading') {
       fishAudioService.stop();
+      return;
+    }
+
+    if (previewSpeaker !== 'Narrator' && previewResolvedTier === 'none') {
+      setPreviewError(
+        `${previewSpeaker} is set to No Voice. Switch their voice model to S3 Pro, Standard TTS, or Drama 3 to preview audio.`
+      );
       return;
     }
 
@@ -403,8 +665,9 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
           messageId: PREVIEW_MESSAGE_ID,
           narrationText:
             'Lantern light flickered across the wet flagstones as footsteps echoed down the corridor.',
+          bookId: activeBook?.id || null,
           apiKey: fishAudioApiKey.trim() || undefined,
-          model: fishAudioModel,
+          model: fishStandardModel,
           narratorVoiceIdOverride: narratorRefId,
           defaultVoiceIdOverride: fishDefaultVoiceId.trim() || undefined,
           autoToneEnabled: fishAutoEmotionEnabled,
@@ -417,18 +680,23 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
           fishDefaultVoiceId.trim(),
           fishNarratorVoiceId.trim()
         );
+        const matchedChar =
+          characters.find(
+            (c) => normalizeSpeakerKey(c.name) === normalizeSpeakerKey(previewSpeaker)
+          ) || null;
         await fishAudioService.togglePlayDialogue({
           messageId: PREVIEW_MESSAGE_ID,
           speaker: previewSpeaker,
+          characterId: previewSpeakerRow?.characterId || matchedChar?.id || null,
+          bookId: activeBook?.id || null,
           text: selectedPreviewPreset.sampleText,
           narrationText: selectedPreviewPreset.narration,
           aiEmotion: selectedPreviewPreset.aiEmotion,
-          character:
-            characters.find(
-              (c) => normalizeSpeakerKey(c.name) === normalizeSpeakerKey(previewSpeaker)
-            ) || null,
+          character: matchedChar,
           apiKey: fishAudioApiKey.trim() || undefined,
-          model: fishAudioModel,
+          tierOverride: previewResolvedTier,
+          performanceModeOverride: previewPerformanceMode,
+          allowFallbackToStandard: allowDrama3Fallback,
           voiceIdOverride: speakerRefId,
           defaultVoiceIdOverride: fishDefaultVoiceId.trim() || undefined,
           customVoiceMap: previewDraftVoiceMap,
@@ -479,16 +747,41 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
     setIsSaving(true);
     try {
       const nextCharacterVoices: Record<string, string> = {};
+      const nextCharacterModelTiers: Record<string, CharacterVoiceModelTier> = {};
+      const nextCharacterPerformanceModes: Record<string, CharacterVoicePerformanceMode> = {};
       for (const row of voiceRows) {
         const cleanSpeaker = row.speaker.trim();
         const cleanRefId = row.referenceId.trim();
         if (cleanSpeaker && cleanRefId) {
           nextCharacterVoices[cleanSpeaker] = cleanRefId;
         }
+        const routingKey = buildCharacterVoiceRoutingKey(row.characterId, cleanSpeaker);
+        if (routingKey) {
+          nextCharacterModelTiers[routingKey] = row.voiceModelTier;
+          nextCharacterPerformanceModes[routingKey] = row.performanceMode;
+        }
       }
 
+      const nextBookVoiceRouting: BookVoiceRoutingConfig = {
+        characterModelTiers: nextCharacterModelTiers,
+        characterPerformanceModes: nextCharacterPerformanceModes,
+        allowDrama3FallbackToStandard: allowDrama3Fallback,
+        playerVoiceTier,
+        playerPerformanceMode,
+        updatedAt: Date.now(),
+      };
+
+      const existingFish = loadFishAudioSettings();
+      const nextBookRoutingMap = activeBook?.id
+        ? {
+            ...(existingFish.bookVoiceRouting || {}),
+            [activeBook.id]: nextBookVoiceRouting,
+          }
+        : existingFish.bookVoiceRouting;
+
       saveFishAudioSettings({
-        model: fishAudioModel,
+        model: fishStandardModel,
+        standardModel: fishStandardModel,
         defaultVoiceId: fishDefaultVoiceId.trim(),
         narratorVoiceId: fishNarratorVoiceId.trim(),
         narrativeTtsEnabled: fishNarrativeTtsEnabled,
@@ -497,25 +790,33 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
         characterVoices: nextCharacterVoices,
         autoEmotionEnabled: fishAutoEmotionEnabled,
         inlineVocalCuesEnabled: fishInlineVocalCuesEnabled,
+        allowDrama3FallbackToStandard: allowDrama3Fallback,
+        ...(nextBookRoutingMap ? { bookVoiceRouting: nextBookRoutingMap } : {}),
       });
-      fishAudioService.invalidateCacheForCurrentSettings();
+      fishAudioService.invalidateCacheForCurrentSettings(
+        activeBook?.id || null,
+        activeBook ? nextBookVoiceRouting : null
+      );
 
-      await onSave({
-        provider,
-        geminiModel,
-        deepseekApiKey: deepseekApiKey.trim(),
-        deepseekBaseUrl: deepseekBaseUrl.trim(),
-        deepseekModel: deepseekModel.trim(),
-        fishAudioApiKey: fishAudioApiKey.trim(),
-        storyPremise: storyPremise.trim(),
-        thinkingMode,
-        reasoningEffort,
-        narrativeMode,
-        maxOutputTokens,
-        requestTimeoutSeconds,
-        streamInactivityTimeoutSeconds,
-        preferNonStreamingFallback,
-      });
+      await onSave(
+        {
+          provider,
+          geminiModel,
+          deepseekApiKey: deepseekApiKey.trim(),
+          deepseekBaseUrl: deepseekBaseUrl.trim(),
+          deepseekModel: deepseekModel.trim(),
+          fishAudioApiKey: fishAudioApiKey.trim(),
+          storyPremise: storyPremise.trim(),
+          thinkingMode,
+          reasoningEffort,
+          narrativeMode,
+          maxOutputTokens,
+          requestTimeoutSeconds,
+          streamInactivityTimeoutSeconds,
+          preferNonStreamingFallback,
+        },
+        activeBook ? nextBookVoiceRouting : undefined
+      );
       onClose();
     } finally {
       setIsSaving(false);
@@ -1104,8 +1405,8 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   <Volume2 className="w-4 h-4 text-amber-400" />
                   Fish Audio Text-to-Speech (TTS)
                 </div>
-                <span className="text-[10px] font-mono text-slate-400">
-                  Model: {fishAudioModel} · MP3
+                <span className="text-[10px] font-mono tabular-nums text-slate-400">
+                  S3 Pro: {voiceTierCounts.s3Pro} · Drama 3: {voiceTierCounts.drama3} · Standard: {fishStandardModel}
                 </span>
               </div>
 
@@ -1131,31 +1432,36 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 />
               </div>
 
-              {/* Model & Default Fallback Voice ID */}
+              {/* Economical Standard TTS Model & Default Fallback Voice ID */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div>
                   <label
                     htmlFor="fish-audio-model-select"
                     className="block text-[11px] text-slate-400 mb-1"
                   >
-                    Fish Audio Model
+                    Standard TTS Model (Economical Default)
                   </label>
                   <select
                     id="fish-audio-model-select"
-                    value={fishAudioModel}
-                    onChange={(e) => setFishAudioModel(e.target.value as FishAudioModel)}
+                    value={fishStandardModel}
+                    onChange={(e) =>
+                      setFishStandardModel(e.target.value as FishAudioStandardModel)
+                    }
                     className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-100 font-mono"
                   >
-                    {FISH_AUDIO_MODELS.map((m) => (
+                    {STANDARD_FISH_AUDIO_MODELS.map((m) => (
                       <option key={m} value={m}>
                         {m === 's2-pro'
-                          ? 's2-pro (Standard Pro)'
-                          : m === 'drama-3'
-                          ? 'drama-3 (Drama 3)'
+                          ? 's2-pro ($15 / 1M UTF-8 bytes)'
+                          : m === 's3-pro'
+                          ? 's3-pro ($15 / 1M UTF-8 bytes)'
                           : 's2.1-pro-free (Free Tier)'}
                       </option>
                     ))}
                   </select>
+                  <span className="block mt-1 text-[10px] text-slate-500">
+                    Used for Narrator and Standard-tier characters. Select <code className="font-mono text-emerald-300/90">s3-pro</code> ($15/1M bytes, recommended) or <code className="font-mono text-amber-300/90">drama-3</code> ($50/1M bytes) per character below.
+                  </span>
                 </div>
 
                 <div>
@@ -1175,6 +1481,28 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   />
                 </div>
               </div>
+
+              {/* Explicit Drama 3 Fallback Control (Opt-In Only, Default Off) */}
+              <label
+                htmlFor="fish-audio-drama3-fallback-toggle"
+                className="flex items-start gap-2.5 p-2.5 rounded-lg bg-slate-900/60 border border-slate-800 cursor-pointer hover:border-slate-700 transition-colors"
+              >
+                <input
+                  id="fish-audio-drama3-fallback-toggle"
+                  type="checkbox"
+                  checked={allowDrama3Fallback}
+                  onChange={(e) => setAllowDrama3Fallback(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/40"
+                />
+                <div className="space-y-0.5">
+                  <span className="block text-xs font-medium text-slate-200">
+                    Allow fallback to Standard TTS (<code className="font-mono text-slate-300">{fishStandardModel}</code>) if Drama 3 fails
+                  </span>
+                  <span className="block text-[11px] text-slate-400 leading-relaxed">
+                    Disabled by default. When off, Drama 3 errors are reported directly without silently downgrading to Standard TTS or issuing automatic retries.
+                  </span>
+                </div>
+              </label>
 
               {/* Independent Narrator Voice Configuration */}
               <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800 space-y-2.5">
@@ -1402,7 +1730,8 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   </p>
                   {previewPreparedDialogue && (
                     <p className="text-[10px] font-mono text-amber-300/90 break-words">
-                      TTS Plan ({previewPreparedDialogue.deliveryPlan.steps.length} step
+                      Model: {previewResolvedTier === 'none' ? 'No Voice' : previewEffectiveModel} · Mode:{' '}
+                      {previewPerformanceMode === 'natural' ? 'Natural' : 'Minimal Direction'} · TTS Plan ({previewPreparedDialogue.deliveryPlan.steps.length} step
                       {previewPreparedDialogue.deliveryPlan.steps.length === 1 ? '' : 's'}):{' '}
                       {previewPreparedDialogue.ttsText}
                     </p>
@@ -1417,15 +1746,21 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                 )}
               </div>
 
-              {/* Character-to-Voice Reference ID Editor */}
-              <div className="pt-2 border-t border-slate-800/80 space-y-2">
+              {/* Character Voice Mappings, S3 Pro & Drama 3 Routing */}
+              <div className="pt-2 border-t border-slate-800/80 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <span className="text-xs font-semibold text-slate-200 block">
-                      Character Voice Mappings
+                      Character Voices, Model &amp; Performance Routing
                     </span>
                     <span className="text-[11px] text-slate-400">
-                      Paste a Fish Audio <code className="font-mono text-slate-300">reference_id</code> per character, or add custom speakers. Saved to <code className="font-mono text-slate-300">localStorage</code>.
+                      Assign each character&apos;s <code className="font-mono text-slate-300">reference_id</code>, voice model (<strong className="text-emerald-300 font-medium">S3 Pro</strong> recommended for natural speech), and performance mode
+                      {activeBook ? (
+                        <>
+                          {' '}for <span className="text-slate-200 font-medium">{activeBook.title}</span>
+                        </>
+                      ) : null}
+                      . Existing saved assignments remain untouched.
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -1433,7 +1768,7 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                       type="button"
                       onClick={handleResetVoiceMappings}
                       className="px-2 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg text-[11px] text-slate-300 flex items-center gap-1 cursor-pointer"
-                      title="Clear saved voice overrides and reset to characterVoices.ts defaults"
+                      title="Reset voice mappings and selective routing to defaults"
                     >
                       <RotateCcw className="w-3 h-3 text-slate-400" />
                       Reset
@@ -1449,84 +1784,290 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
                   </div>
                 </div>
 
-                <div className="max-h-56 overflow-y-auto pr-1 space-y-2 novelcraft-dialogue-scroll">
-                  {voiceRows.map((row) => {
-                    const staticFallback =
-                      CHARACTER_VOICES[row.speaker] ||
-                      Object.entries(CHARACTER_VOICES).find(
-                        ([k]) => normalizeSpeakerKey(k) === normalizeSpeakerKey(row.speaker)
-                      )?.[1];
-                    return (
-                      <div
-                        key={row.rowId}
-                        className="grid grid-cols-12 gap-2 items-center bg-slate-900/70 border border-slate-800 rounded-lg p-2"
+                {/* Compact summary & search/filter toolbar */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 flex-1 min-w-[180px]">
+                    <div className="relative flex-1 max-w-xs">
+                      <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={voiceSearchQuery}
+                        onChange={(e) => setVoiceSearchQuery(e.target.value)}
+                        placeholder="Filter characters..."
+                        aria-label="Filter characters by name or voice ID"
+                        className="w-full pl-8 pr-2.5 py-1 bg-slate-900 border border-slate-800 rounded-md text-xs text-slate-200 placeholder:text-slate-500"
+                      />
+                    </div>
+                    <select
+                      value={voiceTierFilter}
+                      onChange={(e) =>
+                        setVoiceTierFilter(e.target.value as 'all' | CharacterVoiceModelTier)
+                      }
+                      aria-label="Filter by voice model tier"
+                      className="px-2 py-1 bg-slate-900 border border-slate-800 rounded-md text-xs text-slate-300"
+                    >
+                      <option value="all">All models</option>
+                      <option value="s3_pro">S3 Pro only</option>
+                      <option value="drama_3">Drama 3 only</option>
+                      <option value="standard">Standard only</option>
+                      <option value="none">No Voice only</option>
+                    </select>
+                  </div>
+                  <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                    <span className="text-emerald-300">{voiceTierCounts.s3Pro} S3 Pro</span>
+                    {' · '}
+                    <span className="text-amber-300">{voiceTierCounts.drama3} Drama 3</span>
+                    {' · '}
+                    <span>{voiceTierCounts.standard} Standard</span>
+                    {' · '}
+                    <span className="text-slate-500">{voiceTierCounts.none} No Voice</span>
+                  </div>
+                </div>
+
+                {/* Dedicated Player Character Row (defaults strictly to No Voice) */}
+                <div className="grid grid-cols-12 gap-2 items-center bg-slate-900/50 border border-slate-800 rounded-lg p-2">
+                  <div className="col-span-3 min-w-0 flex items-center gap-1.5 px-1">
+                    <User className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <div className="min-w-0">
+                      <span className="text-xs font-medium text-slate-200 truncate block">
+                        {resolvedPlayerName || 'Player Character'}
+                      </span>
+                      <span className="text-[10px] text-slate-500 block">
+                        Player (Default: No Voice)
+                      </span>
+                    </div>
+                  </div>
+                  <div className="col-span-4 text-[11px] text-slate-500 px-1 truncate">
+                    {playerVoiceTier === 'none'
+                      ? 'Silent — no TTS generated'
+                      : 'Uses assigned or fallback voice'}
+                  </div>
+                  <div className="col-span-3">
+                    <select
+                      aria-label="Voice model for Player Character"
+                      value={playerVoiceTier}
+                      onChange={(e) => {
+                        const nextTier = e.target.value as CharacterVoiceModelTier;
+                        setPlayerVoiceTier(nextTier);
+                        if (nextTier === 's3_pro') {
+                          setPlayerPerformanceMode('natural');
+                        }
+                      }}
+                      className={`w-full px-2 py-1 rounded text-xs font-medium border ${
+                        playerVoiceTier === 's3_pro'
+                          ? 'bg-emerald-950/40 border-emerald-500/50 text-emerald-200'
+                          : playerVoiceTier === 'drama_3'
+                          ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
+                          : playerVoiceTier === 'none'
+                          ? 'bg-slate-950 border-slate-800 text-slate-400'
+                          : 'bg-slate-950 border-slate-700 text-slate-200'
+                      }`}
+                    >
+                      <option value="none">No Voice</option>
+                      <option value="s3_pro">S3 Pro (Recommended)</option>
+                      <option value="drama_3">Drama 3</option>
+                      <option value="standard">Standard TTS</option>
+                    </select>
+                  </div>
+                  <div className="col-span-2">
+                    {playerVoiceTier !== 'none' ? (
+                      <select
+                        aria-label="Performance mode for Player Character"
+                        value={playerPerformanceMode}
+                        onChange={(e) =>
+                          setPlayerPerformanceMode(
+                            e.target.value as CharacterVoicePerformanceMode
+                          )
+                        }
+                        className="w-full px-1.5 py-1 rounded text-[11px] bg-slate-950 border border-slate-700 text-slate-200"
                       >
-                        <div className="col-span-5 min-w-0">
-                          {row.editableName ? (
+                        <option value="natural">Natural</option>
+                        <option value="minimal_direction">Minimal Dir.</option>
+                      </select>
+                    ) : (
+                      <span className="block text-[10px] text-slate-600 text-center">—</span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Character Rows */}
+                <div className="max-h-60 overflow-y-auto pr-1 space-y-1.5 novelcraft-dialogue-scroll">
+                  {filteredVoiceRows.length === 0 ? (
+                    <div className="py-4 text-center text-xs text-slate-500">
+                      No characters match the current filter.
+                    </div>
+                  ) : (
+                    filteredVoiceRows.map((row) => {
+                      const staticFallback =
+                        CHARACTER_VOICES[row.speaker] ||
+                        Object.entries(CHARACTER_VOICES).find(
+                          ([k]) => normalizeSpeakerKey(k) === normalizeSpeakerKey(row.speaker)
+                        )?.[1];
+                      return (
+                        <div
+                          key={row.rowId}
+                          className="grid grid-cols-12 gap-2 items-center bg-slate-900/70 border border-slate-800 rounded-lg p-2"
+                        >
+                          <div className="col-span-3 min-w-0">
+                            {row.editableName ? (
+                              <input
+                                type="text"
+                                value={row.speaker}
+                                onChange={(e) =>
+                                  handleUpdateVoiceRow(row.rowId, 'speaker', e.target.value)
+                                }
+                                placeholder="Custom speaker name..."
+                                aria-label="Custom speaker name"
+                                className="w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-xs text-slate-100 placeholder:text-slate-500"
+                              />
+                            ) : (
+                              <div className="flex items-center justify-between gap-1.5 px-1">
+                                <span
+                                  className={`text-xs font-medium truncate ${
+                                    row.voiceModelTier === 'none'
+                                      ? 'text-slate-400'
+                                      : 'text-slate-200'
+                                  }`}
+                                  title={row.speaker}
+                                >
+                                  {row.speaker}
+                                </span>
+                                <span className="text-[10px] text-slate-500 shrink-0">
+                                  {row.source === 'registered'
+                                    ? 'Asset'
+                                    : row.source === 'story'
+                                    ? 'Story'
+                                    : 'Default'}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className={row.editableName ? 'col-span-3' : 'col-span-4'}>
                             <input
                               type="text"
-                              value={row.speaker}
+                              value={row.referenceId}
                               onChange={(e) =>
-                                handleUpdateVoiceRow(row.rowId, 'speaker', e.target.value)
+                                handleUpdateVoiceRow(row.rowId, 'referenceId', e.target.value)
                               }
-                              placeholder="Custom speaker name..."
-                              aria-label="Custom speaker name"
-                              className="w-full px-2.5 py-1 bg-slate-950 border border-slate-700 rounded text-xs text-slate-100 placeholder:text-slate-500"
+                              placeholder={
+                                staticFallback
+                                  ? `Default: ${staticFallback}`
+                                  : 'Voice reference_id (optional)'
+                              }
+                              aria-label={`Fish Audio reference_id for ${row.speaker || 'custom speaker'}`}
+                              className="w-full px-2 py-1 bg-slate-950 border border-slate-700 rounded text-xs text-amber-200 font-mono placeholder:text-slate-500"
                             />
-                          ) : (
-                            <div className="flex items-center justify-between gap-1.5 px-1">
-                              <span
-                                className="text-xs font-medium text-slate-200 truncate"
-                                title={row.speaker}
+                          </div>
+
+                          <div className="col-span-3">
+                            <select
+                              aria-label={`Voice model for ${row.speaker || 'custom speaker'}`}
+                              value={row.voiceModelTier}
+                              onChange={(e) =>
+                                handleUpdateVoiceRow(
+                                  row.rowId,
+                                  'voiceModelTier',
+                                  e.target.value
+                                )
+                              }
+                              className={`w-full px-2 py-1 rounded text-xs font-medium border ${
+                                row.voiceModelTier === 's3_pro'
+                                  ? 'bg-emerald-950/40 border-emerald-500/50 text-emerald-200'
+                                  : row.voiceModelTier === 'drama_3'
+                                  ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
+                                  : row.voiceModelTier === 'none'
+                                  ? 'bg-slate-950 border-slate-800 text-slate-400'
+                                  : 'bg-slate-950 border-slate-700 text-slate-200'
+                              }`}
+                            >
+                              <option value="s3_pro">S3 Pro (Recommended)</option>
+                              <option value="drama_3">Drama 3</option>
+                              <option value="standard">Standard TTS</option>
+                              <option value="none">No Voice</option>
+                            </select>
+                          </div>
+
+                          <div className="col-span-2">
+                            {row.voiceModelTier !== 'none' ? (
+                              <select
+                                aria-label={`Performance mode for ${row.speaker || 'custom speaker'}`}
+                                value={row.performanceMode}
+                                onChange={(e) =>
+                                  handleUpdateVoiceRow(
+                                    row.rowId,
+                                    'performanceMode',
+                                    e.target.value
+                                  )
+                                }
+                                title={
+                                  row.performanceMode === 'natural'
+                                    ? 'Natural: clean conversational speech without forced emotion tags'
+                                    : 'Minimal Direction: subtle scene-aware delivery tags when confidence is high'
+                                }
+                                className="w-full px-1.5 py-1 rounded text-[11px] bg-slate-950 border border-slate-700 text-slate-200"
                               >
-                                {row.speaker}
-                              </span>
-                              <span className="text-[10px] text-slate-500 shrink-0">
-                                {row.source === 'registered'
-                                  ? 'Asset'
-                                  : row.source === 'story'
-                                  ? 'Story'
-                                  : 'Default'}
-                              </span>
+                                <option value="natural">Natural</option>
+                                <option value="minimal_direction">Minimal Dir.</option>
+                              </select>
+                            ) : (
+                              <span className="block text-[10px] text-slate-600 text-center">—</span>
+                            )}
+                          </div>
+
+                          {row.editableName && (
+                            <div className="col-span-1 flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveVoiceRow(row.rowId)}
+                                title="Remove custom speaker"
+                                aria-label={`Remove ${row.speaker || 'custom speaker'}`}
+                                className="p-1 text-slate-400 hover:text-red-400 rounded cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           )}
                         </div>
-
-                        <div className={row.editableName ? 'col-span-6' : 'col-span-7'}>
-                          <input
-                            type="text"
-                            value={row.referenceId}
-                            onChange={(e) =>
-                              handleUpdateVoiceRow(row.rowId, 'referenceId', e.target.value)
-                            }
-                            placeholder={
-                              staticFallback
-                                ? `Default: ${staticFallback}`
-                                : 'Paste Fish Audio reference_id (or leave blank for fallback)'
-                            }
-                            aria-label={`Fish Audio reference_id for ${row.speaker || 'custom speaker'}`}
-                            className="w-full px-2.5 py-1 bg-slate-950 border border-slate-700 rounded text-xs text-amber-200 font-mono placeholder:text-slate-500"
-                          />
-                        </div>
-
-                        {row.editableName && (
-                          <div className="col-span-1 flex justify-end">
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveVoiceRow(row.rowId)}
-                              title="Remove custom speaker"
-                              aria-label={`Remove ${row.speaker || 'custom speaker'}`}
-                              className="p-1 text-slate-400 hover:text-red-400 rounded cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                      );
+                    })
+                  )}
                 </div>
               </div>
+
+              {/* Side-by-Side Voice Comparison Lab (Non-Mutating Unless Explicitly Applied) */}
+              <VoiceComparisonLab
+                voiceCandidates={voiceRows
+                  .filter((r) => r.speaker.trim())
+                  .map((r) => ({
+                    rowId: r.rowId,
+                    characterId: r.characterId,
+                    speaker: r.speaker.trim(),
+                    referenceId: resolveCharacterVoiceId(
+                      r.speaker.trim(),
+                      previewDraftVoiceMap,
+                      fishDefaultVoiceId.trim(),
+                      fishNarratorVoiceId.trim()
+                    ),
+                    voiceModelTier: r.voiceModelTier,
+                    performanceMode: r.performanceMode,
+                  }))}
+                characters={characters}
+                standardModel={fishStandardModel}
+                defaultVoiceId={fishDefaultVoiceId.trim()}
+                narratorVoiceId={fishNarratorVoiceId.trim()}
+                apiKey={fishAudioApiKey.trim() || undefined}
+                bookId={activeBook?.id || null}
+                autoToneEnabled={fishAutoEmotionEnabled}
+                inlineVocalCuesEnabled={fishInlineVocalCuesEnabled}
+                onApplyToCharacter={handleApplyComparisonToCharacter}
+              />
+
+              {/* Separate S3 Pro, Standard TTS & Drama 3 Usage & Cost Breakdown */}
+              <TtsUsageBreakdownPanel
+                activeBookId={activeBook?.id || null}
+                activeBookTitle={activeBook?.title || null}
+              />
             </div>
 
             {/* Overarching Story Premise */}

@@ -20,7 +20,16 @@ import {
   StoryChoice,
   StoryTurn,
   ExplicitLocationTransitionTarget,
+  MapLocationRecord,
+  MapMarkerRecord,
+  WorldMapRecord,
 } from '../types/vn';
+import {
+  listMapLocationsForBook,
+  listMapMarkersForBook,
+  listWorldMapsForBook,
+} from './worldMapService';
+import { syncCharacterPositionsFromValidatedTurn } from './worldMapGameplayService';
 import { AiOrchestrator, GenerateStoryBeatParams } from './aiOrchestrator';
 import {
   detectMissingAssetsForTurn,
@@ -62,6 +71,7 @@ import {
   retrieveRelevantCanonForPrompt,
 } from './canonKnowledgeService';
 import { validateTurnAgainstCanon } from './canonValidationService';
+import { linkStoryMemoryToCodex } from './bookCanonCodexService';
 import {
   resolveAuthoritativeStoryTimeline,
   validateTurnContinuityAndPerspective,
@@ -653,6 +663,9 @@ export interface ExecuteStoryProgressionParams {
   canonCollectionsOverride?: CanonCollection[];
   autoCorrectCanonOverride?: boolean;
   locationTransitionTarget?: ExplicitLocationTransitionTarget;
+  worldMaps?: WorldMapRecord[];
+  mapLocations?: MapLocationRecord[];
+  mapMarkers?: MapMarkerRecord[];
 }
 
 export interface PreparedStoryCommitContext {
@@ -669,6 +682,9 @@ export interface PreparedStoryCommitContext {
   backgrounds: BackgroundAsset[];
   characters: CharacterAsset[];
   savedScenes?: SceneConfig[];
+  worldMaps?: WorldMapRecord[];
+  mapLocations?: MapLocationRecord[];
+  mapMarkers?: MapMarkerRecord[];
   authoritativeScene?: SceneConfig | null;
   activeStory?: ImportedStoryRecord | null;
   activeBook?: BookRecord | null;
@@ -790,6 +806,7 @@ export async function commitPreparedStoryTurn(
     backgrounds,
     characters,
     savedScenes,
+    mapLocations = [],
     authoritativeScene,
     activeStory,
     activeBook,
@@ -912,6 +929,15 @@ export async function commitPreparedStoryTurn(
 
     const newAssistantMessages: ImportedMessage[] = turnBeats.map((seg, sIdx) => {
       const hasSpeech = Boolean(seg.text && seg.text.trim().length > 0);
+      const snapBackgroundId =
+        seg.backgroundId || seg.sceneUpdate?.locationId || nextTurn.backgroundId;
+      const snapLocationName =
+        seg.locationName || seg.sceneUpdate?.location || nextTurn.locationName;
+      const snapLocationDesc =
+        seg.locationDescription ||
+        seg.sceneUpdate?.sceneDescription ||
+        nextTurn.locationDescription;
+      const snapCharacters = seg.characters || nextTurn.characters;
       return {
         id: `msg_${turnId}_assistant_${sIdx}`,
         role: 'assistant',
@@ -924,6 +950,23 @@ export async function commitPreparedStoryTurn(
         ...(playerActionId ? { playerActionId } : {}),
         turnId,
         ...(providerResponseId ? { providerResponseId } : {}),
+        presentationSnapshot: {
+          ...(snapBackgroundId ? { backgroundId: snapBackgroundId } : {}),
+          ...(snapLocationName ? { locationName: snapLocationName } : {}),
+          ...(snapLocationDesc ? { locationDescription: snapLocationDesc } : {}),
+          ...(snapCharacters && snapCharacters.length > 0
+            ? { characters: snapCharacters.map((c) => ({ ...c })) }
+            : {}),
+          ...(seg.expression ? { expression: seg.expression } : {}),
+          ...(seg.emotion ? { emotion: seg.emotion } : {}),
+          ...(seg.vocalDelivery ? { vocalDelivery: seg.vocalDelivery } : {}),
+          ...(seg.protagonistExpression || nextTurn.protagonistExpression
+            ? { protagonistExpression: seg.protagonistExpression || nextTurn.protagonistExpression }
+            : {}),
+          ...(seg.protagonistEmotion || nextTurn.protagonistEmotion
+            ? { protagonistEmotion: seg.protagonistEmotion || nextTurn.protagonistEmotion }
+            : {}),
+        },
       };
     });
 
@@ -967,8 +1010,19 @@ export async function commitPreparedStoryTurn(
       ctx: resolverCtx,
       timestamp: turnTimestamp,
       activeBook,
+      playerCharacterProfile: resolverCtx.playerCharacterProfile as any,
+      storyBibleText: activeStory.originalStoryBibleText,
       timelineSnapshot: memoryRetrieval.timelineSnapshot,
     });
+    if (baseCanonSettings?.codex) {
+      const linkedMemory = linkStoryMemoryToCodex(
+        mergedMemoryResult.nextMemory,
+        baseCanonSettings.codex
+      );
+      if (linkedMemory.nextMemory) {
+        mergedMemoryResult.nextMemory = linkedMemory.nextMemory;
+      }
+    }
 
     // Application-Owned Time Engine validation & Event Ledger commit
     const ensuredTimeForCommit = activeBook
@@ -1276,6 +1330,19 @@ export async function commitPreparedStoryTurn(
         updatedAt: turnTimestamp,
         lastPlayedAt: turnTimestamp,
       };
+      if (mapLocations.length > 0) {
+        const syncedMapState = syncCharacterPositionsFromValidatedTurn({
+          book: updatedBook,
+          turn: nextTurn,
+          committedAuthoritativeLocation,
+          allBookLocations: mapLocations,
+          bookBackgrounds: backgrounds,
+          bookCharacters: characters,
+          turnId,
+          now: turnTimestamp,
+        });
+        updatedBook = syncedMapState.nextBook;
+      }
     }
 
     emitPhase('saving');
@@ -1389,6 +1456,19 @@ export async function commitPreparedStoryTurn(
       updatedAt: turnTimestamp,
       lastPlayedAt: turnTimestamp,
     };
+    if (mapLocations.length > 0) {
+      const syncedMapOnly = syncCharacterPositionsFromValidatedTurn({
+        book: updatedBook,
+        turn: nextTurn,
+        committedAuthoritativeLocation: committedBookOnlyAuth,
+        allBookLocations: mapLocations,
+        bookBackgrounds: backgrounds,
+        bookCharacters: characters,
+        turnId,
+        now: turnTimestamp,
+      });
+      updatedBook = syncedMapOnly.nextBook;
+    }
     emitPhase('saving');
     try {
       await options.repository.saveBook(updatedBook);
@@ -1739,6 +1819,36 @@ export async function executeStoryProgression(
       priorHistory: priorHistoryBeforePendingAction,
     });
 
+    let resolvedWorldMaps: WorldMapRecord[] = Array.isArray(params.worldMaps)
+      ? params.worldMaps
+      : [];
+    let resolvedMapLocations: MapLocationRecord[] = Array.isArray(params.mapLocations)
+      ? params.mapLocations
+      : [];
+    let resolvedMapMarkers: MapMarkerRecord[] = Array.isArray(params.mapMarkers)
+      ? params.mapMarkers
+      : [];
+
+    if (
+      effectiveBook?.id &&
+      !Array.isArray(params.mapLocations) &&
+      (typeof (repository as Partial<IAssetRepository>).getMapLocations === 'function' ||
+        typeof (repository as Partial<IAssetRepository>).getSetting === 'function')
+    ) {
+      try {
+        const [loadedMaps, loadedLocs, loadedMarkers] = await Promise.all([
+          listWorldMapsForBook(effectiveBook.id, repository as IAssetRepository),
+          listMapLocationsForBook(effectiveBook.id, repository as IAssetRepository),
+          listMapMarkersForBook(effectiveBook.id, repository as IAssetRepository),
+        ]);
+        resolvedWorldMaps = loadedMaps;
+        resolvedMapLocations = loadedLocs;
+        resolvedMapMarkers = loadedMarkers;
+      } catch {
+        // Non-fatal: continue gracefully if map store isn't available in minimal test repositories
+      }
+    }
+
     const baseGenerateParams: GenerateStoryBeatParams = {
       requestId,
       playerActionId,
@@ -1746,6 +1856,9 @@ export async function executeStoryProgression(
       bookId: effectiveBook?.id,
       activeBook: effectiveBook,
       savedScenes: params.savedScenes,
+      worldMaps: resolvedWorldMaps,
+      mapLocations: resolvedMapLocations,
+      mapMarkers: resolvedMapMarkers,
       backgrounds,
       characters,
       interactions: resolvedInteractions,
@@ -2044,6 +2157,8 @@ export async function executeStoryProgression(
       characters,
       characterProfiles: activeStory?.extractedCharacterProfiles,
       storyBibleText: activeStoryBibleText,
+      playerAction: actionText,
+      recentHistory: synchronousHistory,
     });
     let continuityRegenerated = false;
 
@@ -2074,6 +2189,8 @@ export async function executeStoryProgression(
           characters,
           characterProfiles: activeStory?.extractedCharacterProfiles,
           storyBibleText: activeStoryBibleText,
+          playerAction: actionText,
+          recentHistory: synchronousHistory,
         });
       } catch {
         // If targeted regeneration fails (e.g. network hiccup), continue with original validated turn
@@ -2232,6 +2349,9 @@ export async function executeStoryProgression(
       backgrounds,
       characters,
       savedScenes: params.savedScenes,
+      worldMaps: resolvedWorldMaps,
+      mapLocations: resolvedMapLocations,
+      mapMarkers: resolvedMapMarkers,
       authoritativeScene,
       activeStory,
       activeBook: effectiveBook,

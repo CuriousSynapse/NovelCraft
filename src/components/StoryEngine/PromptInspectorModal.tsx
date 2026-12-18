@@ -61,6 +61,11 @@ const SOURCE_KIND_LABELS: Record<CanonFactSourceKind, string> = {
   book_au_override: 'Book AU Override',
   universe_canon_entry: 'Universe Canon',
   story_bible_extracted: 'Story Bible',
+  codex_character: 'Codex Character',
+  codex_relationship: 'Codex Relationship',
+  codex_world_lore: 'Codex World & Lore',
+  codex_timeline_event: 'Codex Timeline',
+  codex_general_fact: 'Codex Canon Fact',
 };
 
 export const PromptInspectorModal: React.FC<PromptInspectorModalProps> = React.memo(({

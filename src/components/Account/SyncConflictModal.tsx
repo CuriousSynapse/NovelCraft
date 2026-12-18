@@ -50,6 +50,12 @@ function formatEntityTypeLabel(entityType: CloudSyncEntityType): string {
       return 'Interaction Asset';
     case 'custom_fonts':
       return 'Custom Font';
+    case 'world_maps':
+      return 'World Map';
+    case 'map_locations':
+      return 'Map Location';
+    case 'map_markers':
+      return 'Map Marker';
     case 'user_settings':
       return 'Setting';
     case 'user_preferences':
@@ -119,6 +125,21 @@ function summarizeConflictPayload(
     if (payload.name) lines.push({ label: 'Scene Name', value: String(payload.name) });
     if (Array.isArray(payload.characters)) {
       lines.push({ label: 'Characters Placed', value: String(payload.characters.length) });
+    }
+  } else if (entityType === 'world_maps') {
+    if (payload.name) lines.push({ label: 'Map Name', value: String(payload.name) });
+    if (payload.mapLevel) lines.push({ label: 'Scale', value: String(payload.mapLevel) });
+  } else if (entityType === 'map_locations') {
+    if (payload.name) lines.push({ label: 'Location', value: String(payload.name) });
+    if (payload.locationType) lines.push({ label: 'Type', value: String(payload.locationType) });
+    if (payload.visibility) lines.push({ label: 'Visibility', value: String(payload.visibility) });
+  } else if (entityType === 'map_markers') {
+    if (payload.labelOverride) lines.push({ label: 'Label', value: String(payload.labelOverride) });
+    if (typeof payload.x === 'number' && typeof payload.y === 'number') {
+      lines.push({
+        label: 'Position',
+        value: `${(payload.x * 100).toFixed(1)}%, ${(payload.y * 100).toFixed(1)}%`,
+      });
     }
   } else {
     if (payload.title || payload.name) {

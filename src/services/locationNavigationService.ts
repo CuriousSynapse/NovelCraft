@@ -1,8 +1,10 @@
 import {
   BackgroundAsset,
   BookRecord,
+  BookWorldMapState,
   ExplicitLocationTransitionTarget,
   ImportedStoryRecord,
+  MapLocationRecord,
   SceneConfig,
 } from '../types/vn';
 import {
@@ -16,6 +18,7 @@ import {
   areLocationsEquivalent,
   isGenericLocationPlaceholder,
 } from './sceneTransitionService';
+import { getPlayerHiddenLocationIds } from './worldMapGameplayService';
 
 export interface LocationDestinationOption {
   key: string;
@@ -24,6 +27,7 @@ export interface LocationDestinationOption {
   aliases?: string[];
   backgroundId?: string;
   sceneId?: string;
+  mapLocationId?: string;
   description?: string;
   isInitialized: boolean;
   hasSavedScene: boolean;
@@ -31,7 +35,7 @@ export interface LocationDestinationOption {
   isCurrent: boolean;
   isRecent: boolean;
   lastVisitedAt?: number;
-  source: 'scene' | 'background' | 'recent' | 'custom';
+  source: 'scene' | 'background' | 'recent' | 'custom' | 'map';
   metadataLabel: string;
 }
 
@@ -53,7 +57,7 @@ function buildMetadataLabel(entry: {
   savedCharacterCount: number;
   isInitialized: boolean;
   isRecent: boolean;
-  source: 'scene' | 'background' | 'recent' | 'custom';
+  source: 'scene' | 'background' | 'recent' | 'custom' | 'map';
 }): string {
   const parts: string[] = [];
   if (entry.hasSavedScene) {
@@ -146,6 +150,8 @@ export function buildBookLocationDirectory(params: {
   currentLocationName?: string;
   currentSceneId?: string;
   currentBackground?: BackgroundAsset | null;
+  mapLocations?: MapLocationRecord[];
+  worldMapState?: BookWorldMapState | null;
 }): BookLocationDirectory {
   const {
     activeBook,
@@ -156,7 +162,35 @@ export function buildBookLocationDirectory(params: {
     currentLocationName,
     currentSceneId,
     currentBackground,
+    mapLocations = [],
+    worldMapState,
   } = params;
+
+  const effectiveWorldMapState = worldMapState ?? activeBook?.worldMapState ?? null;
+  const hiddenMapLocationIds = mapLocations.length
+    ? getPlayerHiddenLocationIds(mapLocations, effectiveWorldMapState)
+    : new Set<string>();
+  const hiddenMapLocations = mapLocations.filter((l) => hiddenMapLocationIds.has(l.id));
+  const isHiddenByWorldMap = (candidate: {
+    destinationName?: string;
+    backgroundId?: string;
+    destinationId?: string;
+  }): boolean => {
+    if (hiddenMapLocations.length === 0) return false;
+    return hiddenMapLocations.some((hl) => {
+      if (
+        candidate.backgroundId &&
+        (hl.visualAssetId === candidate.backgroundId ||
+          (hl.visualAssetIds || []).includes(candidate.backgroundId))
+      ) {
+        return true;
+      }
+      if (candidate.destinationName && areLocationsEquivalent(hl.name, candidate.destinationName)) {
+        return true;
+      }
+      return false;
+    });
+  };
 
   const bookScenes = filterScenesForBook(savedScenes || [], activeBook);
   const bookBackgrounds = (backgrounds || []).filter((bg) =>
@@ -189,6 +223,7 @@ export function buildBookLocationDirectory(params: {
     aliases?: string[];
     backgroundId?: string;
     sceneId?: string;
+    mapLocationId?: string;
     description?: string;
     isInitialized: boolean;
     hasSavedScene: boolean;
@@ -196,7 +231,7 @@ export function buildBookLocationDirectory(params: {
     isCurrent: boolean;
     isRecent: boolean;
     lastVisitedAt?: number;
-    source: 'scene' | 'background' | 'recent' | 'custom';
+    source: 'scene' | 'background' | 'recent' | 'custom' | 'map';
   }
 
   const entries: MutableOption[] = [];
@@ -417,11 +452,25 @@ export function buildBookLocationDirectory(params: {
     }
   }
 
-  // 4. Finalize current-location flags & labels
-  const finalized: LocationDestinationOption[] = entries.map((item) => {
+  // 4. Filter out any hidden/undiscovered World Map locations (so search/Go-To-Location never leaks secrets)
+  //    and attach stable mapLocationId where a visible map location matches.
+  const visibleMapLocations = mapLocations.filter((l) => !hiddenMapLocationIds.has(l.id));
+  const filteredEntries = entries.filter((item) => !isHiddenByWorldMap(item));
+
+  // Finalize current-location flags & labels
+  const finalized: LocationDestinationOption[] = filteredEntries.map((item) => {
     const isCurrent = isSameDestinationAsCurrent(item, currentLocation);
+    const matchedMapLoc =
+      visibleMapLocations.find(
+        (ml) =>
+          (item.backgroundId &&
+            (ml.visualAssetId === item.backgroundId ||
+              (ml.visualAssetIds || []).includes(item.backgroundId))) ||
+          areLocationsEquivalent(ml.name, item.destinationName)
+      ) || null;
     return {
       ...item,
+      ...(matchedMapLoc ? { mapLocationId: matchedMapLoc.id } : {}),
       isCurrent,
       metadataLabel: buildMetadataLabel(item),
     };
@@ -454,6 +503,7 @@ export function toLocationTransitionTarget(
     destinationId: option.destinationId,
     ...(option.backgroundId ? { backgroundId: option.backgroundId } : {}),
     ...(option.sceneId ? { sceneId: option.sceneId } : {}),
+    ...(option.mapLocationId ? { mapLocationId: option.mapLocationId } : {}),
     ...(option.description ? { description: option.description } : {}),
     isInitialized: option.isInitialized,
     source: option.source,
@@ -527,17 +577,26 @@ export function formatExplicitLocationTransitionPromptDirective(params: {
   const { target, currentLocationName, currentBackgroundId } = params;
   const targetId = target.backgroundId || target.destinationId || normalizeAssetSlug(target.destinationName);
   const sceneHint = target.sceneId ? `, saved sceneId: "${target.sceneId}"` : '';
+  const mapLocHint = target.mapLocationId ? `, mapLocationId: "${target.mapLocationId}"` : '';
   const descHint = target.description ? `, description: "${target.description}"` : '';
   const statusLabel = target.isInitialized
     ? 'existing initialized scene/location in this book'
     : 'new/uninitialized destination';
+  const routeLine =
+    target.routeSummary || (target.routeLocationNames && target.routeLocationNames.length > 1)
+      ? `\nSelected World Map Route: ${target.routeSummary || target.routeLocationNames!.join(' → ')}`
+      : '';
+  const constraintsLine =
+    target.travelConstraints && target.travelConstraints.length > 0
+      ? `\nRoute Travel Notes / Constraints:\n${target.travelConstraints.map((c) => `- ${c}`).join('\n')}`
+      : '';
 
   return `=== EXPLICIT PLAYER LOCATION TRANSITION REQUEST ===
-The player explicitly selected "Go to location" -> "${target.destinationName}" (stable locationId: "${targetId}"${sceneHint}${descHint}; ${statusLabel}).
-Origin physical location: "${currentLocationName || 'Current Scene'}" (id: "${currentBackgroundId || 'none'}").
+The player explicitly selected ${target.source === 'map' ? 'World Map Travel' : '"Go to location"'} -> "${target.destinationName}" (stable locationId: "${targetId}"${mapLocHint}${sceneHint}${descHint}; ${statusLabel}).
+Origin physical location: "${currentLocationName || 'Current Scene'}" (id: "${currentBackgroundId || 'none'}").${routeLine}${constraintsLine}
 
 MANDATORY TRANSITION & CONTINUITY RULES:
-1. Narrate the protagonist departing "${currentLocationName || 'the previous location'}" and physically arriving at "${target.destinationName}" naturally in this beat.
+1. Narrate the protagonist departing "${currentLocationName || 'the previous location'}"${routeLine ? ' along the selected route' : ''} and physically arriving at "${target.destinationName}" naturally in this beat. Respect any route travel constraints above.
 2. In your JSON output, set "backgroundId": "${targetId}", "locationName": "${target.destinationName}", and "sceneUpdate": { "transition": true, "location": "${target.destinationName}", "previousLocation": "${currentLocationName || ''}", "locationId": "${targetId}", "reason": "physical_arrival" }.
 3. TIME & DATE CONSERVATION: Traveling between locations does NOT automatically advance the fictional date. Keep "timeProposal.action": "none" unless the walk/journey genuinely consumes noticeable time, in which case propose ONLY realistic elapsed minutes ("advance_minutes") — NEVER invent a day skip or date change.
 4. CHARACTER STAGING & NON-TELEPORTATION: Update "characters" strictly for characters physically present upon arrival at "${target.destinationName}". Do NOT teleport stationary or unrelated NPCs from "${currentLocationName || 'the previous location'}" into "${target.destinationName}" unless they are actively accompanying the protagonist or have an established narrative reason to be there.

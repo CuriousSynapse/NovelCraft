@@ -21,17 +21,19 @@ import {
   PROTAGONIST_PARTICIPANT_ID,
 } from './interactionAssetService';
 import { identifyProtagonistCharacter } from './storyStageDirector';
+import {
+  buildInteractionPromptSection,
+  buildInteractionRedetectPrompt,
+  type BuildInteractionRedetectPromptParams,
+  type SerializedPromptInteraction,
+} from './interactionPromptBuilder';
 
-export interface SerializedPromptInteraction {
-  id: string;
-  name: string;
-  type: InteractionAsset['type'];
-  description: string;
-  location?: string;
-  participants: Array<{ id: string; name: string; isProtagonist: boolean }>;
-  triggerTags: string[];
-  isCurrentlyActive?: boolean;
-}
+export {
+  buildInteractionPromptSection,
+  buildInteractionRedetectPrompt,
+  type BuildInteractionRedetectPromptParams,
+  type SerializedPromptInteraction,
+};
 
 export interface ParticipantRegistryValidationResult {
   ok: boolean;
@@ -139,15 +141,16 @@ const SCENE_TOGETHERNESS_CUE_RE =
 
 const LOCATION_SYNONYM_GROUPS: string[][] = [
   ['black lake', 'lake', 'lakeside', 'shore', 'shoreline', 'water', 'waters edge', 'waterfront', 'bank', 'banks', 'edge of the lake', 'edge of the water'],
-  ['slytherin common room', 'common room', 'emerald hearth', 'hearth', 'fireplace', 'dungeon lounge'],
+  ['slytherin common room', 'gryffindor common room', 'ravenclaw common room', 'hufflepuff common room', 'common room', 'emerald hearth', 'hearth', 'fireplace', 'dungeon lounge', 'common lounge'],
   ['great hall', 'dining hall', 'house table', 'long tables'],
   ['library', 'bookshelves', 'study table', 'reading table', 'stacks'],
   ['courtyard', 'stone courtyard', 'quad', 'grounds', 'hogwarts grounds'],
-  ['corridor', 'hallway', 'passage', 'dungeon corridor'],
+  ['corridor', 'hallway', 'passage', 'passageway', 'stone passage', 'stone corridor', 'dungeon corridor', 'dungeon passage', 'staircase', 'stairwell', 'landing'],
   ['carriage', 'compartment', 'train', 'hogwarts express'],
   ['astronomy tower', 'tower', 'balcony', 'battlements', 'rooftop'],
   ['greenhouse', 'herbology', 'conservatory'],
-  ['dormitory', 'dorm', 'bedroom', 'chamber'],
+  ['dormitory', 'dorm', 'bedroom', 'bedchamber'],
+  ['classroom', 'potions classroom', 'potions dungeon', 'office'],
 ];
 
 const FUTURE_OR_PLANNED_CLAUSE_RE =
@@ -163,7 +166,7 @@ const TOPIC_INTRO_RE =
   /\b(?:about|regarding|concerning|over|discussing|mentioning)\s+[^.;,]{0,40}$/i;
 
 const PHYSICAL_INTERACTION_VERB_RE =
-  /\b(hug(?:s|ged|ging)?|embrac(?:e|es|ed|ing)|arms?\s+around|hold(?:s|ing)?\s+(?:hands|his\s+hand|her\s+hand|your\s+hand|my\s+hand|each\s+other['’]?s\s+hands)|held\s+(?:hands|his\s+hand|her\s+hand|your\s+hand|my\s+hand)|interlac(?:e|es|ed|ing)\s+(?:fingers|hands)|fingers?\s+intertwined|clasped\s+hands|danc(?:e|es|ed|ing)|waltz(?:es|ed|ing)?|sway(?:s|ed|ing)?\s+(?:together|in\s+(?:his|her|your|my)\s+arms)|sparring|play(?:ful(?:ly)?)?\s+fight(?:s|ing)?|tussl(?:e|es|ed|ing)|snowball\s+fight|cuddling|snuggl(?:e|es|ed|ing)|nestl(?:e|es|ed|ing)|leaning\s+(?:against|into|head\s+on)|head\s+on\s+(?:his|her|your|my)\s+shoulder|sitting\s+(?:together|side\s+by\s+side|close|beside|next\s+to)|sat\s+(?:together|down\s+beside|beside|next\s+to|side\s+by\s+side)|sit(?:s|ting)?\s+(?:together|side\s+by\s+side|beside|next\s+to)|lying\s+(?:together|on\s+the\s+grass|side\s+by\s+side)|lay\s+(?:down|back|together)|stargazing|watch(?:es|ed|ing)?\s+the\s+stars|reading\s+together|shared\s+(?:book|sofa|couch|carriage|bench|blanket)|kiss(?:es|ed|ing)?|pulled\s+(?:you|me|him|her)\s+close)\b/i;
+  /\b(hug(?:s|ged|ging)?|embrac(?:e|es|ed|ing)|arms?\s+around|hold(?:s|ing)?\s+(?:hands|his\s+hand|her\s+hand|your\s+hand|my\s+hand|each\s+other['’]?s\s+hands)|held\s+(?:hands|his\s+hand|her\s+hand|your\s+hand|my\s+hand)|interlac(?:e|es|ed|ing)\s+(?:fingers|hands)|fingers?\s+intertwined|clasped\s+hands|danc(?:e|es|ed|ing)|waltz(?:es|ed|ing)?|sway(?:s|ed|ing)?\s+(?:together|in\s+(?:his|her|your|my)\s+arms)|sparring|play(?:ful(?:ly)?)?\s+fight(?:s|ing)?|tussl(?:e|es|ed|ing)|snowball\s+fight|cuddling|snuggl(?:e|es|ed|ing)|nestl(?:e|es|ed|ing)|lean(?:s|ed|ing)?\s+(?:against\s+(?:him|her|you|me|them|each\s+other|(?:his|her|your|my|their)\s+(?:shoulder|chest|arm|side|back))|into\s+(?:him|her|you|me|them|each\s+other|(?:his|her|your|my|their)\s+(?:embrace|arms|chest|shoulder|side|touch|warmth))|head\s+on)|head\s+on\s+(?:his|her|your|my)\s+shoulder|sitting\s+(?:together|side\s+by\s+side|close|beside|next\s+to)|sat\s+(?:together|down\s+beside|beside|next\s+to|side\s+by\s+side)|sit(?:s|ting)?\s+(?:together|side\s+by\s+side|beside|next\s+to)|lying\s+(?:together|on\s+the\s+grass|side\s+by\s+side)|lay\s+(?:down|back|together)|stargazing|watch(?:es|ed|ing)?\s+the\s+stars|reading\s+together|shared\s+(?:book|sofa|couch|carriage|bench|blanket)|kiss(?:es|ed|ing)?|pulled\s+(?:you|me|him|her)\s+close)\b/i;
 
 const CONVERSATIONAL_INTERACTION_VERB_RE =
   /\b(talk(?:s|ed|ing)?|chat(?:s|ted|ting)?|convers(?:e|es|ed|ing)|deep\s+in\s+(?:conversation|talk)|speak(?:s|ing)?\s+(?:with|to|quietly|softly|together|in\s+low)|spoke\s+(?:with|to|quietly|softly|together|in\s+low)|discuss(?:es|ed|ing)?|whisper(?:s|ed|ing)?\s+(?:with|to|together)|gossip(?:s|ed|ing)?|banter(?:s|ed|ing)?|confer(?:s|red|ring)?|huddle(?:s|d|ing)?\s+(?:together|close|around)|debating|catch(?:es|ing)?\s+up|caught\s+up|(?:struck|strike|strikes|started|starts|starting|began|begins|beginning|had|have|having|shared|shares|sharing)\s+(?:up\s+)?(?:a\s+)?(?:conversation|talk|chat)|exchang(?:e|es|ed|ing)\s+(?:quiet\s+)?words|studying\s+together|replied|answered|asked\s+(?:you|me|him|her))\b/i;
@@ -175,7 +178,7 @@ const END_INTERACTION_GENERAL_RE =
   /\b(pull(?:s|ed|ing)?\s+away|pulled\s+back|step(?:s|ped|ping)?\s+(?:back|away|apart)|let(?:s|ting)?\s+go(?:\s+of)?|let\s+(?:his|her|your|my)\s+hand\s+go|releas(?:e|es|ed|ing)\s+(?:you|me|him|her|each\s+other|(?:his|her|your|my)\s+(?:hand|hands|arm|waist|shoulder))|break(?:s|ing)?\s+(?:the\s+)?(?:hug|embrace|kiss|contact)|broke\s+apart|part(?:s|ed|ing)?\s+(?:apart|ways)|move(?:s|d|ing)?\s+apart|draw(?:s|ing)?\s+back|drew\s+back|unclasp(?:s|ed|ing)?|untangl(?:e|es|ed|ing)\s+(?:their|your|our)\s+hands|stops?\s+(?:hugging|holding\s+hands|dancing|fighting|cuddling|talking|chatting)|stopped\s+(?:hugging|holding\s+hands|dancing|fighting|cuddling|talking|chatting)|finish(?:es|ed|ing)?\s+(?:hugging|holding\s+hands|dancing|fighting|cuddling|talking|chatting|speaking)|said\s+goodbye|says\s+goodbye|walk(?:s|ed|ing)?\s+away|turned?\s+away\s+and\s+(?:left|walked)|leav(?:e|es|ing)\s+the\s+(?:common\s+)?room|left\s+the\s+(?:common\s+)?room|conversation\s+(?:ends|ended|fades|trailed\s+off)|falls?\s+silent|fell\s+silent)\b/i;
 
 const END_FULL_SCENE_EXTRA_RE =
-  /\b(stand(?:s|ing)?\s+up|stood\s+up|get(?:s|ting)?\s+up|got\s+up|rise(?:s|ing)?\s+to\s+(?:your|my|his|her|their)\s+feet|rose\s+(?:to|from)|climb(?:s|ed|ing)?\s+(?:out|off)|step(?:s|ped|ping)?\s+out\s+of|leav(?:e|es|ing)\s+the\s+(?:lake|shore|water|grass|meadow|carriage|compartment|sofa|couch|bench)|left\s+the\s+(?:lake|shore|grass|carriage|sofa|couch|bench)|head(?:s|ed|ing)?\s+back\s+(?:inside|to|toward)|walk(?:s|ed|ing)?\s+back\s+(?:to|toward|inside)|returns?\s+to\s+(?:the\s+)?(?:castle|hall|corridor|dorm|room))\b/i;
+  /\b(stand(?:s|ing)?\s+up|stood\s+up|get(?:s|ting)?\s+up|got\s+up|rise(?:s|ing)?\s+to\s+(?:your|my|his|her|their)\s+feet|rose\s+(?:to|from)|climb(?:s|ed|ing)?\s+(?:out|off)|step(?:s|ped|ping)?\s+out\s+(?:of|into)|leav(?:e|es|ing)\s+the\s+(?:lake|shore|water|grass|meadow|carriage|compartment|sofa|couch|bench|room|common\s+room|hall|library|dormitory|dorm|office|classroom|chamber|courtyard)|left\s+the\s+(?:lake|shore|grass|carriage|sofa|couch|bench|room|common\s+room|hall|library|dormitory|dorm|office|classroom|chamber|courtyard)|exit(?:s|ed|ing)?\s+the\s+(?:room|common\s+room|hall|library|dormitory|dorm|office|classroom|chamber)|walk(?:s|ed|ing)?\s+(?:out\s+of|through\s+(?:a|the)\s+(?:[\w]+\s+){0,2}(?:passage|passageway|corridor|hallway)|down\s+(?:a|the)\s+(?:[\w]+\s+){0,2}(?:passage|passageway|corridor|hallway))|follow(?:s|ed|ing)?\s+(?:her|him|you|me|them)\s+(?:out|into\s+(?:a|the)\s+(?:passage|corridor|hallway)|down\s+(?:a|the)\s+(?:passage|corridor|hallway))|head(?:s|ed|ing)?\s+back\s+(?:inside|to|toward)|walk(?:s|ed|ing)?\s+back\s+(?:to|toward|inside)|returns?\s+to\s+(?:the\s+)?(?:castle|hall|corridor|passage|dorm|room))\b/i;
 
 const EXPLICIT_CONTINUING_POSE_RE =
   /\b(still\s+(?:hugging|holding\s+hands|sitting\s+together|lying\s+together|talking|chatting|in\s+(?:his|her|your|my)\s+arms|on\s+the\s+sofa|by\s+the\s+lake|in\s+the\s+carriage)|remains?\s+(?:in\s+(?:his|her|your|my)\s+arms|seated\s+beside|holding\s+hands)|without\s+letting\s+go|tightens?\s+(?:the|his|her)\s+(?:hug|hold|grip)|stays?\s+(?:close|nestled|beside))\b/i;
@@ -227,7 +230,7 @@ const INTERACTION_ACTION_CONCEPTS: Array<{
   {
     id: 'cuddle_lean',
     label: 'cuddling / leaning close',
-    re: /\b(?:cuddl(?:e|es|ed|ing)|snuggl(?:e|es|ed|ing)|nestl(?:e|es|ed|ing)|lean(?:s|ed|ing)?\s+(?:against|into|head\s+on)|head\s+on\s+(?:his|her|your|my)\s+shoulder)\b/i,
+    re: /\b(?:cuddl(?:e|es|ed|ing)|snuggl(?:e|es|ed|ing)|nestl(?:e|es|ed|ing)|lean(?:s|ed|ing)?\s+(?:against\s+(?:him|her|you|me|them|each\s+other|(?:his|her|your|my|their)\s+(?:shoulder|chest|arm|side|back))|into\s+(?:him|her|you|me|them|each\s+other|(?:his|her|your|my|their)\s+(?:embrace|arms|chest|shoulder|side|touch|warmth))|head\s+on)|head\s+on\s+(?:his|her|your|my)\s+shoulder)\b/i,
   },
   {
     id: 'dance',
@@ -1208,6 +1211,535 @@ export function validateInteractionParticipants(params: {
   };
 }
 
+const GENERIC_SCENE_LOCATION_KEYS = new Set([
+  '',
+  'default',
+  'none',
+  'unknown',
+  'runtime scene',
+  'current story scene',
+]);
+
+const BROAD_OUTDOOR_LOCATION_RE =
+  /\b(?:grounds|hogwarts grounds|outdoors|outside|exterior|castle grounds|estate|path)\b/i;
+
+const DEPARTED_LOCATION_PHRASE_RE =
+  /\b(?:after\s+(?:she|he|you|i|they|[A-Z][a-z]+)\s+(?:leav(?:e|es|ing)|left|exit(?:s|ed|ing)?|walk(?:s|ed|ing)?\s+out\s+of|step(?:s|ped|ping)?\s+out\s+of|depart(?:s|ed|ing)?)|(?:leav(?:e|es|ing)|left|exit(?:s|ed|ing)?|walk(?:s|ed|ing)?\s+(?:out\s+of|away\s+from)|step(?:s|ped|ping)?\s+out\s+of|depart(?:s|ed|ing)?(?:\s+from)?))\s+(?:the\s+|that\s+|this\s+)?[a-z0-9'’\-]+(?:\s+[a-z0-9'’\-]+){0,3}/gi;
+
+const TYPE_B_SEATED_FURNITURE_ASSET_RE =
+  /\b(?:sit(?:s|ting)?|seated|sat|sofa|couch|settee|armchair|loveseat|bed|mattress|reclin(?:e|es|ed|ing)|lying\s+on|loung(?:e|es|ed|ing)|curled\s+up\s+on|at\s+(?:a|the)\s+(?:desk|table|booth|bench)|hearth|fireplace)\b/i;
+
+const TYPE_B_ACTIVE_TRANSIT_OR_WALL_BEAT_RE =
+  /\b(?:walk(?:s|ed|ing)?\s+(?:through|down|away|out\b)|strid(?:e|es|ing)\s+(?:through|down|away)|strode\s+(?:through|down|away)|follow(?:s|ed|ing)?\s+(?:her|him|you|me|them)|hurr(?:y|ies|ied|ying)\s+(?:down|through|away)|lean(?:s|ed|ing)?\s+against\s+(?:the\s+|a\s+)?(?:[\w]+\s+){0,2}(?:wall|stone|doorway|doorframe|pillar|column|archway|railing|corridor|passage|hallway)|stand(?:s|ing)?\s+(?:opposite|in\s+(?:a|the)\s+(?:[\w]+\s+){0,2}(?:passage|passageway|corridor|hallway|doorway))|stood\s+(?:opposite|in\s+(?:a|the)\s+(?:[\w]+\s+){0,2}(?:passage|passageway|corridor|hallway|doorway))|stop(?:s|ped)?\s+in\s+(?:a|the)\s+(?:[\w]+\s+){0,2}(?:passage|passageway|corridor|hallway))\b/i;
+
+const TYPE_B_BEAT_CONFIRMS_SEATED_FURNITURE_RE =
+  /\b(?:sit(?:s|ting)?|sat|seated|sink(?:s|ing)?\s+into|sank\s+into|sofa|couch|settee|armchair|loveseat|bench|bed|hearth|fireplace)\b/i;
+
+const TYPE_B_TRANSIT_CORRIDOR_PROSE_RE =
+  /\b(?:(?:through|down|along|in)\s+(?:a|the)\s+(?:[\w]+\s+){0,2}(?:passage|passageway|corridor|hallway|stairwell|staircase)|against\s+(?:the\s+|a\s+)?(?:[\w]+\s+){0,2}(?:stone\s+wall|corridor\s+wall|passage\s+wall|hallway\s+wall))\b/i;
+
+const TYPE_B_ROOM_INTERIOR_ASSET_RE =
+  /\b(?:common\s+room|sofa|couch|settee|armchair|fireplace|hearth|bedroom|dormitory|dorm|library|great\s+hall|classroom|dining\s+hall|office|parlor|parlour|study\s+room)\b/i;
+
+const TYPE_B_LYING_OR_SLEEP_ASSET_RE =
+  /\b(?:lying\s+(?:down|together|on\s+(?:a|the)\s+(?:bed|grass|sofa|couch))|asleep|sleeping|in\s+bed|stargaz(?:e|es|ed|ing))\b/i;
+
+const TYPE_B_BEAT_LYING_OR_SLEEP_RE =
+  /\b(?:ly(?:e|es|ing)|lay\s+(?:down|back|together)|laid|asleep|sleep(?:s|ing)?|bed|grass|stargaz(?:e|es|ed|ing)|stars)\b/i;
+
+const TYPE_B_DANCE_ASSET_RE = /\b(?:danc(?:e|es|ed|ing)|waltz(?:es|ed|ing)?)\b/i;
+
+const TYPE_B_OUTDOOR_WATER_ASSET_RE =
+  /\b(?:black\s+lake|lakeside|shore|shoreline|waterfront|beach|by\s+the\s+lake|beside\s+the\s+lake)\b/i;
+
+const TYPE_B_INDOOR_ARCHITECTURAL_BEAT_RE =
+  /\b(?:stone\s+wall|stone\s+passage|passageway|corridor|hallway|common\s+room|classroom|dormitory|library|great\s+hall|indoor|inside\s+the\s+(?:room|hall|castle|dungeon))\b/i;
+
+/**
+ * Removes departed-location clauses (e.g., "after she leaves the common room", "walks out of the library")
+ * so mentioning a room that was just exited never counts as currently being inside that room.
+ */
+export function stripDepartedLocationPhrases(text: string): string {
+  if (!text) return '';
+  return text.replace(DEPARTED_LOCATION_PHRASE_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function getLocationGroupIndicesInText(text: string): number[] {
+  const norm = normalizeComparisonKey(text || '');
+  if (!norm) return [];
+  const found: number[] = [];
+  for (let idx = 0; idx < LOCATION_SYNONYM_GROUPS.length; idx++) {
+    const group = LOCATION_SYNONYM_GROUPS[idx];
+    const matched = group.some((term) => {
+      if (term.length < 4) return false;
+      return new RegExp(`\\b${escapeRegex(term)}\\b`, 'i').test(norm);
+    });
+    if (matched) found.push(idx);
+  }
+  return found;
+}
+
+function buildAuthoritativeLocationCandidates(params: {
+  currentLocationName?: string;
+  currentBackgroundId?: string;
+  currentSceneName?: string;
+  currentLocationDescription?: string;
+}): string[] {
+  const primary = [
+    params.currentLocationName,
+    params.currentBackgroundId,
+    params.currentLocationDescription,
+  ]
+    .map((s) => normalizeComparisonKey(s || ''))
+    .filter((s) => s.length >= 2 && !GENERIC_SCENE_LOCATION_KEYS.has(s));
+
+  // Only fall back to currentSceneName when explicit resolved location & background are absent/generic,
+  // preventing a stale pre-transition SceneConfig name (e.g. "Slytherin Common Room") from polluting a new location ("Passage").
+  if (primary.length > 0) {
+    return Array.from(new Set(primary));
+  }
+
+  const fallbackSceneName = normalizeComparisonKey(params.currentSceneName || '');
+  if (fallbackSceneName.length >= 2 && !GENERIC_SCENE_LOCATION_KEYS.has(fallbackSceneName)) {
+    return [fallbackSceneName];
+  }
+  return [];
+}
+
+/**
+ * Returns true if two authoritative location snapshots refer to genuinely distinct physical locations.
+ */
+export function hasAuthoritativeLocationChangedBetween(params: {
+  previousBackgroundId?: string | null;
+  previousLocationName?: string | null;
+  currentBackgroundId?: string | null;
+  currentLocationName?: string | null;
+}): boolean {
+  const prevBg = normalizeComparisonKey(params.previousBackgroundId || '');
+  const prevLoc = normalizeComparisonKey(params.previousLocationName || '');
+  const currBg = normalizeComparisonKey(params.currentBackgroundId || '');
+  const currLoc = normalizeComparisonKey(params.currentLocationName || '');
+
+  const hasPrevBg = prevBg.length >= 2 && !GENERIC_SCENE_LOCATION_KEYS.has(prevBg);
+  const hasPrevLoc = prevLoc.length >= 2 && !GENERIC_SCENE_LOCATION_KEYS.has(prevLoc);
+  const hasCurrBg = currBg.length >= 2 && !GENERIC_SCENE_LOCATION_KEYS.has(currBg);
+  const hasCurrLoc = currLoc.length >= 2 && !GENERIC_SCENE_LOCATION_KEYS.has(currLoc);
+
+  const bgChanged = Boolean(
+    hasPrevBg && hasCurrBg && prevBg !== currBg && !prevBg.includes(currBg) && !currBg.includes(prevBg)
+  );
+  const locChanged = Boolean(
+    hasPrevLoc &&
+      hasCurrLoc &&
+      prevLoc !== currLoc &&
+      !prevLoc.includes(currLoc) &&
+      !currLoc.includes(prevLoc)
+  );
+
+  // Check if they map to the exact same location synonym group (e.g. "Black Lake" vs "Black Lake Shore")
+  const prevGroups = getLocationGroupIndicesInText([prevLoc, prevBg].filter(Boolean).join(' '));
+  const currGroups = getLocationGroupIndicesInText([currLoc, currBg].filter(Boolean).join(' '));
+  const sameLocationGroup =
+    prevGroups.length > 0 && currGroups.length > 0 && prevGroups.some((g) => currGroups.includes(g));
+
+  if (prevGroups.length > 0 && currGroups.length > 0 && !sameLocationGroup) {
+    return true;
+  }
+  if (bgChanged && locChanged && !sameLocationGroup) {
+    return true;
+  }
+  if (bgChanged && (!hasPrevLoc || !hasCurrLoc) && !sameLocationGroup) {
+    return true;
+  }
+  if (locChanged && (!hasPrevBg || !hasCurrBg) && !sameLocationGroup) {
+    return true;
+  }
+  return false;
+}
+
+export interface AssetLocationCompatibilityResult {
+  compatible: boolean;
+  locationMatchOk?: boolean;
+  viaSynonym?: boolean;
+  viaContext?: boolean;
+  matchedLabel?: string;
+  reason?: string;
+}
+
+/**
+ * Evaluates physical location compatibility between an interaction asset (especially Type B `full_scene`)
+ * and the authoritative current location state.
+ *
+ * Guarantees:
+ * - Authoritative location state governs current physical location; stale `recentContextText`,
+ *   departed-room prose ("after she leaves the common room"), or stale `currentScene.name`
+ *   cannot override a distinct authoritative physical location (e.g. Passage vs Slytherin Common Room).
+ * - Checks BOTH explicit `interaction.location` AND implicit physical settings stated in a Type B asset's
+ *   `name` / `description` / `triggerTags`.
+ */
+export function evaluateAssetLocationCompatibility(params: {
+  interaction: InteractionAsset;
+  currentLocationName?: string;
+  currentBackgroundId?: string;
+  currentSceneName?: string;
+  currentLocationDescription?: string;
+  activeText?: string;
+  dialogue?: string;
+  aiDirectionText?: string;
+  recentContextText?: string;
+}): AssetLocationCompatibilityResult {
+  const {
+    interaction,
+    currentLocationName = '',
+    currentBackgroundId = '',
+    currentSceneName = '',
+    currentLocationDescription = '',
+    activeText = '',
+    dialogue = '',
+    aiDirectionText = '',
+  } = params;
+
+  const isFullScene = interaction.type === 'full_scene';
+  const explicitAssetLocation = (interaction.location || '').trim();
+  const authoritativeCandidates = buildAuthoritativeLocationCandidates({
+    currentLocationName,
+    currentBackgroundId,
+    currentSceneName,
+    currentLocationDescription,
+  });
+  const authJoined = authoritativeCandidates.join(' ');
+  const isBroadOrUnspecifiedScene =
+    authoritativeCandidates.length === 0 || BROAD_OUTDOOR_LOCATION_RE.test(authJoined);
+
+  const nonDepartedActiveText = stripDepartedLocationPhrases(activeText);
+  const normalizedNonDepartedActive = normalizeComparisonKey(nonDepartedActiveText);
+  const normalizedDialogue = normalizeComparisonKey(dialogue);
+  const normAiDirection = normalizeComparisonKey(aiDirectionText);
+
+  const authGroups = getLocationGroupIndicesInText(authJoined);
+  const proseGroups = getLocationGroupIndicesInText(normalizedNonDepartedActive);
+  const currentLocLabel =
+    currentLocationName || currentBackgroundId || currentSceneName || '(unspecified)';
+
+  const matchPhraseAgainstTarget = (
+    rawLocPhrase: string,
+    target: string
+  ): { exact: boolean; synonym: boolean } => {
+    if (!target) return { exact: false, synonym: false };
+    const normAssetLoc = normalizeComparisonKey(rawLocPhrase);
+    const assetLocTokens = extractDescriptiveTokens(rawLocPhrase);
+    const synonymTerms = getLocationSynonymTerms(rawLocPhrase);
+
+    const exact =
+      (normAssetLoc.length >= 3 && target.includes(normAssetLoc)) ||
+      (assetLocTokens.length > 0 &&
+        assetLocTokens.every((t) => {
+          const st = stemToken(t);
+          return target.includes(t) || (st.length >= 3 && target.includes(st));
+        }));
+    if (exact) return { exact: true, synonym: false };
+
+    const synonym = synonymTerms.some(
+      (term) =>
+        term.length >= 4 &&
+        new RegExp(`\\b${escapeRegex(term)}\\b`, 'i').test(target)
+    );
+    return { exact: false, synonym };
+  };
+
+  // 1. Explicit `interaction.location` set on the asset
+  if (explicitAssetLocation) {
+    const assetExplicitGroups = getLocationGroupIndicesInText(explicitAssetLocation);
+
+    // 1a. Check strictly against authoritative location candidates first
+    for (const candidate of authoritativeCandidates) {
+      const m = matchPhraseAgainstTarget(explicitAssetLocation, candidate);
+      if (m.exact || m.synonym) {
+        return {
+          compatible: true,
+          locationMatchOk: true,
+          viaSynonym: m.synonym,
+          viaContext: false,
+          matchedLabel: explicitAssetLocation,
+        };
+      }
+    }
+
+    // If authoritative location is a specific physical place (NOT unspecified / broad outdoor grounds)
+    // and does NOT match the asset's explicit location, REJECT immediately.
+    // Neither departed-room prose, dialogue mentions, nor stale recent context may override it!
+    if (!isBroadOrUnspecifiedScene) {
+      return {
+        compatible: false,
+        locationMatchOk: false,
+        reason: `Location mismatch: asset "${interaction.name}" requires "${explicitAssetLocation}", which does not match authoritative location "${currentLocLabel}".`,
+      };
+    }
+
+    // 1b. Authoritative location is unspecified or a broad outdoor parent (e.g. "Hogwarts Grounds"):
+    // Check non-departed current prose first, rejecting if prose explicitly places them in a different setting group.
+    if (
+      assetExplicitGroups.length > 0 &&
+      proseGroups.length > 0 &&
+      !proseGroups.some((g) => assetExplicitGroups.includes(g))
+    ) {
+      return {
+        compatible: false,
+        locationMatchOk: false,
+        reason: `Location mismatch: current narrative setting conflicts with asset location "${explicitAssetLocation}".`,
+      };
+    }
+
+    const proseMatch = matchPhraseAgainstTarget(explicitAssetLocation, normalizedNonDepartedActive);
+    if (proseMatch.exact || proseMatch.synonym) {
+      return {
+        compatible: true,
+        locationMatchOk: true,
+        viaSynonym: proseMatch.synonym,
+        viaContext: false,
+        matchedLabel: explicitAssetLocation,
+      };
+    }
+
+    // Broad outdoor scene + AI Direction explicitly names this sub-location AND non-departed prose supports it
+    if (normAiDirection) {
+      const dirMatch = matchPhraseAgainstTarget(explicitAssetLocation, normAiDirection);
+      const proseSupports =
+        SCENE_TOGETHERNESS_CUE_RE.test(nonDepartedActiveText) ||
+        matchPhraseAgainstTarget(explicitAssetLocation, normalizedDialogue).synonym;
+      if ((dirMatch.exact || dirMatch.synonym) && proseSupports) {
+        return {
+          compatible: true,
+          locationMatchOk: true,
+          viaSynonym: true,
+          viaContext: true,
+          matchedLabel: explicitAssetLocation,
+        };
+      }
+    }
+
+    if (authoritativeCandidates.length > 0) {
+      return {
+        compatible: false,
+        locationMatchOk: false,
+        reason: `Location mismatch: asset "${interaction.name}" requires "${explicitAssetLocation}" (current scene: "${currentLocLabel}").`,
+      };
+    }
+
+    return { compatible: true, locationMatchOk: undefined };
+  }
+
+  // 2. No explicit `interaction.location`: check implicit physical setting in asset name / description / triggerTags
+  const assetCombinedText = [
+    interaction.name,
+    interaction.description,
+    ...(interaction.triggerTags || []),
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const inferredAssetGroups = getLocationGroupIndicesInText(assetCombinedText);
+
+  if (inferredAssetGroups.length > 0) {
+    const authMatchesAssetGroup = inferredAssetGroups.some((g) => authGroups.includes(g));
+    const proseMatchesAssetGroup = inferredAssetGroups.some((g) => proseGroups.includes(g));
+    const proseHasConflictingGroup =
+      proseGroups.length > 0 && !proseMatchesAssetGroup;
+    const authHasConflictingGroup =
+      authGroups.length > 0 && !authMatchesAssetGroup;
+
+    if (authMatchesAssetGroup && !proseHasConflictingGroup) {
+      return {
+        compatible: true,
+        locationMatchOk: true,
+        viaSynonym: true,
+        matchedLabel: LOCATION_SYNONYM_GROUPS[inferredAssetGroups[0]][0],
+      };
+    }
+
+    // Non-departed current prose explicitly places characters inside the asset's setting without conflicting prose setting
+    if (proseMatchesAssetGroup && !proseHasConflictingGroup) {
+      // If authoritative location explicitly names a DIFFERENT setting group AND it is a Type B asset,
+      // allow only when non-departed narration explicitly enacts the asset's exact setting (not departed-room mention).
+      // Wait: if authoritative location is explicitly "Passage" and prose is ONLY about the passage, proseMatchesAssetGroup is false.
+      return {
+        compatible: true,
+        locationMatchOk: true,
+        viaSynonym: true,
+        matchedLabel: LOCATION_SYNONYM_GROUPS[inferredAssetGroups[0]][0],
+      };
+    }
+
+    // Asset depicts a specific setting (e.g. "Slytherin Common Room"), and NEITHER authoritative location NOR
+    // non-departed current prose matches it -> reject when authoritative location or prose depicts a different place!
+    if (
+      authHasConflictingGroup ||
+      proseHasConflictingGroup ||
+      (isFullScene && !isBroadOrUnspecifiedScene && authoritativeCandidates.length > 0)
+    ) {
+      const assetSettingLabel = LOCATION_SYNONYM_GROUPS[inferredAssetGroups[0]][0];
+      return {
+        compatible: false,
+        locationMatchOk: false,
+        reason: `Location mismatch: ${isFullScene ? 'Type B full-scene ' : ''}asset "${interaction.name}" depicts "${assetSettingLabel}", which conflicts with current physical location "${currentLocLabel}".`,
+      };
+    }
+  }
+
+  return { compatible: true, locationMatchOk: undefined };
+}
+
+export interface TypeBVisualSituationCompatibilityResult {
+  compatible: boolean;
+  reason?: string;
+}
+
+/**
+ * Validates that a Type B (`full_scene`) asset's depicted visual situation, furnishing, and physical posture
+ * do not contradict what is physically happening in the current beat.
+ *
+ * Because Type B replaces the ENTIRE composed scene (background + furniture + character postures),
+ * a seated indoor sofa/hearth scene must never activate or persist during a beat depicting walking through
+ * a passage, following someone out of a room, or leaning against a stone wall.
+ */
+export function evaluateTypeBVisualSituationCompatibility(params: {
+  interaction: InteractionAsset;
+  narration?: string;
+  playerAction?: string;
+  currentLocationName?: string;
+  currentBackgroundId?: string;
+}): TypeBVisualSituationCompatibilityResult {
+  const {
+    interaction,
+    narration = '',
+    playerAction = '',
+    currentLocationName = '',
+    currentBackgroundId = '',
+  } = params;
+
+  if (interaction.type !== 'full_scene') {
+    return { compatible: true };
+  }
+
+  const assetText = [
+    interaction.name,
+    interaction.description,
+    interaction.location || '',
+    ...(interaction.triggerTags || []),
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const rawBeatProse = stripQuotedDialogue([playerAction, narration].filter(Boolean).join(' ').trim());
+  const nonDepartedBeatProse = stripDepartedLocationPhrases(rawBeatProse);
+  const locationContext = [currentLocationName, currentBackgroundId].filter(Boolean).join(' ');
+
+  if (!nonDepartedBeatProse && !locationContext) {
+    return { compatible: true };
+  }
+
+  // 1. Seated / sofa / couch / hearth / table Type B asset vs walking / following / standing-against-wall beat
+  if (
+    TYPE_B_SEATED_FURNITURE_ASSET_RE.test(assetText) &&
+    TYPE_B_ACTIVE_TRANSIT_OR_WALL_BEAT_RE.test(nonDepartedBeatProse) &&
+    !TYPE_B_BEAT_CONFIRMS_SEATED_FURNITURE_RE.test(nonDepartedBeatProse)
+  ) {
+    return {
+      compatible: false,
+      reason: `Visual situation mismatch: Type B full-scene asset "${interaction.name}" depicts a seated/furnished setting, whereas the current beat depicts moving, following, or standing/leaning against a wall.`,
+    };
+  }
+
+  // 2. Room-interior Type B asset vs explicit passage / corridor / stone-wall transit narration
+  const assetGroups = getLocationGroupIndicesInText(assetText);
+  const assetIsPassageOrCorridor = assetGroups.includes(5);
+  if (
+    !assetIsPassageOrCorridor &&
+    TYPE_B_ROOM_INTERIOR_ASSET_RE.test(assetText) &&
+    TYPE_B_TRANSIT_CORRIDOR_PROSE_RE.test(nonDepartedBeatProse)
+  ) {
+    return {
+      compatible: false,
+      reason: `Visual setting mismatch: Type B full-scene asset "${interaction.name}" depicts an interior room setting, whereas the current beat takes place in a passage/corridor.`,
+    };
+  }
+
+  // 3. Lying/sleeping/bed/stargazing Type B asset vs active transit/standing-against-wall beat
+  if (
+    TYPE_B_LYING_OR_SLEEP_ASSET_RE.test(assetText) &&
+    TYPE_B_ACTIVE_TRANSIT_OR_WALL_BEAT_RE.test(nonDepartedBeatProse) &&
+    !TYPE_B_BEAT_LYING_OR_SLEEP_RE.test(nonDepartedBeatProse)
+  ) {
+    return {
+      compatible: false,
+      reason: `Visual posture mismatch: Type B full-scene asset "${interaction.name}" depicts lying/resting, whereas the current beat depicts walking or standing.`,
+    };
+  }
+
+  // 4. Dancing/waltzing Type B asset vs transit/wall-leaning beat without dancing
+  if (
+    TYPE_B_DANCE_ASSET_RE.test(assetText) &&
+    TYPE_B_ACTIVE_TRANSIT_OR_WALL_BEAT_RE.test(nonDepartedBeatProse) &&
+    !TYPE_B_DANCE_ASSET_RE.test(nonDepartedBeatProse)
+  ) {
+    return {
+      compatible: false,
+      reason: `Visual activity mismatch: Type B full-scene asset "${interaction.name}" depicts dancing, which does not match the current beat.`,
+    };
+  }
+
+  // 5. Outdoor water/lake Type B asset vs explicit indoor architectural setting
+  if (
+    TYPE_B_OUTDOOR_WATER_ASSET_RE.test(assetText) &&
+    !TYPE_B_OUTDOOR_WATER_ASSET_RE.test(nonDepartedBeatProse) &&
+    (TYPE_B_INDOOR_ARCHITECTURAL_BEAT_RE.test(nonDepartedBeatProse) ||
+      TYPE_B_INDOOR_ARCHITECTURAL_BEAT_RE.test(locationContext))
+  ) {
+    return {
+      compatible: false,
+      reason: `Visual environment mismatch: Type B full-scene asset "${interaction.name}" depicts an outdoor lakeside setting, whereas the current scene is indoors.`,
+    };
+  }
+
+  return { compatible: true };
+}
+
+/**
+ * Runtime safety check used by StoryEngine / override resolution to verify that an automatic
+ * Type B (`full_scene`) interaction remains compatible with the authoritative current physical location.
+ */
+export function isInteractionCompatibleWithAuthoritativeLocation(params: {
+  interaction: InteractionAsset;
+  currentLocationName?: string | null;
+  currentBackgroundId?: string | null;
+  currentSceneName?: string | null;
+  currentLocationDescription?: string | null;
+  narration?: string;
+}): { compatible: boolean; reason?: string } {
+  const locCheck = evaluateAssetLocationCompatibility({
+    interaction: params.interaction,
+    currentLocationName: params.currentLocationName || '',
+    currentBackgroundId: params.currentBackgroundId || '',
+    currentSceneName: params.currentSceneName || '',
+    currentLocationDescription: params.currentLocationDescription || '',
+    activeText: params.narration || '',
+  });
+  if (!locCheck.compatible) {
+    return { compatible: false, reason: locCheck.reason };
+  }
+  if (params.interaction.type === 'full_scene' && params.narration) {
+    const visualCheck = evaluateTypeBVisualSituationCompatibility({
+      interaction: params.interaction,
+      narration: params.narration,
+      currentLocationName: params.currentLocationName || '',
+      currentBackgroundId: params.currentBackgroundId || '',
+    });
+    if (!visualCheck.compatible) {
+      return { compatible: false, reason: visualCheck.reason };
+    }
+  }
+  return { compatible: true };
+}
+
 /**
  * Validates timing, semantic action concept match, optional location alignment, and cue match for a single beat:
  * ensures the interaction is actually occurring NOW (not future/planned/mentioned/recalled/hypothetical)
@@ -1397,118 +1929,60 @@ export function validateInteractionTimingForBeat(params: {
     evidence.push(`Action concepts: ${formatDetectedActionLabels(matchedConcepts)}`);
   }
 
-  // Optional explicit location metadata & setting alignment check (with natural synonym awareness!)
-  let locationMatchOk: boolean | undefined = undefined;
-  const explicitAssetLocation = (interaction.location || '').trim();
-  const sceneLocationCandidates = [
+  // Authoritative physical location & setting compatibility check
+  const locationCompat = evaluateAssetLocationCompatibility({
+    interaction,
     currentLocationName,
     currentBackgroundId,
     currentSceneName,
     currentLocationDescription,
-  ]
-    .map((s) => normalizeComparisonKey(s || ''))
-    .filter(
-      (s) =>
-        s.length >= 2 &&
-        s !== 'default' &&
-        s !== 'none' &&
-        s !== 'runtime scene' &&
-        s !== 'current story scene'
+    activeText,
+    dialogue,
+    aiDirectionText,
+    recentContextText,
+  });
+
+  let locationMatchOk: boolean | undefined = locationCompat.locationMatchOk;
+  const explicitAssetLocation = (interaction.location || '').trim();
+
+  if (!locationCompat.compatible) {
+    return {
+      ok: false,
+      reason:
+        locationCompat.reason ||
+        `Location mismatch: asset "${interaction.name}" is incompatible with current scene location.`,
+      activeSentences,
+      score,
+      matchedTriggers,
+      hasEnactmentCue: false,
+      detectedConcepts,
+      matchedConcepts,
+      evidence,
+      locationMatchOk: false,
+    };
+  }
+
+  if (locationCompat.locationMatchOk) {
+    score += 3;
+    const label = locationCompat.matchedLabel || explicitAssetLocation || 'setting';
+    evidence.push(
+      locationCompat.viaContext
+        ? `Location aligned via context & scene: "${label}"`
+        : locationCompat.viaSynonym
+        ? `Location aligned via setting cues: "${label}"`
+        : `Location match: "${label}"`
     );
-  const normalizedActiveLocationText = normalizeComparisonKey(activeText);
-  const normalizedDialogueText = normalizeComparisonKey(dialogue);
-
-  const checkLocationAlignment = (rawLocPhrase: string): { matched: boolean; viaSynonym: boolean; viaContext: boolean } => {
-    const normAssetLoc = normalizeComparisonKey(rawLocPhrase);
-    const assetLocTokens = extractDescriptiveTokens(rawLocPhrase);
-    const synonymTerms = getLocationSynonymTerms(rawLocPhrase);
-
-    const exactOrAllTokens = (target: string): boolean => {
-      if (!target) return false;
-      if (normAssetLoc.length >= 3 && target.includes(normAssetLoc)) return true;
-      if (
-        assetLocTokens.length > 0 &&
-        assetLocTokens.every((t) => {
-          const st = stemToken(t);
-          return target.includes(t) || (st.length >= 3 && target.includes(st));
-        })
-      ) {
-        return true;
-      }
-      return false;
-    };
-
-    const synonymMatches = (target: string): boolean => {
-      if (!target) return false;
-      return synonymTerms.some(
-        (term) =>
-          term.length >= 4 &&
-          new RegExp(`\\b${escapeRegex(term)}\\b`, 'i').test(target)
-      );
-    };
-
-    const directTargets = [...sceneLocationCandidates, normalizedActiveLocationText].filter(Boolean);
-    if (directTargets.some((t) => exactOrAllTokens(t))) {
-      return { matched: true, viaSynonym: false, viaContext: false };
-    }
-    if (directTargets.some((t) => synonymMatches(t))) {
-      return { matched: true, viaSynonym: true, viaContext: false };
-    }
-
-    // Check holistic AI Direction / recent context when current scene is empty or compatible outdoor/broad area
-    const sceneJoined = sceneLocationCandidates.join(' ');
-    const isBroadOrUnspecifiedScene =
-      sceneLocationCandidates.length === 0 ||
-      /\b(?:grounds|hogwarts grounds|outdoors|outside|exterior|castle grounds|estate|path)\b/i.test(sceneJoined);
-    const contextTargets = [normAiDirection, normRecentContext].filter(Boolean);
-    const proseSupportsSetting =
-      synonymMatches(normalizedActiveLocationText) ||
-      synonymMatches(normalizedDialogueText) ||
-      SCENE_TOGETHERNESS_CUE_RE.test(activeText);
-
-    if (
-      contextTargets.some((t) => exactOrAllTokens(t) || synonymMatches(t)) &&
-      (isBroadOrUnspecifiedScene || proseSupportsSetting)
-    ) {
-      return { matched: true, viaSynonym: true, viaContext: true };
-    }
-
-    return { matched: false, viaSynonym: false, viaContext: false };
-  };
-
-  if (explicitAssetLocation) {
-    const locCheck = checkLocationAlignment(explicitAssetLocation);
-    if (locCheck.matched) {
-      locationMatchOk = true;
-      score += 3;
-      evidence.push(
-        locCheck.viaContext
-          ? `Location aligned via context & scene: "${explicitAssetLocation}"`
-          : locCheck.viaSynonym
-          ? `Location aligned via setting cues: "${explicitAssetLocation}"`
-          : `Location match: "${explicitAssetLocation}"`
-      );
-    } else if (sceneLocationCandidates.length > 0) {
-      // Scene explicitly reports a distinct physical location that does NOT match asset.location
-      locationMatchOk = false;
-      return {
-        ok: false,
-        reason: `Location mismatch: asset requires "${explicitAssetLocation}" (current scene: "${currentLocationName || currentSceneName || currentBackgroundId}").`,
-        activeSentences,
-        score,
-        matchedTriggers,
-        hasEnactmentCue: false,
-        detectedConcepts,
-        matchedConcepts,
-        evidence,
-        locationMatchOk: false,
-      };
-    }
-  } else {
-    // Infer setting alignment when asset name/description mentions a setting (e.g. "at the Black Lake")
+  } else if (!explicitAssetLocation) {
+    // Non-blocking context token overlap bonus when asset has no explicit location
+    const authoritativeCandidates = buildAuthoritativeLocationCandidates({
+      currentLocationName,
+      currentBackgroundId,
+      currentSceneName,
+      currentLocationDescription,
+    });
     const sceneAndContextJoined = [
-      ...sceneLocationCandidates,
-      normalizedActiveLocationText,
+      ...authoritativeCandidates,
+      normalizeComparisonKey(stripDepartedLocationPhrases(activeText)),
       normAiDirection,
     ]
       .filter(Boolean)
@@ -1521,27 +1995,34 @@ export function validateInteractionTimingForBeat(params: {
         score += 2;
         evidence.push(`Scene context overlap: ${settingOverlap.slice(0, 3).join(', ')}`);
       }
-      // Also check location synonym groups mentioned in the asset description/name
-      for (const group of LOCATION_SYNONYM_GROUPS) {
-        const assetMentionsGroup = group.some((term) =>
-          normalizeComparisonKey(assetCombinedText).includes(term)
-        );
-        if (assetMentionsGroup) {
-          const proseOrSceneMatchesGroup = group.some(
-            (term) =>
-              term.length >= 4 &&
-              new RegExp(`\\b${escapeRegex(term)}\\b`, 'i').test(
-                [...sceneLocationCandidates, normalizedActiveLocationText].join(' ')
-              )
-          );
-          if (proseOrSceneMatchesGroup) {
-            locationMatchOk = true;
-            score += 3;
-            evidence.push(`Setting match: ${group[0]}`);
-            break;
-          }
-        }
-      }
+    }
+  }
+
+  // Type B (full_scene) visual situation, furnishing & posture compatibility guard:
+  // rejects full-scene assets whose visual depiction contradicts what is physically happening now.
+  if (interaction.type === 'full_scene') {
+    const visualCompat = evaluateTypeBVisualSituationCompatibility({
+      interaction,
+      narration: activeText,
+      playerAction: '',
+      currentLocationName,
+      currentBackgroundId,
+    });
+    if (!visualCompat.compatible) {
+      return {
+        ok: false,
+        reason:
+          visualCompat.reason ||
+          `Visual situation mismatch: Type B full-scene asset "${interaction.name}" does not match what is physically happening in this beat.`,
+        activeSentences,
+        score,
+        matchedTriggers,
+        hasEnactmentCue: false,
+        detectedConcepts,
+        matchedConcepts,
+        evidence,
+        locationMatchOk,
+      };
     }
   }
 
@@ -1620,7 +2101,8 @@ export function validateInteractionTimingForBeat(params: {
 
   // AI-first semantic acceptance: when the AI explicitly selected this asset with non-low confidence,
   // trust its holistic scene understanding as long as the beat is NOT purely future/recall,
-  // NOT a bare arrival without any shared interaction for an action-specific asset, and NOT location-contradicted.
+  // NOT a bare arrival without any shared interaction for an action-specific asset, and NOT location/visual-contradicted.
+  // For Type B (`full_scene`), require genuine scene/setting/activity alignment rather than bare dialogue alone.
   const isBareArrivalWithoutAction =
     !hasDeterministicEnactmentCue &&
     !dialogue?.trim() &&
@@ -1629,6 +2111,19 @@ export function validateInteractionTimingForBeat(params: {
       activeText
     );
 
+  const hasPositiveSceneEvidenceForAi =
+    interaction.type === 'full_scene'
+      ? locationMatchOk === true ||
+        hasSceneTogethernessCue ||
+        matchedConcepts.length > 0 ||
+        tokenHits >= 1
+      : hasSceneTogethernessCue ||
+        locationMatchOk === true ||
+        contextHits > 0 ||
+        tokenHits > 0 ||
+        Boolean(aiSceneInterpretation.trim()) ||
+        Boolean(dialogue && dialogue.trim().length > 0);
+
   const hasAiSemanticSupport = Boolean(
     isAiProposal &&
       aiConfidence !== 'low' &&
@@ -1636,12 +2131,7 @@ export function validateInteractionTimingForBeat(params: {
       rejectedFutureOrRecallClauses.length === 0 &&
       !(aiReason && isClauseDeferredOrFuture(aiReason)) &&
       (activeSentences.length > 0 || Boolean(dialogue && dialogue.trim() && !dialogueClausesDeferredOrFuture)) &&
-      (hasSceneTogethernessCue ||
-        locationMatchOk === true ||
-        contextHits > 0 ||
-        tokenHits > 0 ||
-        Boolean(aiSceneInterpretation.trim()) ||
-        Boolean(dialogue && dialogue.trim().length > 0))
+      hasPositiveSceneEvidenceForAi
   );
 
   if (hasAiSemanticSupport && !hasDeterministicEnactmentCue) {
@@ -1748,179 +2238,6 @@ export function serializeInteractionsForPrompt(params: {
         isCurrentlyActive: activeInteraction?.interactionId === inter.id,
       };
     });
-}
-
-export function buildInteractionPromptSection(params: {
-  registeredInteractions: SerializedPromptInteraction[];
-  activeInteraction?: ActiveInteractionState | null;
-}): { rulesSection: string; contextSection: string; schemaField: string } {
-  const { registeredInteractions, activeInteraction } = params;
-  if (!registeredInteractions || registeredInteractions.length === 0) {
-    return { rulesSection: '', contextSection: '', schemaField: '' };
-  }
-
-  const formattedList = registeredInteractions
-    .map((inter) => {
-      const typeLabel =
-        inter.type === 'full_scene'
-          ? 'Type B (full_scene: replaces ENTIRE scene composition & background)'
-          : 'Type A (character_sprite: keeps background, replaces ONLY participating character sprites)';
-      const participantStr = inter.participants
-        .map((p) => `${p.name} [id=${p.id}${p.isProtagonist ? ', protagonist' : ''}]`)
-        .join(' + ');
-      const locationPart = inter.location ? ` | Location: "${inter.location}"` : '';
-      const tagsPart =
-        (inter.triggerTags?.length ?? 0) > 0 ? ` | Triggers: [${(inter.triggerTags || []).join(', ')}]` : '';
-      const activePart = inter.isCurrentlyActive ? ' | CURRENTLY_ACTIVE' : '';
-      return `- ID: "${inter.id}" | Name: "${inter.name}" | ${typeLabel} | Exact Participants (${inter.participants.length}): ${participantStr} | Depiction: ${inter.description || inter.name}${locationPart}${tagsPart}${activePart}`;
-    })
-    .join('\n');
-
-  const activeBanner = activeInteraction
-    ? `\nACTIVE INTERACTION RIGHT NOW: "${activeInteraction.interactionName}" (id="${activeInteraction.interactionId}", type="${activeInteraction.interactionType}"). Keep "action": "continue" ONLY while the exact same participants remain engaged in this interaction; set "action": "end" as soon as they stop, separate, stand up, leave, or a new participant joins and changes the interaction group.`
-    : '\nACTIVE INTERACTION RIGHT NOW: none.';
-
-  const contextSection = `REGISTERED INTERACTION ASSETS:\n${formattedList}${activeBanner}`;
-
-  const rulesSection = `INTERACTION SCENE UNDERSTANDING & LIFECYCLE RULES:
-- Understand the current scene HOLISTICALLY by weighing together: current narrative & dialogue, recent beats, active AI Direction (including persistent instructions), current location/setting, who is ACTUALLY participating in this scene right now, and the Registered Interaction Assets above.
-- Do NOT wait for exact trigger-keyword phrasing: if the scene genuinely depicts the characters together in the setting or activity of a Registered Interaction Asset (e.g., AI Direction asks for "Me and Draco at the Black Lake" and the prose shows you and Draco walking, standing, or talking beside the water/shore), select that asset with "action": "start".
-- DISTINGUISH PARTICIPANT ROLES CAREFULLY (CRITICAL):
-  * "activeParticipantIds": ONLY characters physically present AND actively participating in THIS interaction right now (use exact stable character IDs from the directory/assets).
-  * "mentionedOnlyCharacterIds": characters who are ONLY spoken about, recalled, or referenced in dialogue/narration (e.g., discussing an earlier conversation with Blaise while only you and Draco are actually present). NEVER select an interaction asset for a mentioned-only or absent character!
-  * "observerCharacterIds": characters physically in the background who are NOT participating in this interaction (e.g., reading quietly across the room). Passive observers do NOT block a matching interaction.
-- EXACT PARTICIPANT MATCH RULE: The set of active participants must equal the chosen asset's Exact Participants set. Never activate a 2-person asset if a 3rd/4th character actively participates; partial matches are insufficient.
-- TIMING RULE (NO EARLY ACTIVATION): Use "action": "start" ONLY in the exact beat/segment where the interaction is ACTUALLY happening NOW — never when characters only plan, anticipate, invite, recall, or head toward it for later. If it begins on a later segment in "segments", set "startSegmentIndex" to that 0-based segment index.
-- CONTINUE ("action": "continue"): When an interaction is ALREADY active and the exact same participants remain engaged across consecutive beats.
-- END ("action": "end"): As soon as participants separate, stop interacting, stand up, leave the location, or another character actively joins/changes the participant set.
-- CONFIDENCE: Set "confidence" to "high" or "medium" when clearly established, or "low" (with "action": "none") if genuinely uncertain. Never invent interaction IDs.`;
-
-  const schemaField = `  "interactionUpdate": {
-    "action": "start" | "continue" | "end" | "none",
-    "interactionId": "Optional exact registered interaction ID",
-    "participantIds": ["Optional exact character IDs actively participating in this interaction"],
-    "activeParticipantIds": ["Exact stable character IDs actively participating in the scene right now"],
-    "mentionedOnlyCharacterIds": ["Exact stable character IDs ONLY mentioned/recalled/discussed but not participating"],
-    "observerCharacterIds": ["Exact stable character IDs passively present in background without participating"],
-    "sceneInterpretation": "One concise sentence describing what is physically happening in the current scene",
-    "locationAssessment": "Current physical location/setting understood from narrative and context",
-    "confidence": "high" | "medium" | "low",
-    "startSegmentIndex": 0,
-    "reason": "Brief factual justification for choosing or rejecting an interaction asset"
-  },`;
-
-  return { rulesSection, contextSection, schemaField };
-}
-
-export interface BuildInteractionRedetectPromptParams {
-  registeredInteractions: SerializedPromptInteraction[];
-  characters: Array<{ id: string; name: string; isProtagonist?: boolean; aliases?: string[] }>;
-  currentLocationName?: string;
-  currentBackgroundId?: string;
-  currentNarration?: string;
-  currentDialogue?: string;
-  currentSpeaker?: string;
-  playerAction?: string;
-  stagedCharacterNames?: string[];
-  recentBeats?: Array<{ speaker?: string; narration?: string; dialogue?: string; locationName?: string }>;
-  aiDirectionText?: string;
-  activeInteraction?: ActiveInteractionState | null;
-}
-
-/**
- * Builds a dedicated, side-effect-free scene-understanding prompt for "Detect again".
- * Used by both Gemini and DeepSeek on POST /api/story/detect-interaction without advancing the story.
- */
-export function buildInteractionRedetectPrompt(params: BuildInteractionRedetectPromptParams): {
-  systemInstruction: string;
-  userPrompt: string;
-} {
-  const {
-    registeredInteractions,
-    characters,
-    currentLocationName,
-    currentBackgroundId,
-    currentNarration,
-    currentDialogue,
-    currentSpeaker,
-    playerAction,
-    stagedCharacterNames = [],
-    recentBeats = [],
-    aiDirectionText = '',
-    activeInteraction,
-  } = params;
-
-  const { contextSection } = buildInteractionPromptSection({
-    registeredInteractions,
-    activeInteraction,
-  });
-
-  const charDir = characters
-    .map((c) => {
-      const aliasPart = c.aliases && c.aliases.length > 0 ? ` (aliases: ${c.aliases.join(', ')})` : '';
-      return `- ${c.name} [id=${c.id}${c.isProtagonist ? ', protagonist' : ''}]${aliasPart}`;
-    })
-    .join('\n');
-
-  const recentText =
-    recentBeats.length > 0
-      ? recentBeats
-          .map((b, idx) => {
-            const parts = [
-              b.locationName ? `[${b.locationName}]` : '',
-              b.narration ? b.narration : '',
-              b.dialogue ? `${b.speaker ? `${b.speaker}: ` : ''}"${b.dialogue}"` : '',
-            ].filter(Boolean);
-            return `${idx + 1}. ${parts.join(' ')}`;
-          })
-          .join('\n')
-      : '(none)';
-
-  const systemInstruction = `You are NovelCraft's Scene Understanding & Interaction Asset Evaluator.
-Your ONLY task is to analyze the CURRENT story scene and decide whether one of the Registered Interaction Assets accurately matches what is physically happening RIGHT NOW.
-Do NOT write story prose or advance the plot. Return ONLY valid JSON matching the exact schema below.
-
-CRITICAL RULES:
-1. Evaluate the scene holistically using: current beat prose/dialogue, recent beats, active AI Direction (including persistent instructions), current location, physically staged characters, and the Registered Interaction Asset catalog.
-2. Recognize natural wording and paraphrases (for example, "Me and Draco at the Black Lake" in AI Direction + narrative showing them walking/standing/talking beside the water or shore matches a Draco + Protagonist Black Lake asset even without repeating the exact words "Black Lake").
-3. Distinguish ACTIVE PARTICIPANTS vs MENTIONED-ONLY CHARACTERS vs PASSIVE OBSERVERS:
-   - A character who is ONLY talked about, remembered, or referenced (e.g., discussing an earlier conversation with Blaise while only Protagonist and Draco are actually present) MUST be placed in "mentionedOnlyCharacterIds" and MUST NEVER cause their interaction asset to be selected.
-   - Passive background witnesses MUST be placed in "observerCharacterIds" and do NOT block an interaction among the active participants.
-4. Only select an asset with "action": "start" (or "continue" if already active) when the interaction is genuinely occurring NOW (not planned for later, hypothetical, or purely recalled) and the active participants match the asset's exact participant set.
-5. If no registered asset accurately fits or you are genuinely unsure, return "action": "none" with "confidence": "low" or "medium" and explain why.
-
-REQUIRED JSON OUTPUT SCHEMA:
-{
-  "action": "start" | "continue" | "end" | "none",
-  "interactionId": "exact registered interaction ID or empty string",
-  "participantIds": ["exact stable character IDs actively participating right now"],
-  "activeParticipantIds": ["exact stable character IDs actively participating right now"],
-  "mentionedOnlyCharacterIds": ["exact stable character IDs only mentioned/recalled/discussed"],
-  "observerCharacterIds": ["exact stable character IDs passively observing in background"],
-  "sceneInterpretation": "Concise 1-sentence summary of who is physically here and what is happening now",
-  "locationAssessment": "Current physical location/setting",
-  "confidence": "high" | "medium" | "low",
-  "reason": "Clear factual explanation for the selection or why no asset matches"
-}`;
-
-  const userPrompt = `CURRENT SCENE CONTEXT:
-- Location: ${currentLocationName || '(unspecified)'}${currentBackgroundId ? ` [backgroundId=${currentBackgroundId}]` : ''}
-- Physically staged characters on screen: ${stagedCharacterNames.length > 0 ? stagedCharacterNames.join(', ') : '(unspecified)'}
-- Active AI Direction (persistent + turn): ${aiDirectionText.trim() || '(none)'}
-- Recent preceding beats:
-${recentText}
-- Current player action: ${playerAction?.trim() || '(none)'}
-- Current narration: ${currentNarration?.trim() || '(none)'}
-- Current dialogue: ${currentDialogue?.trim() ? `${currentSpeaker ? `${currentSpeaker}: ` : ''}"${currentDialogue.trim()}"` : '(none)'}
-
-CHARACTER DIRECTORY:
-${charDir || '(none)'}
-
-${contextSection}
-
-Evaluate the current scene and return ONLY the JSON object.`;
-
-  return { systemInstruction, userPrompt };
 }
 
 export function formatInteractionsForPrompt(params: {
@@ -2050,6 +2367,18 @@ export interface EvaluateInteractionLifecycleParams {
     speaker?: string;
     characterId?: string;
     interactionUpdate?: any;
+    backgroundId?: string;
+    locationName?: string;
+    locationDescription?: string;
+    beatSceneState?: {
+      locationId?: string;
+      locationName?: string;
+      locationDescription?: string;
+    };
+    sceneUpdate?: {
+      transition?: boolean;
+      reason?: string;
+    };
   }>;
   playerAction?: string;
   aiDirectionText?: string;
@@ -2299,6 +2628,7 @@ function evaluateSingleBeatInteraction(params: {
   const mentionedCharacterIdsList = Array.from(extractedParticipants.mentionedOnlyKeys);
 
   // 1. Evaluate END / CONTINUE conditions for an ongoing active interaction
+  let prevActiveLocationOrVisualIncompatibleReason: string | undefined;
   if (prevActive && prevActiveAsset) {
     const isFullScene = prevActiveAsset.type === 'full_scene';
     const hasEndCue =
@@ -2314,6 +2644,54 @@ function evaluateSingleBeatInteraction(params: {
       extractedParticipants,
       isContinuingBeat: true,
     });
+
+    // Authoritative physical location transition check:
+    // Leaving the location where a Type B (or location-bound) asset began MUST immediately end it,
+    // even if the same characters are still together and regardless of sceneTransitionReason!
+    const authoritativeLocationChanged =
+      !startedWithinCurrentTurn &&
+      hasAuthoritativeLocationChangedBetween({
+        previousBackgroundId: prevActive.previousSceneState?.backgroundId || previousTurn?.backgroundId,
+        previousLocationName: prevActive.previousSceneState?.locationName || previousTurn?.locationName,
+        currentBackgroundId: resolvedBackgroundId,
+        currentLocationName: resolvedLocationName,
+      });
+
+    const prevLocationCompat = evaluateAssetLocationCompatibility({
+      interaction: prevActiveAsset,
+      currentLocationName: resolvedLocationName,
+      currentBackgroundId: resolvedBackgroundId,
+      currentSceneName: currentScene?.name,
+      currentLocationDescription: resolvedLocationDescription,
+      activeText: nonRecallText,
+      dialogue,
+      aiDirectionText,
+      recentContextText,
+    });
+
+    const prevVisualCompat = isFullScene
+      ? evaluateTypeBVisualSituationCompatibility({
+          interaction: prevActiveAsset,
+          narration: nonRecallText,
+          playerAction: '',
+          currentLocationName: resolvedLocationName,
+          currentBackgroundId: resolvedBackgroundId,
+        })
+      : { compatible: true };
+
+    const locationInvalidated =
+      !prevLocationCompat.compatible || (isFullScene && authoritativeLocationChanged);
+    const visualSituationInvalidated = !prevVisualCompat.compatible;
+
+    if (locationInvalidated) {
+      prevActiveLocationOrVisualIncompatibleReason =
+        prevLocationCompat.reason ||
+        `Scene moved to a different physical location ("${resolvedLocationName || resolvedBackgroundId || 'new location'}"), ending Type B scene "${prevActive.interactionName}".`;
+    } else if (visualSituationInvalidated) {
+      prevActiveLocationOrVisualIncompatibleReason =
+        prevVisualCompat.reason ||
+        `Current beat no longer matches Type B visual scene "${prevActive.interactionName}".`;
+    }
 
     // A turn-level `physical_arrival` transition must ONLY end an interaction carried over from
     // a PREVIOUS turn — never one that began earlier in this exact same arrival turn!
@@ -2333,12 +2711,18 @@ function evaluateSingleBeatInteraction(params: {
       !continueParticipantCheck.ok && continueParticipantCheck.extraKeys.length > 0;
 
     if (
+      locationInvalidated ||
+      visualSituationInvalidated ||
       (hasEndCue && !hasContinuingPoseCue) ||
       (!continueParticipantCheck.ok && !hasExplicitNewOtherCandidate) ||
       physicalDeparture ||
       (aiRequestedEnd && !hasContinuingPoseCue)
     ) {
-      const endReason = !continueParticipantCheck.ok
+      const endReason = locationInvalidated
+        ? prevActiveLocationOrVisualIncompatibleReason!
+        : visualSituationInvalidated
+        ? prevActiveLocationOrVisualIncompatibleReason!
+        : !continueParticipantCheck.ok
         ? continueParticipantCheck.reason || 'Participant set no longer matches active interaction.'
         : physicalDeparture
         ? 'Scene transitioned to a new physical location.'
@@ -2748,7 +3132,7 @@ function evaluateSingleBeatInteraction(params: {
     };
   }
 
-  // If prevActive had an extra active participant join and NO replacement asset matched, end prevActive!
+  // If prevActive had an extra active participant join OR became location/visually incompatible and NO replacement asset matched, end prevActive!
   if (prevActive && prevActiveAsset) {
     const prevCheck = validateInteractionParticipants({
       interaction: prevActiveAsset,
@@ -2758,7 +3142,7 @@ function evaluateSingleBeatInteraction(params: {
       extractedParticipants,
       isContinuingBeat: true,
     });
-    if (!prevCheck.ok) {
+    if (!prevCheck.ok || prevActiveLocationOrVisualIncompatibleReason) {
       return {
         activeInteraction: null,
         restoredSceneSnapshot: prevActive.previousSceneState || null,
@@ -2770,7 +3154,10 @@ function evaluateSingleBeatInteraction(params: {
           participantIds: prevActive.participantIds,
           matchedAssetDescription: prevActiveAsset.description,
           source: decisionSourceOverride || 'lifecycle_end',
-          reason: prevCheck.reason || 'Participant set changed; ended previous interaction.',
+          reason:
+            prevActiveLocationOrVisualIncompatibleReason ||
+            prevCheck.reason ||
+            'Participant set changed; ended previous interaction.',
           currentBeatText,
           detectedAction: detectedActionLabel,
           detectedParticipantIds: startParticipantIdsList,
@@ -2791,7 +3178,10 @@ function evaluateSingleBeatInteraction(params: {
         acceptedProposal: {
           action: 'end',
           interactionId: prevActive.interactionId,
-          reason: prevCheck.reason || 'Participant set changed',
+          reason:
+            prevActiveLocationOrVisualIncompatibleReason ||
+            prevCheck.reason ||
+            'Participant set changed',
         },
       };
     }
@@ -3069,6 +3459,19 @@ export function evaluateTurnInteractionLifecycle(
       }
     }
 
+    // Use each segment's reconciled authoritative physical location when available
+    // so multi-segment location transitions end/update Type B assets on the exact segment where they occur.
+    const segBackgroundId =
+      seg.beatSceneState?.locationId || seg.backgroundId || resolvedBackgroundId;
+    const segLocationName =
+      seg.beatSceneState?.locationName || seg.locationName || resolvedLocationName;
+    const segLocationDescription =
+      seg.beatSceneState?.locationDescription || seg.locationDescription || resolvedLocationDescription;
+    const segSceneTransition = Boolean(
+      seg.sceneUpdate?.transition || (idx === segments.length - 1 ? sceneTransition : false)
+    );
+    const segSceneTransitionReason = seg.sceneUpdate?.reason || sceneTransitionReason;
+
     const segResult = evaluateSingleBeatInteraction({
       rawInteractionUpdate: segProposal,
       enabledInteractions,
@@ -3086,11 +3489,11 @@ export function evaluateTurnInteractionLifecycle(
       recentContextText: priorTurnContextParts.join(' '),
       decisionSourceOverride,
       startedWithinCurrentTurn,
-      sceneTransition: idx === segments.length - 1 ? sceneTransition : false,
-      sceneTransitionReason,
-      resolvedBackgroundId,
-      resolvedLocationName,
-      resolvedLocationDescription,
+      sceneTransition: segSceneTransition,
+      sceneTransitionReason: segSceneTransitionReason,
+      resolvedBackgroundId: segBackgroundId,
+      resolvedLocationName: segLocationName,
+      resolvedLocationDescription: segLocationDescription,
       resolvedLighting,
       resolvedSceneId,
       resolvedTurnCharacters,

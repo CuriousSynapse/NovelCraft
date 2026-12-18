@@ -51,6 +51,7 @@ interface InteractionSceneCorrectionControlProps {
   isMissingLocationBackground?: boolean;
   unmatchedDestinationName?: string | null;
   pendingJourneyDestinationName?: string | null;
+  pendingConfirmationDestinationName?: string | null;
   onOpenLocationModal?: () => void;
 }
 
@@ -114,6 +115,7 @@ export const InteractionSceneCorrectionControl: React.FC<InteractionSceneCorrect
   isMissingLocationBackground = false,
   unmatchedDestinationName = null,
   pendingJourneyDestinationName = null,
+  pendingConfirmationDestinationName = null,
   onOpenLocationModal,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -168,6 +170,8 @@ export const InteractionSceneCorrectionControl: React.FC<InteractionSceneCorrect
 
   const locationTooltip = unmatchedDestinationName
     ? `Location: ${displayLocationName} · Detected "${unmatchedDestinationName}" has no registered background — Click to change or assign`
+    : pendingConfirmationDestinationName
+    ? `Location: ${displayLocationName} · Confirm possible move to "${pendingConfirmationDestinationName}" — Click to review`
     : pendingJourneyDestinationName
     ? `Location: ${displayLocationName} · In transit toward ${pendingJourneyDestinationName} — Click to inspect or change`
     : isManualLocationOverride
@@ -221,6 +225,10 @@ export const InteractionSceneCorrectionControl: React.FC<InteractionSceneCorrect
             {unmatchedDestinationName ? (
               <span className="px-1 py-0.5 rounded bg-orange-500/25 text-orange-200 text-[9px] font-semibold shrink-0">
                 Unmatched
+              </span>
+            ) : pendingConfirmationDestinationName ? (
+              <span className="px-1 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[9px] font-semibold shrink-0">
+                Confirm?
               </span>
             ) : pendingJourneyDestinationName ? (
               <span className="px-1 py-0.5 rounded bg-amber-500/25 text-amber-200 text-[9px] font-semibold shrink-0">
@@ -343,10 +351,15 @@ export const InteractionSceneCorrectionControl: React.FC<InteractionSceneCorrect
                       </span>
                     )}
                   </div>
-                  {(locationVariantLabel || unmatchedDestinationName || pendingJourneyDestinationName) && (
+                  {(locationVariantLabel ||
+                    unmatchedDestinationName ||
+                    pendingConfirmationDestinationName ||
+                    pendingJourneyDestinationName) && (
                     <p className="text-[10px] text-slate-400 truncate mt-0.5">
                       {unmatchedDestinationName
                         ? `Unmatched destination: ${unmatchedDestinationName}`
+                        : pendingConfirmationDestinationName
+                        ? `Confirm move to: ${pendingConfirmationDestinationName}`
                         : pendingJourneyDestinationName
                         ? `In transit toward ${pendingJourneyDestinationName}`
                         : `Variant: ${locationVariantLabel}`}

@@ -1,5 +1,10 @@
-import { FishAudioStoredSettings } from '../config/characterVoices';
 import {
+  FishAudioStoredSettings,
+  lookupRegisteredCharacterVoice,
+  resolveCharacterTtsRouting,
+} from '../config/characterVoices';
+import {
+  BookVoiceRoutingConfig,
   CharacterAsset,
   StoryMemoryState,
   StoryTurn,
@@ -36,7 +41,9 @@ export type AutoPlaybackStatus =
   | 'stopped'
   | 'preparing'
   | 'playing'
+  | 'paused'
   | 'waiting_for_player_input'
+  | 'waiting_for_manual_progression'
   | 'generating_next'
   | 'error';
 
@@ -49,7 +56,10 @@ export type PreloadQueueItemStatus =
 
 export type PlayerBoundaryReason =
   | 'player_dialogue'
-  | 'player_choices';
+  | 'player_choices'
+  | 'missing_voice'
+  | 'voice_disabled'
+  | 'tts_error';
 
 export interface AutoPlaybackAudioStep {
   kind: 'audio';
@@ -94,6 +104,10 @@ export interface AutoPlaybackSnapshot {
   errorMessage: string | null;
   isAuthOrCreditError: boolean;
   sessionToken: number;
+  /** Zero-based index of the active Drama 3 performance segment (null when not in segmented performance) */
+  activePerformanceSegmentIndex: number | null;
+  /** Total speech segments in the active Drama 3 performance (0 when idle or single-segment) */
+  activePerformanceSegmentCount: number;
 }
 
 export function createInitialAutoPlaybackSnapshot(): AutoPlaybackSnapshot {
@@ -112,6 +126,8 @@ export function createInitialAutoPlaybackSnapshot(): AutoPlaybackSnapshot {
     errorMessage: null,
     isAuthOrCreditError: false,
     sessionToken: 0,
+    activePerformanceSegmentIndex: null,
+    activePerformanceSegmentCount: 0,
   };
 }
 
@@ -161,6 +177,7 @@ export interface NormalizedTurnBeat {
   characterId?: string;
   emotion?: string;
   expression?: string;
+  vocalDelivery?: string;
 }
 
 export function getNormalizedTurnBeats(turn: StoryTurn): NormalizedTurnBeat[] {
@@ -174,6 +191,7 @@ export function getNormalizedTurnBeats(turn: StoryTurn): NormalizedTurnBeat[] {
       characterId: seg.characterId,
       emotion: seg.emotion,
       expression: seg.expression,
+      vocalDelivery: seg.vocalDelivery,
     }));
   }
 
@@ -184,6 +202,8 @@ export function getNormalizedTurnBeats(turn: StoryTurn): NormalizedTurnBeat[] {
       narration: (turn.narration || '').trim(),
       speaker: (turn.speaker || '').trim(),
       dialogue: (turn.dialogue || '').trim(),
+      emotion: turn.emotion,
+      vocalDelivery: turn.vocalDelivery,
     },
   ];
 }
@@ -195,6 +215,8 @@ export interface BuildAutoPlaybackPlanParams {
   isNarrativeDismissed: boolean;
   playerIdentity: ResolvedPlayerIdentity | null | undefined;
   characters: CharacterAsset[];
+  bookId?: string | null;
+  bookVoiceRouting?: BookVoiceRoutingConfig | null;
   apiKey?: string;
   fishSettings?: FishAudioStoredSettings | null;
   messageToneOverrides?: Record<string, string>;
@@ -252,6 +274,8 @@ export function buildAutoPlaybackPlanForTurn(
     isNarrativeDismissed,
     playerIdentity,
     characters,
+    bookId,
+    bookVoiceRouting,
     apiKey,
     fishSettings,
     messageToneOverrides = {},
@@ -264,7 +288,6 @@ export function buildAutoPlaybackPlanForTurn(
   const safeStart = Math.max(0, Math.min(currentSegmentIndex, Math.max(0, beats.length - 1)));
   const steps: AutoPlaybackStep[] = [];
   const narrativeEnabled = fishSettings?.narrativeTtsEnabled !== false;
-  const dialogueEnabled = fishSettings?.dialogueTtsEnabled !== false;
   const inlineVocalCuesEnabled = fishSettings?.inlineVocalCuesEnabled !== false;
 
   for (let idx = safeStart; idx < beats.length; idx++) {
@@ -289,6 +312,8 @@ export function buildAutoPlaybackPlanForTurn(
           mode: 'narrative',
           messageId: narrativeMessageId,
           narrationText: beat.narration,
+          bookId,
+          bookVoiceRouting,
           apiKey,
           toneOverride: 'auto',
         },
@@ -324,7 +349,10 @@ export function buildAutoPlaybackPlanForTurn(
         return steps;
       }
 
-      if ((speakableDialogue || hasVocalCueSpeech) && dialogueEnabled) {
+      // Always emit a chronological dialogue step for non-player dialogue even when voice is
+      // unregistered or disabled, so AutoStoryPlaybackController treats it as an explicit
+      // manual progression boundary instead of silently skipping past the dialogue.
+      if (speakableDialogue || hasVocalCueSpeech || hasDialogue) {
         const resolvedChar = beat.speaker
           ? resolveCharacterAsset(beat.characterId, beat.speaker, characters)
           : null;
@@ -352,6 +380,9 @@ export function buildAutoPlaybackPlanForTurn(
             mode: 'dialogue',
             messageId: baseMessageId,
             speaker: beat.speaker || 'Speaker',
+            characterId: beat.characterId || resolvedChar?.id || null,
+            bookId,
+            bookVoiceRouting,
             text: beat.dialogue,
             apiKey,
             narrationText: beat.narration || undefined,
@@ -360,6 +391,7 @@ export function buildAutoPlaybackPlanForTurn(
             isProtagonist: false,
             aiEmotion: beat.emotion || null,
             aiExpression: beat.expression || null,
+            aiVocalDelivery: beat.vocalDelivery || null,
             recentHistory: [...recentHistory, ...priorBeatsHistory].slice(-5),
             relationshipHints: buildRelationshipHintsForSpeaker(beat.speaker, storyMemory),
             inlineVocalCuesEnabled,
@@ -541,6 +573,8 @@ export function buildStreamedPreloadSteps(params: {
   streamRequestId: string;
   playerIdentity: ResolvedPlayerIdentity | null | undefined;
   characters: CharacterAsset[];
+  bookId?: string | null;
+  bookVoiceRouting?: BookVoiceRoutingConfig | null;
   apiKey?: string;
   fishSettings?: FishAudioStoredSettings | null;
   recentHistory?: RecentDialogueTurnContext[];
@@ -552,6 +586,8 @@ export function buildStreamedPreloadSteps(params: {
     streamRequestId,
     playerIdentity,
     characters,
+    bookId,
+    bookVoiceRouting,
     apiKey,
     fishSettings,
     recentHistory = [],
@@ -584,6 +620,8 @@ export function buildStreamedPreloadSteps(params: {
           mode: 'narrative',
           messageId: `${baseId}__narr`,
           narrationText: seg.narration,
+          bookId,
+          bookVoiceRouting,
           apiKey,
           toneOverride: 'auto',
         },
@@ -617,6 +655,25 @@ export function buildStreamedPreloadSteps(params: {
         const resolvedChar = seg.speaker
           ? resolveCharacterAsset(seg.characterId, seg.speaker, characters)
           : null;
+        if (fishSettings) {
+          const routing = resolveCharacterTtsRouting({
+            characterId: seg.characterId || resolvedChar?.id || null,
+            speakerName: seg.speaker,
+            isProtagonist: false,
+            bookId,
+            bookVoiceRouting,
+            settings: fishSettings,
+          });
+          const registration = lookupRegisteredCharacterVoice({
+            speakerName: seg.speaker,
+            character: resolvedChar,
+            customVoiceMap: fishSettings.characterVoices,
+          });
+          if (routing.voiceDisabled || !registration.hasRegisteredVoice) {
+            // Stop speculative preloading at unvoiced / disabled-voice manual boundary
+            break;
+          }
+        }
         steps.push({
           kind: 'audio',
           segmentIndex: seg.segmentIndex,
@@ -628,6 +685,9 @@ export function buildStreamedPreloadSteps(params: {
             mode: 'dialogue',
             messageId: baseId,
             speaker: seg.speaker || 'Speaker',
+            characterId: seg.characterId || resolvedChar?.id || null,
+            bookId,
+            bookVoiceRouting,
             text: seg.text,
             apiKey,
             narrationText: seg.narration || undefined,
@@ -715,7 +775,13 @@ export class AudioPreparationQueue {
 
     for (const step of windowSteps) {
       const desc = this.ttsService.resolveClipDescriptor(step.item);
-      if (desc.isPlayerDialogue || !desc.enabled || !desc.hasPlayableAudio) {
+      if (
+        desc.isPlayerDialogue ||
+        desc.voiceDisabled ||
+        !desc.hasRegisteredVoice ||
+        !desc.enabled ||
+        !desc.hasPlayableAudio
+      ) {
         continue;
       }
       if (nextFingerprints.has(desc.fingerprint)) {
@@ -774,7 +840,15 @@ export class AudioPreparationQueue {
     for (const step of streamedSteps) {
       if (this.orderedKeys.length >= this.lookaheadCount) break;
       const desc = this.ttsService.resolveClipDescriptor(step.item);
-      if (desc.isPlayerDialogue || !desc.enabled || !desc.hasPlayableAudio) continue;
+      if (
+        desc.isPlayerDialogue ||
+        desc.voiceDisabled ||
+        !desc.hasRegisteredVoice ||
+        !desc.enabled ||
+        !desc.hasPlayableAudio
+      ) {
+        continue;
+      }
       if (this.slots.has(desc.fingerprint)) continue;
 
       const alreadyCached = this.ttsService.isClipPrepared(step.item);
@@ -841,7 +915,13 @@ export class AudioPreparationQueue {
     }
 
     const desc = this.ttsService.resolveClipDescriptor(nextStep.item);
-    if (desc.isPlayerDialogue || !desc.enabled || !desc.hasPlayableAudio) {
+    if (
+      desc.isPlayerDialogue ||
+      desc.voiceDisabled ||
+      !desc.hasRegisteredVoice ||
+      !desc.enabled ||
+      !desc.hasPlayableAudio
+    ) {
       return {
         nextStatus: 'unavailable',
         nextLabel: nextStep.label,
@@ -912,6 +992,7 @@ export class AudioPreparationQueue {
         .prepareClip(targetSlot.step.item, {
           signal: controller.signal,
           timeoutMs: this.requestTimeoutMs,
+          isBackgroundPreload: true,
         })
         .then((res) => {
           if (gen !== this.queueGeneration) return;
@@ -953,6 +1034,8 @@ export interface AutoPlaybackTurnContext {
   hasBlockingModal?: boolean;
   playerIdentity: ResolvedPlayerIdentity | null | undefined;
   characters: CharacterAsset[];
+  bookId?: string | null;
+  bookVoiceRouting?: BookVoiceRoutingConfig | null;
   apiKey?: string;
   fishSettings?: FishAudioStoredSettings | null;
   messageToneOverrides?: Record<string, string>;
@@ -974,6 +1057,11 @@ export interface AutoStoryPlaybackControllerOptions {
   lookaheadCount?: number;
   maxConcurrency?: number;
   requestTimeoutMs?: number;
+  /**
+   * Optional explicit opt-in to auto-advance past a failed TTS beat after `errorFallbackAdvanceMs`.
+   * Defaults to `false` so TTS failures NEVER skip dialogue automatically unless explicitly configured.
+   */
+  autoAdvanceOnTtsError?: boolean;
   errorFallbackAdvanceMs?: number;
 }
 
@@ -985,7 +1073,9 @@ export interface AutoStoryPlaybackControllerOptions {
  * - Preloading the next 2–3 eligible audio segments while the current clip plays.
  * - Pausing cleanly at player dialogue or choice boundaries ("Your turn") without ever
  *   requesting TTS for the player or auto-submitting player actions.
- * - Automatically resuming after the player advances or submits input.
+ * - Pausing cleanly for manual progression whenever a character has no registered voice,
+ *   has voice generation disabled, or experiences a TTS failure (never skipping dialogue).
+ * - Automatically resuming after the player advances or submits input and a voiced beat arrives.
  * - Coordinating streaming partial-beat audio preparation across Gemini & DeepSeek.
  * - Immediate Stop cancellation with stale-session & stale-request protection.
  */
@@ -994,6 +1084,7 @@ export class AutoStoryPlaybackController {
   private readonly callbacks: AutoStoryPlaybackCallbacks;
   private readonly preloadQueue: AudioPreparationQueue;
   private readonly requestTimeoutMs: number;
+  private readonly autoAdvanceOnTtsError: boolean;
   private readonly errorFallbackAdvanceMs: number;
 
   private snapshot: AutoPlaybackSnapshot = createInitialAutoPlaybackSnapshot();
@@ -1005,6 +1096,7 @@ export class AutoStoryPlaybackController {
   private lastContext: AutoPlaybackTurnContext | null = null;
   private lastPlannedNextAudio: AutoPlaybackAudioStep | null = null;
   private activeBeatKeyInFlight: string | null = null;
+  private haltedErrorBeatKey: string | null = null;
   private completedFinalBeatKey: string | null = null;
   private lastGenerationTriggerKey: string | null = null;
 
@@ -1016,6 +1108,7 @@ export class AutoStoryPlaybackController {
     this.ttsService = ttsService;
     this.callbacks = callbacks;
     this.requestTimeoutMs = options?.requestTimeoutMs ?? DEFAULT_TTS_REQUEST_TIMEOUT_MS;
+    this.autoAdvanceOnTtsError = Boolean(options?.autoAdvanceOnTtsError);
     this.errorFallbackAdvanceMs =
       options?.errorFallbackAdvanceMs ?? DEFAULT_ERROR_FALLBACK_ADVANCE_MS;
 
@@ -1027,6 +1120,28 @@ export class AutoStoryPlaybackController {
         if (!this.snapshot.isActive) return;
         this.refreshPreloadSnapshot();
       },
+    });
+
+    this.ttsService.subscribe((ttsState) => {
+      if (!this.snapshot.isActive) return;
+      if (
+        this.snapshot.status !== 'playing' &&
+        this.snapshot.status !== 'paused' &&
+        this.snapshot.status !== 'preparing'
+      ) {
+        return;
+      }
+      const segIdx = ttsState.activePerformanceSegmentIndex ?? null;
+      const segCount = ttsState.activePerformanceSegmentCount ?? 0;
+      if (
+        segIdx !== this.snapshot.activePerformanceSegmentIndex ||
+        segCount !== this.snapshot.activePerformanceSegmentCount
+      ) {
+        this.emitSnapshot({
+          activePerformanceSegmentIndex: segIdx,
+          activePerformanceSegmentCount: segCount,
+        });
+      }
     });
   }
 
@@ -1091,6 +1206,7 @@ export class AutoStoryPlaybackController {
   start(ctx: AutoPlaybackTurnContext): void {
     this.sessionToken++;
     this.abortCurrentStep();
+    this.haltedErrorBeatKey = null;
     this.completedFinalBeatKey = null;
     this.lastGenerationTriggerKey = null;
     this.lastContext = ctx;
@@ -1120,6 +1236,7 @@ export class AutoStoryPlaybackController {
     this.sessionToken++;
     this.abortCurrentStep();
     this.lastPlannedNextAudio = null;
+    this.haltedErrorBeatKey = null;
     this.completedFinalBeatKey = null;
     this.lastGenerationTriggerKey = null;
 
@@ -1146,6 +1263,45 @@ export class AutoStoryPlaybackController {
   }
 
   /**
+   * Pauses active Automatic Story Playback while preserving exact playback position
+   * (including the current Drama 3 performance segment index and any active pause gap).
+   */
+  pause(): boolean {
+    if (!this.snapshot.isActive) return false;
+    if (this.snapshot.status !== 'playing') return false;
+    const res = this.ttsService.pause();
+    if (res.action !== 'paused') return false;
+    const ttsState = this.ttsService.getState();
+    this.emitSnapshot({
+      status: 'paused',
+      activePerformanceSegmentIndex:
+        ttsState.activePerformanceSegmentIndex ?? this.snapshot.activePerformanceSegmentIndex,
+      activePerformanceSegmentCount:
+        ttsState.activePerformanceSegmentCount ?? this.snapshot.activePerformanceSegmentCount,
+    });
+    return true;
+  }
+
+  /**
+   * Resumes paused Automatic Story Playback from the exact preserved segment and position.
+   */
+  async resume(): Promise<boolean> {
+    if (!this.snapshot.isActive) return false;
+    if (this.snapshot.status !== 'paused') return false;
+    const res = await this.ttsService.resume();
+    if (res.action !== 'resumed') return false;
+    const ttsState = this.ttsService.getState();
+    this.emitSnapshot({
+      status: 'playing',
+      activePerformanceSegmentIndex:
+        ttsState.activePerformanceSegmentIndex ?? this.snapshot.activePerformanceSegmentIndex,
+      activePerformanceSegmentCount:
+        ttsState.activePerformanceSegmentCount ?? this.snapshot.activePerformanceSegmentCount,
+    });
+    return true;
+  }
+
+  /**
    * Re-synchronizes automatic playback with the latest rendered turn, segment, narration
    * dismissal state, generation state, or voice settings.
    */
@@ -1168,7 +1324,8 @@ export class AutoStoryPlaybackController {
       this.lastContext = updatedCtx;
     }
 
-    this.ttsService.invalidateCacheForCurrentSettings();
+    this.haltedErrorBeatKey = null;
+    this.ttsService.invalidateCacheForCurrentSettings(ctx?.bookId, ctx?.bookVoiceRouting);
     this.preloadQueue.cancelAll();
 
     if (!this.snapshot.isActive || !ctx) {
@@ -1183,6 +1340,8 @@ export class AutoStoryPlaybackController {
       isNarrativeDismissed: ctx.isNarrativeDismissed,
       playerIdentity: ctx.playerIdentity,
       characters: ctx.characters,
+      bookId: ctx.bookId,
+      bookVoiceRouting: ctx.bookVoiceRouting,
       apiKey: ctx.apiKey,
       fishSettings: ctx.fishSettings,
       messageToneOverrides: ctx.messageToneOverrides,
@@ -1213,7 +1372,14 @@ export class AutoStoryPlaybackController {
     streamRequestId: string,
     ctxOverride?: Pick<
       AutoPlaybackTurnContext,
-      'playerIdentity' | 'characters' | 'apiKey' | 'fishSettings' | 'recentHistory' | 'storyMemory'
+      | 'playerIdentity'
+      | 'characters'
+      | 'bookId'
+      | 'bookVoiceRouting'
+      | 'apiKey'
+      | 'fishSettings'
+      | 'recentHistory'
+      | 'storyMemory'
     >
   ): number {
     if (!this.snapshot.isActive) return 0;
@@ -1228,6 +1394,8 @@ export class AutoStoryPlaybackController {
       streamRequestId,
       playerIdentity: baseCtx.playerIdentity,
       characters: baseCtx.characters,
+      bookId: baseCtx.bookId,
+      bookVoiceRouting: baseCtx.bookVoiceRouting,
       apiKey: baseCtx.apiKey,
       fishSettings: baseCtx.fishSettings,
       recentHistory: baseCtx.recentHistory,
@@ -1283,6 +1451,8 @@ export class AutoStoryPlaybackController {
       isNarrativeDismissed: ctx.isNarrativeDismissed,
       playerIdentity: ctx.playerIdentity,
       characters: ctx.characters,
+      bookId: ctx.bookId,
+      bookVoiceRouting: ctx.bookVoiceRouting,
       apiKey: ctx.apiKey,
       fishSettings: ctx.fishSettings,
       messageToneOverrides: ctx.messageToneOverrides,
@@ -1371,9 +1541,9 @@ export class AutoStoryPlaybackController {
       return;
     }
 
-    // Case 3: Playable audio beat (narration or NPC dialogue)
-    // Check if the first audio step belongs to a FUTURE segment (e.g. current beat had disabled
-    // narration or silent transition) — advance UI directly to align with chronological order.
+    // Case 3: Audio beat (narration or NPC dialogue)
+    // Check if the first audio step belongs to a FUTURE segment (e.g. current beat was narrative-only
+    // with narration TTS disabled) — align UI cleanly without ever skipping unvoiced dialogue.
     if (firstStep.segmentIndex > ctx.currentSegmentIndex) {
       this.abortCurrentStep();
       if (!ctx.isNarrativeDismissed && getNormalizedTurnBeats(ctx.turn)[ctx.currentSegmentIndex]?.narration) {
@@ -1384,15 +1554,79 @@ export class AutoStoryPlaybackController {
       return;
     }
 
-    // If this exact beat is already playing/preparing in this session, just keep lookahead in sync
-    const upcomingAudioSteps = activePlan
-      .slice(1)
-      .filter((s): s is AutoPlaybackAudioStep => s.kind === 'audio');
+    // Explicitly verify voice availability BEFORE attempting synthesis or playback.
+    // Missing voice and disabled voice are strict manual progression boundaries — NEVER zero-duration skips.
+    const firstDesc = this.ttsService.resolveClipDescriptor(firstStep.item);
+    if (firstDesc.isPlayerDialogue) {
+      this.enterManualWaitState({
+        status: 'waiting_for_player_input',
+        boundaryReason: 'player_dialogue',
+        beatKey: firstStep.beatKey,
+        mode: firstStep.phase,
+        label: firstStep.label || 'Your turn',
+      });
+      return;
+    }
+
+    if (
+      firstDesc.voiceDisabled ||
+      firstDesc.voiceUnavailableReason === 'dialogue_tts_disabled' ||
+      firstDesc.voiceUnavailableReason === 'narrative_tts_disabled'
+    ) {
+      this.enterManualWaitState({
+        status: 'waiting_for_manual_progression',
+        boundaryReason: 'voice_disabled',
+        beatKey: firstStep.beatKey,
+        mode: firstStep.phase,
+        label: firstStep.label,
+      });
+      return;
+    }
+
+    if (!firstDesc.hasRegisteredVoice || !firstDesc.enabled || !firstDesc.hasPlayableAudio) {
+      this.enterManualWaitState({
+        status: 'waiting_for_manual_progression',
+        boundaryReason: 'missing_voice',
+        beatKey: firstStep.beatKey,
+        mode: firstStep.phase,
+        label: firstStep.label,
+      });
+      return;
+    }
+
+    // If this exact beat already failed TTS and we are waiting for manual progression,
+    // do not spin in an infinite retry loop when React re-renders.
+    if (this.haltedErrorBeatKey === firstStep.beatKey) {
+      return;
+    }
+    this.haltedErrorBeatKey = null;
+
+    // Collect eligible upcoming audio steps for lookahead preloading, stopping at any manual boundary
+    // (player boundary, missing voice, or disabled voice) so we never waste requests past a pause point.
+    const upcomingAudioSteps: AutoPlaybackAudioStep[] = [];
+    for (const candidate of activePlan.slice(1)) {
+      if (candidate.kind !== 'audio') break;
+      const candDesc = this.ttsService.resolveClipDescriptor(candidate.item);
+      if (
+        candDesc.isPlayerDialogue ||
+        candDesc.voiceDisabled ||
+        !candDesc.hasRegisteredVoice ||
+        !candDesc.enabled ||
+        !candDesc.hasPlayableAudio
+      ) {
+        break;
+      }
+      upcomingAudioSteps.push(candidate);
+    }
     this.lastPlannedNextAudio = upcomingAudioSteps[0] || null;
 
+    // If this exact beat is already playing/preparing/paused in this session, keep lookahead in sync
+    // without restarting or losing segment position.
     if (this.activeBeatKeyInFlight === firstStep.beatKey) {
-      this.preloadQueue.syncUpcoming(upcomingAudioSteps);
-      this.refreshPreloadSnapshot();
+      if (this.snapshot.status !== 'paused') {
+        this.preloadQueue.syncUpcoming(upcomingAudioSteps);
+        this.refreshPreloadSnapshot();
+      }
       return;
     }
 
@@ -1427,6 +1661,33 @@ export class AutoStoryPlaybackController {
     this.refreshPreloadSnapshot();
   }
 
+  private enterManualWaitState(params: {
+    status: 'waiting_for_player_input' | 'waiting_for_manual_progression';
+    boundaryReason: PlayerBoundaryReason;
+    beatKey: string | null;
+    mode: FishAudioSegmentMode | null;
+    label: string | null;
+  }): void {
+    this.abortCurrentStep();
+    this.ttsService.stop();
+    this.lastPlannedNextAudio = null;
+    this.preloadQueue.syncUpcoming([]);
+    this.emitSnapshot({
+      status: params.status,
+      boundaryReason: params.boundaryReason,
+      activeBeatKey: params.status === 'waiting_for_player_input' ? null : params.beatKey,
+      activeMode: params.status === 'waiting_for_player_input' ? null : params.mode,
+      activeLabel: params.label,
+      activeFromCache: false,
+      nextAudioStatus: 'unavailable',
+      nextAudioLabel: null,
+      readyAheadCount: 0,
+      preparingAheadCount: 0,
+      errorMessage: null,
+      isAuthOrCreditError: false,
+    });
+  }
+
   private async runAudioStep(
     step: AutoPlaybackAudioStep,
     ctx: AutoPlaybackTurnContext,
@@ -1451,13 +1712,12 @@ export class AutoStoryPlaybackController {
       }
 
       if (result.action === 'skipped_player_boundary') {
-        this.emitSnapshot({
+        this.enterManualWaitState({
           status: 'waiting_for_player_input',
           boundaryReason: 'player_dialogue',
-          activeBeatKey: null,
-          activeMode: null,
-          activeLabel: 'Your turn',
-          activeFromCache: false,
+          beatKey: step.beatKey,
+          mode: step.phase,
+          label: 'Your turn',
         });
         return;
       }
@@ -1466,14 +1726,44 @@ export class AutoStoryPlaybackController {
         return;
       }
 
-      if (result.action === 'disabled' || !result.completionPromise) {
-        // Voice channel disabled or empty speakable text — advance after a readable fallback pause
-        this.scheduleFallbackAdvance(step, ctx, mySession, myStep);
+      if (result.action === 'missing_voice') {
+        this.enterManualWaitState({
+          status: 'waiting_for_manual_progression',
+          boundaryReason: 'missing_voice',
+          beatKey: step.beatKey,
+          mode: step.phase,
+          label: step.label,
+        });
+        return;
+      }
+
+      if (result.action === 'voice_disabled' || result.action === 'disabled') {
+        this.enterManualWaitState({
+          status: 'waiting_for_manual_progression',
+          boundaryReason:
+            result.unavailableReason === 'missing_voice' ? 'missing_voice' : 'voice_disabled',
+          beatKey: step.beatKey,
+          mode: step.phase,
+          label: step.label,
+        });
+        return;
+      }
+
+      if (!result.completionPromise) {
+        // Never treat a missing completion handle as successful playback or auto-skip dialogue.
+        this.enterManualWaitState({
+          status: 'waiting_for_manual_progression',
+          boundaryReason: 'missing_voice',
+          beatKey: step.beatKey,
+          mode: step.phase,
+          label: step.label,
+        });
         return;
       }
 
       this.emitSnapshot({
         status: 'playing',
+        boundaryReason: null,
         activeBeatKey: step.beatKey,
         activeMode: step.phase,
         activeLabel: step.label,
@@ -1490,12 +1780,8 @@ export class AutoStoryPlaybackController {
       if (outcome === 'ended') {
         this.advanceAfterAudioStep(step, ctx);
       } else if (outcome === 'error') {
-        this.emitSnapshot({
-          status: 'error',
-          errorMessage: 'Audio playback error — continuing to next beat.',
-          isAuthOrCreditError: false,
-        });
-        this.scheduleFallbackAdvance(step, ctx, mySession, myStep);
+        const msg = 'Audio playback failed.';
+        this.handleAudioStepFailure(step, ctx, mySession, myStep, msg, false);
       }
       // If outcome === 'cancelled', another action (Stop or manual skip) already took over.
     } catch (err: any) {
@@ -1510,26 +1796,58 @@ export class AutoStoryPlaybackController {
         'Audio preparation failed. Check your Fish Audio settings or connection.';
 
       this.callbacks.onAudioError?.(err);
+      this.handleAudioStepFailure(step, ctx, mySession, myStep, msg, isAuthOrCredit);
+    }
+  }
 
+  private handleAudioStepFailure(
+    step: AutoPlaybackAudioStep,
+    ctx: AutoPlaybackTurnContext,
+    mySession: number,
+    myStep: number,
+    msg: string,
+    isAuthOrCredit: boolean
+  ): void {
+    this.activeBeatKeyInFlight = null;
+
+    if (isAuthOrCredit || !this.autoAdvanceOnTtsError) {
+      // Do NOT treat TTS failure as completed playback or skip dialogue.
+      // Halt on this beat with an explicit error and wait for manual progression (or Stop).
+      this.haltedErrorBeatKey = step.beatKey;
+      this.lastPlannedNextAudio = null;
       if (isAuthOrCredit) {
-        // Stop retrying on auth/balance errors so we don't spam the API
         this.preloadQueue.cancelAll();
-        this.emitSnapshot({
-          status: 'error',
-          errorMessage: msg,
-          isAuthOrCreditError: true,
-        });
-        return;
+      } else {
+        this.preloadQueue.syncUpcoming([]);
       }
-
-      // Transient network/timeout/synthesis error: surface clear status and continue via fallback
       this.emitSnapshot({
         status: 'error',
-        errorMessage: `${msg} Continuing automatically...`,
-        isAuthOrCreditError: false,
+        boundaryReason: 'tts_error',
+        activeBeatKey: step.beatKey,
+        activeMode: step.phase,
+        activeLabel: step.label,
+        activeFromCache: false,
+        nextAudioStatus: 'unavailable',
+        nextAudioLabel: null,
+        readyAheadCount: 0,
+        preparingAheadCount: 0,
+        errorMessage: msg,
+        isAuthOrCreditError: isAuthOrCredit,
       });
-      this.scheduleFallbackAdvance(step, ctx, mySession, myStep);
+      return;
     }
+
+    // Explicitly configured opt-in fallback on transient non-auth errors
+    this.emitSnapshot({
+      status: 'error',
+      boundaryReason: 'tts_error',
+      activeBeatKey: step.beatKey,
+      activeMode: step.phase,
+      activeLabel: step.label,
+      errorMessage: `${msg} Continuing automatically...`,
+      isAuthOrCreditError: false,
+    });
+    this.scheduleFallbackAdvance(step, ctx, mySession, myStep);
   }
 
   private scheduleFallbackAdvance(

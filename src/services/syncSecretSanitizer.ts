@@ -389,6 +389,7 @@ export function collectAllWorkspaceBlobIds(params: {
   interactions: InteractionAsset[];
   customFonts: CustomFontAsset[];
   books: BookRecord[];
+  worldMaps?: Array<{ blobId?: string }>;
   extraBlobIds?: string[];
 }): string[] {
   const ids = new Set<string>();
@@ -406,6 +407,9 @@ export function collectAllWorkspaceBlobIds(params: {
   }
   for (const item of params.interactions || []) {
     if (item?.blobId) ids.add(item.blobId);
+  }
+  for (const wm of params.worldMaps || []) {
+    if (wm?.blobId) ids.add(wm.blobId);
   }
   for (const bk of params.books) {
     if (bk.diarySettings?.backgroundBlobId) {

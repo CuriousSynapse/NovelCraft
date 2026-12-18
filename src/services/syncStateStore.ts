@@ -86,6 +86,9 @@ export interface RecoverySnapshotCounts {
   diaryEntries: number;
   interactions: number;
   customFonts: number;
+  worldMaps?: number;
+  mapLocations?: number;
+  mapMarkers?: number;
   blobs: number;
 }
 

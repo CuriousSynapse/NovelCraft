@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import {
   BackgroundAsset,
   CharacterAsset,
@@ -22,6 +22,7 @@ import {
   TimelineScheduleWorkspace,
   TimelineWorkspaceTab,
 } from './components/Timeline/TimelineScheduleWorkspace';
+import { WorldMapWorkspace } from './components/Maps/WorldMapWorkspace';
 import { AccountModal } from './components/Account/AccountModal';
 import { CloudMigrationModal } from './components/Account/CloudMigrationModal';
 import { SyncConflictModal } from './components/Account/SyncConflictModal';
@@ -60,10 +61,31 @@ import {
 import { ensureBookTimeEngineInitialized } from './services/timeEngineService';
 import { ensureBookScheduleInitialized } from './services/scheduleEngineService';
 import { ensureStoryMemoryInitialized } from './services/storyMemoryService';
+import {
+  AppWorkspaceView,
+  shouldKeepStoryEngineMounted,
+  shouldPreserveSessionOnBookSelect,
+} from './services/storySessionPreservation';
 
 export default function App() {
   // Navigation: My Library is the default starting screen
-  const [activeView, setActiveView] = useState<'books' | 'play' | 'editor' | 'assets' | 'diary' | 'timeline'>('books');
+  const [activeView, setActiveView] = useState<AppWorkspaceView>('books');
+  // Preserve active Story Mode session in memory once visited so tab switches never unmount or reset StoryEngine
+  const [hasMountedPlayView, setHasMountedPlayView] = useState<boolean>(false);
+  const savedPlayWindowScrollYRef = useRef<number>(0);
+  const prevActiveViewRef = useRef<AppWorkspaceView>('books');
+
+  const navigateToView = useCallback((nextView: AppWorkspaceView) => {
+    setActiveView((currentView) => {
+      if (currentView === 'play' && nextView !== 'play' && typeof window !== 'undefined') {
+        savedPlayWindowScrollYRef.current = window.scrollY;
+      }
+      if (nextView === 'play') {
+        setHasMountedPlayView(true);
+      }
+      return nextView;
+    });
+  }, []);
   const [backgrounds, setBackgrounds] = useState<BackgroundAsset[]>([]);
   const [characters, setCharacters] = useState<CharacterAsset[]>([]);
   const [interactions, setInteractions] = useState<InteractionAsset[]>([]);
@@ -176,6 +198,8 @@ export default function App() {
 
   // Immersive Focus Mode state (shared single StoryEngine instance)
   const [isFocusMode, setIsFocusMode] = useState(false);
+  const [mapFocusLocationId, setMapFocusLocationId] = useState<string | null>(null);
+  const [mapFocusNonce, setMapFocusNonce] = useState<number>(0);
   const focusContainerRef = useRef<HTMLDivElement>(null);
   const nativeFullscreenActiveRef = useRef(false);
 
@@ -226,6 +250,30 @@ export default function App() {
       exitFocusMode();
     }
   }, [activeView, isFocusMode, exitFocusMode]);
+
+  useLayoutEffect(() => {
+    const previousView = prevActiveViewRef.current;
+    prevActiveViewRef.current = activeView;
+    if (activeView === 'play') {
+      if (!hasMountedPlayView) {
+        setHasMountedPlayView(true);
+      }
+      if (
+        previousView !== 'play' &&
+        hasMountedPlayView &&
+        !isFocusMode &&
+        typeof window !== 'undefined'
+      ) {
+        const targetY = savedPlayWindowScrollYRef.current;
+        window.scrollTo({ top: targetY, behavior: 'auto' });
+        const rafId = window.requestAnimationFrame(() => {
+          window.scrollTo({ top: targetY, behavior: 'auto' });
+        });
+        return () => window.cancelAnimationFrame(rafId);
+      }
+    }
+    return undefined;
+  }, [activeView, hasMountedPlayView, isFocusMode]);
 
   useEffect(() => {
     const hasAppModal =
@@ -455,6 +503,12 @@ export default function App() {
     try {
       setBookLoadError(null);
 
+      // Re-selecting the already-active book (e.g. clicking Continue in My Library) must preserve
+      // the live Story Mode session and current beat without bumping activeStory.updatedAt.
+      if (shouldPreserveSessionOnBookSelect(bookId, activeBook, activeStory)) {
+        return true;
+      }
+
       // 1. If currently playing, save existing story timestamp
       if (activeStory) {
         await assetRepository.saveImportedStory({
@@ -550,8 +604,11 @@ export default function App() {
     }
   };
 
-  // Save AI Config and link to active book
-  const handleSaveAiConfig = async (newConfig: AiProviderConfig) => {
+  // Save AI Config (and optional per-book selective TTS voice routing) and link to active book
+  const handleSaveAiConfig = async (
+    newConfig: AiProviderConfig,
+    bookVoiceRouting?: BookRecord['voiceRouting']
+  ) => {
     setAiConfig(newConfig);
     await assetRepository.saveAiSettings(newConfig);
 
@@ -559,6 +616,7 @@ export default function App() {
       const updatedBook: BookRecord = {
         ...activeBook,
         aiConfiguration: newConfig,
+        ...(bookVoiceRouting !== undefined ? { voiceRouting: bookVoiceRouting } : {}),
         updatedAt: Date.now(),
       };
       await assetRepository.saveBook(updatedBook);
@@ -597,7 +655,7 @@ export default function App() {
 
     setCurrentSceneForPlay(resolvedLatest);
     setPlaySceneTrigger((prev) => prev + 1);
-    setActiveView('play');
+    navigateToView('play');
 
     if (activeStory) {
       const updatedStory: ImportedStoryRecord = {
@@ -646,7 +704,7 @@ export default function App() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
-    setActiveView('editor');
+    navigateToView('editor');
   };
 
   // Handle story import complete: integrates messages into the active book's single continuous storyline
@@ -891,7 +949,7 @@ export default function App() {
       {!isPlayFocusActive && (
         <Navbar
           activeView={activeView}
-          onSelectView={setActiveView}
+          onSelectView={navigateToView}
           onOpenAiSettings={() => setIsAiSettingsOpen(true)}
           onQuickExport={handleQuickExport}
           onOpenStoryImport={() => (activeBook ? setIsManageSourcesOpen(true) : setIsStoryImportOpen(true))}
@@ -945,57 +1003,71 @@ export default function App() {
             activeBookId={activeBook?.id || null}
             onSelectBook={handleSelectBook}
             onRefreshBooks={reloadData}
-            onNavigateToPlay={() => setActiveView('play')}
+            onNavigateToPlay={() => navigateToView('play')}
           />
         )}
 
-        {/* Story Play */}
-        {activeView === 'play' && (
-          <StoryEngine
-            backgrounds={bookScopedBackgrounds}
-            characters={bookScopedCharacters}
-            allLibraryBackgrounds={backgrounds}
-            allLibraryCharacters={characters}
-            interactions={bookScopedInteractions}
-            savedScenes={bookScopedScenes}
-            initialScene={currentSceneForPlay}
-            playSceneTrigger={playSceneTrigger}
-            activeStory={activeStory}
-            activeBook={activeBook}
-            allBooks={books}
-            onSelectBook={handleSelectBook}
-            onUpdateActiveStory={handleUpdateActiveStory}
-            onUpdateActiveBook={handleUpdateActiveBook}
-            onCommitStoryProgress={handleCommitStoryProgress}
-            onRefreshAssets={reloadData}
-            onOpenStoryImport={() => setIsManageSourcesOpen(true)}
-            onOpenManageSources={() => setIsManageSourcesOpen(true)}
-            aiConfig={aiConfig}
-            onSaveAiConfig={handleSaveAiConfig}
-            onOpenAiSettings={() => setIsAiSettingsOpen(true)}
-            onOpenSceneEditor={(scene) => {
-              setSceneForEditor(scene);
-              setActiveView('editor');
-            }}
-            onOpenDiary={() => setActiveView('diary')}
-            onOpenPlannedEvents={() => {
-              setTimelineInitialTab('planned');
-              setTimelineTabNonce((n) => n + 1);
-              setActiveView('timeline');
-            }}
-            isFocusMode={isFocusMode}
-            onToggleFocusMode={toggleFocusMode}
-            onExitFocusMode={exitFocusMode}
-            hasExternalModalOpen={
-              isStoryImportOpen ||
-              isAiSettingsOpen ||
-              isManageSourcesOpen ||
-              isAccountModalOpen ||
-              isMigrationModalOpen ||
-              isConflictModalOpen ||
-              isSnapshotsModalOpen
+        {/* Story Play — stays mounted once entered so tab switches preserve exact beat, stage, draft, audio & generation */}
+        {shouldKeepStoryEngineMounted(hasMountedPlayView, activeView) && (
+          <div
+            className={
+              activeView === 'play'
+                ? isPlayFocusActive
+                  ? 'w-full h-full'
+                  : undefined
+                : 'hidden'
             }
-          />
+            aria-hidden={activeView !== 'play'}
+            data-story-view-active={activeView === 'play' ? 'true' : 'false'}
+          >
+            <StoryEngine
+              isViewActive={activeView === 'play'}
+              backgrounds={bookScopedBackgrounds}
+              characters={bookScopedCharacters}
+              allLibraryBackgrounds={backgrounds}
+              allLibraryCharacters={characters}
+              interactions={bookScopedInteractions}
+              savedScenes={bookScopedScenes}
+              initialScene={currentSceneForPlay}
+              playSceneTrigger={playSceneTrigger}
+              activeStory={activeStory}
+              activeBook={activeBook}
+              allBooks={books}
+              onSelectBook={handleSelectBook}
+              onUpdateActiveStory={handleUpdateActiveStory}
+              onUpdateActiveBook={handleUpdateActiveBook}
+              onCommitStoryProgress={handleCommitStoryProgress}
+              onRefreshAssets={reloadData}
+              onOpenStoryImport={() => setIsManageSourcesOpen(true)}
+              onOpenManageSources={() => setIsManageSourcesOpen(true)}
+              aiConfig={aiConfig}
+              onSaveAiConfig={handleSaveAiConfig}
+              onOpenAiSettings={() => setIsAiSettingsOpen(true)}
+              onOpenSceneEditor={(scene) => {
+                setSceneForEditor(scene);
+                navigateToView('editor');
+              }}
+              onOpenDiary={() => navigateToView('diary')}
+              onOpenPlannedEvents={() => {
+                setTimelineInitialTab('planned');
+                setTimelineTabNonce((n) => n + 1);
+                navigateToView('timeline');
+              }}
+              onOpenMapEditor={() => navigateToView('maps')}
+              isFocusMode={isFocusMode}
+              onToggleFocusMode={toggleFocusMode}
+              onExitFocusMode={exitFocusMode}
+              hasExternalModalOpen={
+                isStoryImportOpen ||
+                isAiSettingsOpen ||
+                isManageSourcesOpen ||
+                isAccountModalOpen ||
+                isMigrationModalOpen ||
+                isConflictModalOpen ||
+                isSnapshotsModalOpen
+              }
+            />
+          </div>
         )}
 
         {/* Scene Editor */}
@@ -1041,8 +1113,8 @@ export default function App() {
               setActiveBook(updatedBook);
               setBooks((prev) => prev.map((b) => (b.id === updatedBook.id ? updatedBook : b)));
             }}
-            onNavigateToBooks={() => setActiveView('books')}
-            onNavigateToPlay={() => setActiveView('play')}
+            onNavigateToBooks={() => navigateToView('books')}
+            onNavigateToPlay={() => navigateToView('play')}
           />
         )}
 
@@ -1056,8 +1128,27 @@ export default function App() {
             suggestedLocations={bookScopedBackgrounds.map((bg) => bg.name)}
             initialTab={timelineInitialTab}
             initialTabNonce={timelineTabNonce}
-            onNavigateToBooks={() => setActiveView('books')}
-            onNavigateToPlay={() => setActiveView('play')}
+            onNavigateToBooks={() => navigateToView('books')}
+            onNavigateToPlay={() => navigateToView('play')}
+            onLocateOnMap={(locationId) => {
+              setMapFocusLocationId(locationId);
+              setMapFocusNonce((n) => n + 1);
+              navigateToView('maps');
+            }}
+          />
+        )}
+
+        {/* Hierarchical World Map Workspace (Book-Scoped) */}
+        {activeView === 'maps' && (
+          <WorldMapWorkspace
+            activeBook={activeBook}
+            bookBackgrounds={bookScopedBackgrounds}
+            bookCharacters={bookScopedCharacters}
+            onUpdateBook={handleUpdateActiveBook}
+            onRefreshAssets={reloadData}
+            onNavigateToBooks={() => navigateToView('books')}
+            focusLocationId={mapFocusLocationId}
+            focusNonce={mapFocusNonce}
           />
         )}
       </main>

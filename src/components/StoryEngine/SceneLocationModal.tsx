@@ -5,6 +5,9 @@ import {
   BookRecord,
   ImportedStoryRecord,
   LocationDetectionStatus,
+  LocationEvidenceSource,
+  LocationRejectionCategory,
+  LocationTransitionStage,
   SceneConfig,
   StoryTurn,
 } from '../../types/vn';
@@ -73,7 +76,106 @@ interface SceneLocationModalProps {
     name: string;
     description?: string;
   }) => void;
+  onDismissPendingConfirmation?: () => Promise<void> | void;
   onClose: () => void;
+}
+
+function formatEvidenceSourceLabel(source?: LocationEvidenceSource): string {
+  switch (source) {
+    case 'dialogue':
+      return 'Dialogue';
+    case 'narration':
+      return 'Narration';
+    case 'both':
+      return 'Narration & Dialogue';
+    case 'context':
+      return 'Story Context';
+    default:
+      return 'None';
+  }
+}
+
+function formatTransitionStageLabel(stage?: LocationTransitionStage): string {
+  switch (stage) {
+    case 'arrival':
+      return 'Arrival';
+    case 'established_presence':
+      return 'Established Presence';
+    case 'departure_or_movement':
+      return 'Departure / Movement';
+    case 'travel_intention':
+      return 'Travel Intention';
+    case 'location_mention':
+      return 'Location Mention';
+    case 'memory_or_hypothetical':
+      return 'Memory / Hypothetical';
+    case 'uncertain':
+      return 'Uncertain';
+    case 'same_location':
+      return 'Same Location';
+    default:
+      return 'Unspecified';
+  }
+}
+
+function formatRejectionCategoryLabel(category?: LocationRejectionCategory): string {
+  switch (category) {
+    case 'uncertainty_requires_confirmation':
+      return 'Uncertainty — Confirmation Requested';
+    case 'objective_structural_error':
+      return 'Objective Structural Error';
+    case 'semantic_non_transition':
+      return 'Semantic Non-Transition';
+    default:
+      return 'Validation';
+  }
+}
+
+function formatValidationRuleLabel(rule?: string): string {
+  switch (rule) {
+    case 'corroborated_dialogue_arrival':
+      return 'Arrival established in dialogue';
+    case 'corroborated_dialogue_established_presence':
+      return 'Established presence supported by dialogue';
+    case 'corroborated_narration_arrival':
+      return 'Arrival established in narration';
+    case 'corroborated_combined_context_arrival':
+      return 'Arrival established across narration & dialogue';
+    case 'corroborated_combined_context_presence':
+      return 'Established presence across narration & dialogue';
+    case 'corroborated_ai_contextual_interpretation':
+      return 'Grounded contextual transition interpretation';
+    case 'objective_destination_not_in_book':
+      return 'Destination does not exist in this book';
+    case 'objective_destination_outside_active_book':
+      return 'Destination belongs to another book';
+    case 'objective_hierarchy_inconsistent':
+      return 'Destination parent hierarchy is inconsistent';
+    case 'objective_invalid_destination_id':
+      return 'Invalid or placeholder destination ID';
+    case 'semantic_memory_or_recall_only':
+      return 'Memory or past recall only';
+    case 'semantic_hypothetical_or_planned_only':
+      return 'Hypothetical or planned future visit only';
+    case 'semantic_mention_without_travel':
+      return 'Mentioned without travel, arrival, or presence';
+    case 'semantic_in_transit_or_travel_intention':
+      return 'Travel intention or departure without arrival yet';
+    case 'semantic_other_character_movement_only':
+      return 'Another character moved; player stayed put';
+    case 'semantic_no_supporting_evidence':
+      return 'No supporting evidence in narration, dialogue, or context';
+    case 'semantic_ai_declared_non_physical':
+      return 'AI classified reference as non-physical';
+    case 'uncertainty_confirmation_requested':
+      return 'Arrival uncertain — awaiting user confirmation';
+    case 'manual_override_lock':
+    case 'manual_override_requires_confirmed_arrival':
+    case 'manual_override_no_supporting_evidence':
+      return 'Manual location override held';
+    default:
+      return rule || 'Standard validation';
+  }
 }
 
 function getDetectionStatusMeta(status?: LocationDetectionStatus): {
@@ -119,6 +221,7 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
   activeStory,
   onApplyLocation,
   onOpenInitializeBackground,
+  onDismissPendingConfirmation,
   onClose,
 }) => {
   const allAvailableBackgrounds = useMemo(() => {
@@ -393,6 +496,52 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
             : undefined,
         manualLocationOverride: true,
       });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleConfirmPendingLocation = async () => {
+    const pendingConf = authoritativeLocation?.pendingConfirmation;
+    if (!pendingConf || isSaving) return;
+    setIsSaving(true);
+    try {
+      const matchedBg = resolveBackgroundAsset(
+        pendingConf.locationId,
+        pendingConf.locationName,
+        allAvailableBackgrounds
+      );
+      const org = matchedBg ? resolveBackgroundOrganization(matchedBg) : null;
+      const targetBgId =
+        matchedBg?.id || pendingConf.locationId || normalizeAssetSlug(pendingConf.locationName);
+      const matchedScene = findAuthoritativeSceneForPlay(bookScopedScenes, activeBook, {
+        explicitSceneId: pendingConf.sceneId,
+        backgroundId: targetBgId,
+        locationName: org?.physicalLocation || pendingConf.locationName,
+      });
+      await onApplyLocation({
+        locationName: org?.physicalLocation || pendingConf.locationName,
+        physicalLocationName: org?.physicalLocation || pendingConf.locationName,
+        visualVariant: org?.visualVariant,
+        category: org?.category,
+        locationDescription: pendingConf.locationDescription || matchedBg?.description,
+        backgroundId: targetBgId,
+        sceneId:
+          matchedScene && areLocationsEquivalent(matchedScene.backgroundId, targetBgId)
+            ? matchedScene.id
+            : undefined,
+        manualLocationOverride: false,
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleDismissPendingConfirmation = async () => {
+    if (!onDismissPendingConfirmation || isSaving) return;
+    setIsSaving(true);
+    try {
+      await onDismissPendingConfirmation();
     } finally {
       setIsSaving(false);
     }
@@ -700,12 +849,143 @@ export const SceneLocationModal: React.FC<SceneLocationModalProps> = ({
                   </span>
                 </div>
                 {lastDecision?.decisionReason && (
-                  <div className="sm:col-span-2 pt-1 border-t border-slate-800/70">
+                  <div className="sm:col-span-2 pt-1.5 border-t border-slate-800/70">
                     <span className="text-slate-500 text-[10px] mr-1.5">Evaluation:</span>
-                    <span className="text-slate-300">{lastDecision.decisionReason}</span>
+                    <span className="text-slate-200">{lastDecision.decisionReason}</span>
                   </div>
                 )}
+
+                {lastDecision &&
+                  (lastDecision.aiProposedTransition ||
+                    lastDecision.rejectionCategory ||
+                    lastDecision.requiresUserConfirmation ||
+                    lastDecision.supportingEvidence ||
+                    lastDecision.validationRule) && (
+                    <div
+                      data-testid="location-evaluation-diagnostics"
+                      className="sm:col-span-2 pt-2 border-t border-slate-800/70 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]"
+                    >
+                      {(lastDecision.aiProposedLocationName || lastDecision.aiProposedLocationId) && (
+                        <div>
+                          <span className="text-slate-500 block text-[10px]">
+                            Proposed Destination
+                          </span>
+                          <span className="text-slate-200 font-medium">
+                            {lastDecision.aiProposedLocationName || lastDecision.aiProposedLocationId}
+                          </span>
+                        </div>
+                      )}
+                      {lastDecision.evidenceSource && (
+                        <div>
+                          <span className="text-slate-500 block text-[10px]">Evidence Source</span>
+                          <span className="text-slate-200 font-medium">
+                            {formatEvidenceSourceLabel(lastDecision.evidenceSource)}
+                            {lastDecision.transitionStage
+                              ? ` · ${formatTransitionStageLabel(lastDecision.transitionStage)}`
+                              : ''}
+                          </span>
+                        </div>
+                      )}
+                      {lastDecision.aiInterpretation && (
+                        <div className="sm:col-span-2">
+                          <span className="text-slate-500 block text-[10px]">
+                            AI Interpretation
+                          </span>
+                          <span className="text-slate-300">{lastDecision.aiInterpretation}</span>
+                        </div>
+                      )}
+                      {lastDecision.supportingEvidence && (
+                        <div className="sm:col-span-2">
+                          <span className="text-slate-500 block text-[10px]">
+                            Supporting Story Evidence
+                          </span>
+                          <span className="text-slate-300 italic">
+                            &ldquo;{lastDecision.supportingEvidence}&rdquo;
+                          </span>
+                        </div>
+                      )}
+                      {lastDecision.validationRule && (
+                        <div>
+                          <span className="text-slate-500 block text-[10px]">Validation Rule</span>
+                          <span className="text-slate-200">
+                            {formatValidationRuleLabel(lastDecision.validationRule)}
+                          </span>
+                          <span className="block font-mono text-[10px] text-slate-500">
+                            {lastDecision.validationRule}
+                          </span>
+                        </div>
+                      )}
+                      {lastDecision.rejectionCategory && (
+                        <div>
+                          <span className="text-slate-500 block text-[10px]">
+                            Outcome Classification
+                          </span>
+                          <span
+                            className={`font-medium ${
+                              lastDecision.rejectionCategory === 'uncertainty_requires_confirmation'
+                                ? 'text-amber-300'
+                                : lastDecision.rejectionCategory === 'objective_structural_error'
+                                ? 'text-orange-300'
+                                : 'text-slate-300'
+                            }`}
+                          >
+                            {formatRejectionCategoryLabel(lastDecision.rejectionCategory)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
               </div>
+
+              {/* Actionable Uncertain Proposal Confirmation Callout */}
+              {authoritativeLocation?.pendingConfirmation && (
+                <div
+                  data-testid="location-pending-confirmation-callout"
+                  className="p-2.5 rounded-lg bg-amber-950/35 border border-amber-500/55 space-y-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <Compass className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5 min-w-0">
+                      <p className="text-[11px] font-semibold text-amber-200">
+                        Confirm possible move to &ldquo;
+                        {authoritativeLocation.pendingConfirmation.locationName}&rdquo;?
+                      </p>
+                      <p className="text-[11px] text-amber-200/80">
+                        {authoritativeLocation.pendingConfirmation.reason}
+                      </p>
+                      {authoritativeLocation.pendingConfirmation.supportingEvidence && (
+                        <p className="text-[10px] text-slate-300 italic pt-0.5">
+                          Evidence ({formatEvidenceSourceLabel(authoritativeLocation.pendingConfirmation.evidenceSource)}): &ldquo;
+                          {authoritativeLocation.pendingConfirmation.supportingEvidence}&rdquo;
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pl-6">
+                    <button
+                      type="button"
+                      data-testid="confirm-pending-location-btn"
+                      disabled={isSaving}
+                      onClick={handleConfirmPendingLocation}
+                      className="px-2.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/60 text-amber-200 font-semibold text-[11px] rounded-lg cursor-pointer inline-flex items-center gap-1"
+                    >
+                      <CheckCircle2 className="w-3 h-3" />
+                      Confirm &amp; Switch Location
+                    </button>
+                    {onDismissPendingConfirmation && (
+                      <button
+                        type="button"
+                        data-testid="dismiss-pending-location-btn"
+                        disabled={isSaving}
+                        onClick={handleDismissPendingConfirmation}
+                        className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] rounded-lg cursor-pointer"
+                      >
+                        Keep {displayCurrentPhysicalName}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Actionable Unmatched Destination Callout */}
               {authoritativeLocation?.unmatchedDestination && (

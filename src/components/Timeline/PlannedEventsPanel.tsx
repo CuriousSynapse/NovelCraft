@@ -10,6 +10,7 @@ import {
   Clock,
   Edit3,
   Flag,
+  Map as MapIcon,
   MapPin,
   Plus,
   RotateCcw,
@@ -23,10 +24,14 @@ import {
   BookRecord,
   BookTimeEngineState,
   ImportedStoryRecord,
+  MapLocationRecord,
   PlannedEventImportance,
   PlannedEventRecord,
   PlannedEventReminder,
 } from '../../types/vn';
+import { assetRepository } from '../../services/storage/assetRepository';
+import { listMapLocationsForBook } from '../../services/worldMapService';
+import { resolvePlannedEventMapLocation } from '../../services/worldMapGameplayService';
 import {
   classifyPlannedEventRelation,
   deletePlannedEventOnBook,
@@ -55,6 +60,7 @@ interface PlannedEventsPanelProps {
     updatedStory: ImportedStoryRecord
   ) => Promise<void> | void;
   onOpenEventLedger?: () => void;
+  onLocateOnMap?: (locationId: string) => void;
 }
 
 const IMPORTANCE_OPTIONS: Array<{
@@ -99,10 +105,12 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
   onUpdateBook,
   onUpdateBookAndStory,
   onOpenEventLedger,
+  onLocateOnMap,
 }) => {
   const [viewFilter, setViewFilter] = useState<PlannedEventsViewFilter>('upcoming');
   const [searchQuery, setSearchQuery] = useState('');
   const [importanceFilter, setImportanceFilter] = useState<PlannedEventImportance | 'all'>('all');
+  const [bookMapLocations, setBookMapLocations] = useState<MapLocationRecord[]>([]);
 
   // Form state (create / edit)
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -112,6 +120,7 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
   const [location, setLocation] = useState('');
+  const [mapLocationId, setMapLocationId] = useState('');
   const [participantsText, setParticipantsText] = useState('');
   const [description, setDescription] = useState('');
   const [importance, setImportance] = useState<PlannedEventImportance>('normal');
@@ -122,6 +131,25 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const allEvents = useMemo(() => getPlannedEventsForBook(book), [book]);
+
+  // Load book-scoped map locations so Planned Events can bind to stable MapLocationRecord IDs
+  React.useEffect(() => {
+    let cancelled = false;
+    listMapLocationsForBook(book.id, assetRepository)
+      .then((locs) => {
+        if (!cancelled) {
+          setBookMapLocations(
+            [...locs].sort((a, b) => a.name.localeCompare(b.name))
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setBookMapLocations([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [book.id]);
 
   // Reset form when switching books
   React.useEffect(() => {
@@ -190,6 +218,7 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
     setStartTime('');
     setEndTime('');
     setLocation('');
+    setMapLocationId('');
     setParticipantsText('');
     setDescription('');
     setImportance('normal');
@@ -205,6 +234,7 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
     setStartTime(event.startTime || '');
     setEndTime(event.endTime || '');
     setLocation(event.location || '');
+    setMapLocationId(event.mapLocationId || '');
     setParticipantsText((event.participants || []).join(', '));
     setDescription(event.description || '');
     setImportance(event.importance || 'normal');
@@ -225,6 +255,10 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
       return;
     }
 
+    const linkedMapLoc = mapLocationId
+      ? bookMapLocations.find((l) => l.id === mapLocationId) || null
+      : null;
+
     try {
       const { nextBook, event } = upsertPlannedEventOnBook(book, {
         id: editingId || undefined,
@@ -233,7 +267,8 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
         date: date.trim(),
         startTime: startTime.trim() || undefined,
         endTime: endTime.trim() || undefined,
-        location: location.trim() || undefined,
+        location: location.trim() || linkedMapLoc?.name || undefined,
+        mapLocationId: linkedMapLoc?.id || undefined,
         participants: normalizeParticipantsList(participantsText),
         description: description.trim() || undefined,
         importance,
@@ -490,14 +525,44 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-            {/* Location */}
-            <label className="md:col-span-4 space-y-1 text-xs">
-              <span className="text-slate-300 font-medium">Physical Location</span>
+            {/* Location (Map Location Link + Free-Text Display) */}
+            <div className="md:col-span-4 space-y-1 text-xs">
+              <span className="text-slate-300 font-medium block">Physical Location</span>
+              {bookMapLocations.length > 0 && (
+                <select
+                  value={mapLocationId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setMapLocationId(nextId);
+                    const found = bookMapLocations.find((l) => l.id === nextId);
+                    if (found) {
+                      setLocation(found.name);
+                    }
+                  }}
+                  aria-label="Link to World Map location"
+                  className="w-full h-8 px-2 rounded-lg bg-slate-950 border border-slate-700 focus:border-amber-500/60 focus:outline-none text-slate-100 text-xs"
+                >
+                  <option value="">-- Link to World Map location (optional) --</option>
+                  {bookMapLocations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}
+                    </option>
+                  ))}
+                </select>
+              )}
               <input
                 type="text"
                 list="planned-event-location-suggestions"
                 value={location}
-                onChange={(e) => setLocation(e.target.value)}
+                onChange={(e) => {
+                  setLocation(e.target.value);
+                  if (mapLocationId) {
+                    const linked = bookMapLocations.find((l) => l.id === mapLocationId);
+                    if (linked && linked.name.toLowerCase() !== e.target.value.trim().toLowerCase()) {
+                      setMapLocationId('');
+                    }
+                  }
+                }}
                 placeholder="e.g., Grand Hall, Lantern Inn"
                 className="w-full h-8 px-2.5 rounded-lg bg-slate-950 border border-slate-700 focus:border-amber-500/60 focus:outline-none text-slate-100 text-xs"
               />
@@ -506,7 +571,7 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
                   <option key={loc} value={loc} />
                 ))}
               </datalist>
-            </label>
+            </div>
 
             {/* Participants */}
             <label className="md:col-span-4 space-y-1 text-xs">
@@ -798,22 +863,38 @@ export const PlannedEventsPanel: React.FC<PlannedEventsPanelProps> = ({
                       </div>
 
                       {/* Metadata row: Location & Participants */}
-                      {(event.location || (event.participants && event.participants.length > 0)) && (
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
-                          {event.location && (
-                            <span className="inline-flex items-center gap-1">
-                              <MapPin className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
-                              <span>{event.location}</span>
-                            </span>
-                          )}
-                          {event.participants && event.participants.length > 0 && (
-                            <span className="inline-flex items-center gap-1">
-                              <Users className="w-3.5 h-3.5 text-cyan-400/80 shrink-0" />
-                              <span>{event.participants.join(', ')}</span>
-                            </span>
-                          )}
-                        </div>
-                      )}
+                      {(event.location || event.mapLocationId || (event.participants && event.participants.length > 0)) && (() => {
+                        const resolvedMapLoc = resolvePlannedEventMapLocation(event, bookMapLocations);
+                        const displayLocName = event.location || resolvedMapLoc?.name;
+                        return (
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
+                            {displayLocName && (
+                              <span className="inline-flex items-center gap-1.5">
+                                <MapPin className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+                                <span>{displayLocName}</span>
+                                {resolvedMapLoc && onLocateOnMap && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onLocateOnMap(resolvedMapLoc.id)}
+                                    data-testid={`locate-event-on-map-${event.id}`}
+                                    className="inline-flex items-center gap-1 text-[11px] text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer ml-1"
+                                    title={`Locate "${resolvedMapLoc.name}" on the World Map`}
+                                  >
+                                    <MapIcon className="w-3 h-3" />
+                                    <span>Locate on Map</span>
+                                  </button>
+                                )}
+                              </span>
+                            )}
+                            {event.participants && event.participants.length > 0 && (
+                              <span className="inline-flex items-center gap-1">
+                                <Users className="w-3.5 h-3.5 text-cyan-400/80 shrink-0" />
+                                <span>{event.participants.join(', ')}</span>
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {/* Notes / Description */}
                       {event.description && (

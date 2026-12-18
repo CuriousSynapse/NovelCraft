@@ -14,6 +14,10 @@ import {
   detectTextContradictionAgainstCanonFact,
   extractReferencedEntityNames,
 } from './canonFactsAuthority';
+import {
+  hasCodexContent,
+  validateTurnAgainstCodex,
+} from './bookCanonCodexService';
 
 const HOGWARTS_HOUSES = ['Gryffindor', 'Slytherin', 'Ravenclaw', 'Hufflepuff'] as const;
 
@@ -164,8 +168,9 @@ export function validateTurnAgainstCanon(params: {
       params.bookConfig.enabled &&
       params.bookConfig.adherenceMode !== 'disabled'
   );
+  const codexActive = hasCodexContent(params.bookConfig.codex);
 
-  if (!universeCanonActive && normalizedBookCanonRules.length === 0) {
+  if (!universeCanonActive && normalizedBookCanonRules.length === 0 && !codexActive) {
     return {
       validatedTurn: params.turn,
       report: {
@@ -396,6 +401,31 @@ export function validateTurnAgainstCanon(params: {
           .join('\n')}`
       : undefined;
 
+  // Run Book Canon Codex character & relationship consistency checks (asymmetry, invented history, attributes, knowledge boundaries)
+  let codexFeedback: string | undefined;
+  if (codexActive) {
+    const codexCheck = validateTurnAgainstCodex({
+      turn: workingTurn,
+      bookConfig: params.bookConfig,
+      storyMemory: params.storyMemory,
+      playerAction: params.playerAction,
+    });
+    if (codexCheck.contradictions.length > 0) {
+      const existingIds = new Set(contradictions.map((c) => c.id));
+      for (const item of codexCheck.contradictions) {
+        if (!existingIds.has(item.id)) {
+          contradictions.push(item);
+          unresolvedAmbiguousCount++;
+        }
+      }
+      codexFeedback = codexCheck.correctionFeedback;
+    }
+  }
+
+  const combinedCorrectionFeedback = [correctionFeedback, codexFeedback]
+    .filter(Boolean)
+    .join('\n\n') || undefined;
+
   return {
     validatedTurn: workingTurn,
     report: {
@@ -407,7 +437,7 @@ export function validateTurnAgainstCanon(params: {
       auOverridesRespectedCount,
     },
     requiresUserConfirmation: unresolvedAmbiguousCount > 0,
-    ...(correctionFeedback ? { correctionFeedback } : {}),
+    ...(combinedCorrectionFeedback ? { correctionFeedback: combinedCorrectionFeedback } : {}),
   };
 }
 

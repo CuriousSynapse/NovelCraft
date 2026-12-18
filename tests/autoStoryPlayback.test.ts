@@ -253,6 +253,7 @@ function createTurnHarness(params: {
   turn: StoryTurn;
   turnAudioKey?: string;
   fetchHandler?: (req: CapturedTtsRequest, init?: RequestInit) => Promise<Response>;
+  autoAdvanceOnTtsError?: boolean;
   errorFallbackAdvanceMs?: number;
   settings?: FishAudioStoredSettings;
 }) {
@@ -336,6 +337,7 @@ function createTurnHarness(params: {
       },
     },
     {
+      autoAdvanceOnTtsError: params.autoAdvanceOnTtsError,
       errorFallbackAdvanceMs: params.errorFallbackAdvanceMs ?? 40,
     }
   );
@@ -1197,6 +1199,7 @@ async function runTests() {
 
     const h = createTurnHarness({
       turn,
+      autoAdvanceOnTtsError: true,
       errorFallbackAdvanceMs: 25,
       fetchHandler: async (req) => {
         callNum++;

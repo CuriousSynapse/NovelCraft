@@ -6,6 +6,7 @@ import {
   TurnInteractionDecisionRecord,
 } from '../types/vn';
 import { normalizeComparisonKey } from './assetMatcher';
+import { isInteractionCompatibleWithAuthoritativeLocation } from './interactionDetectionService';
 
 export const MANUAL_INTERACTION_OVERRIDE_STORAGE_KEY =
   'novelcraft_interaction_manual_overrides_v1';
@@ -337,8 +338,10 @@ export function resolveEffectiveInteractionWithOverride(params: {
   currentTurnId?: string | null;
   currentSegmentIndex?: number;
   currentSceneId?: string | null;
+  currentSceneName?: string | null;
   currentBackgroundId?: string | null;
   currentLocationName?: string | null;
+  currentNarration?: string;
   sceneTransition?: boolean;
   sceneTransitionReason?: string | null;
   manualLocationOverride?: boolean;
@@ -354,8 +357,10 @@ export function resolveEffectiveInteractionWithOverride(params: {
     currentTurnId,
     currentSegmentIndex = 0,
     currentSceneId,
+    currentSceneName,
     currentBackgroundId,
     currentLocationName,
+    currentNarration = '',
     sceneTransition = false,
     sceneTransitionReason,
     manualLocationOverride = false,
@@ -473,16 +478,53 @@ export function resolveEffectiveInteractionWithOverride(params: {
     };
   }
 
-  // Default: automatic detection result
-  const autoSource = autoActiveInteraction ? 'automatic' : 'none';
-  return {
-    activeInteraction: autoActiveInteraction,
-    decision: autoDecision
-      ? {
-          ...autoDecision,
+  // Default: automatic detection result — enforce authoritative physical location & visual compatibility
+  // on automatic Type B (full_scene) assets so a stale full-scene image can never survive an incompatible location.
+  let safeAutoInteraction = autoActiveInteraction;
+  let safeAutoDecision = autoDecision
+    ? {
+        ...autoDecision,
+        overrideActive: false,
+      }
+    : null;
+
+  if (safeAutoInteraction?.interactionType === 'full_scene' && safeAutoInteraction.interactionId) {
+    const matchedAutoAsset = allInteractions.find(
+      (item) => item.id === safeAutoInteraction!.interactionId
+    );
+    if (matchedAutoAsset) {
+      const compat = isInteractionCompatibleWithAuthoritativeLocation({
+        interaction: matchedAutoAsset,
+        currentLocationName,
+        currentBackgroundId,
+        currentSceneName,
+        narration: currentNarration,
+      });
+      if (!compat.compatible) {
+        safeAutoInteraction = null;
+        safeAutoDecision = {
+          ...(safeAutoDecision || {}),
+          action: 'end',
+          interactionId: matchedAutoAsset.id,
+          interactionName: matchedAutoAsset.name,
+          interactionType: matchedAutoAsset.type,
+          source: 'lifecycle_end',
+          reason:
+            compat.reason ||
+            `Cleared Type B full-scene asset "${matchedAutoAsset.name}" because it does not match the current authoritative physical location.`,
+          currentSceneLocation:
+            currentLocationName || currentBackgroundId || currentSceneName || undefined,
+          activationSucceeded: false,
           overrideActive: false,
-        }
-      : null,
+        };
+      }
+    }
+  }
+
+  const autoSource = safeAutoInteraction ? 'automatic' : 'none';
+  return {
+    activeInteraction: safeAutoInteraction,
+    decision: safeAutoDecision,
     selectionSource: autoSource,
     overrideActive: false,
     releasedOverride,

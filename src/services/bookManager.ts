@@ -14,6 +14,7 @@ import {
   StoryBiblePolicy,
   SerializedCustomFontExport,
   SerializedInteractionAssetExport,
+  SerializedWorldMapExport,
   DiaryEntry,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
@@ -30,6 +31,7 @@ import {
   serializeCharacterForExport,
   deserializeCharacterFromImport,
 } from './characterAgeService';
+import { remapBookCanonCodex } from './bookCanonCodexService';
 import {
   deleteBookPrivateInteractions,
   deserializeInteractionFromImport,
@@ -38,6 +40,15 @@ import {
   remapInteractionParticipantIds,
   serializeInteractionForExport,
 } from './interactionAssetService';
+import {
+  deleteAllMapDataForBook,
+  importBookMapBundle,
+  listMapLocationsForBook,
+  listMapMarkersForBook,
+  listWorldMapsForBook,
+  serializeWorldMapForExport,
+} from './worldMapService';
+import { remapBookWorldMapState } from './worldMapGameplayService';
 import { filterScenesForBook } from './scenePersistenceService';
 import {
   deleteAllDiaryEntriesForBook,
@@ -45,6 +56,7 @@ import {
   getBookDiaryEntries,
   saveDiaryEntryRecord,
 } from './diaryService';
+import { remapBookVoiceRouting } from '../config/characterVoices';
 import {
   importSerializedCustomFont,
   listCustomFonts,
@@ -511,6 +523,63 @@ export class BookManagerService {
       };
     }
 
+    // Duplicate book-scoped World Maps, Independent Locations, and Markers with fresh IDs
+    let duplicatedLocationIdMap: Record<string, string> = {};
+    const [sourceMaps, sourceLocations, sourceMarkers] = await Promise.all([
+      listWorldMapsForBook(sourceBook.id, repo),
+      listMapLocationsForBook(sourceBook.id, repo),
+      listMapMarkersForBook(sourceBook.id, repo),
+    ]);
+    if (sourceMaps.length > 0 || sourceLocations.length > 0 || sourceMarkers.length > 0) {
+      const serializedMaps: SerializedWorldMapExport[] = [];
+      for (const wm of sourceMaps) {
+        const serialized = await serializeWorldMapForExport(wm, repo);
+        if (serialized) serializedMaps.push(serialized);
+      }
+      const dupMapResult = await importBookMapBundle({
+        targetBookId: newBookId,
+        shouldRemapIds: true,
+        worldMaps: serializedMaps,
+        mapLocations: sourceLocations,
+        mapMarkers: sourceMarkers,
+        sceneIdMap: {},
+        bgIdMap: {},
+        timestamp,
+        repo,
+      });
+      duplicatedLocationIdMap = dupMapResult.locationIdMap;
+    }
+
+    const remappedDupWorldMapState = remapBookWorldMapState(sourceBook.worldMapState, {
+      targetBookId: newBookId,
+      locationIdMap: duplicatedLocationIdMap,
+      regenerateConnectionIds: true,
+    });
+    const remappedDupPlannedEvents = sourceBook.plannedEvents?.length
+      ? normalizePlannedEventsForBook(
+          sourceBook.plannedEvents.map((ev) => ({
+            ...ev,
+            ...(ev.mapLocationId
+              ? { mapLocationId: duplicatedLocationIdMap[ev.mapLocationId] || ev.mapLocationId }
+              : {}),
+          })),
+          newBookId,
+          sourceBook.storyTimeline?.currentStoryYear
+        )
+      : undefined;
+    const remappedDupAuthLocation = sourceBook.authoritativeLocation
+      ? {
+          ...sourceBook.authoritativeLocation,
+          ...(sourceBook.authoritativeLocation.mapLocationId
+            ? {
+                mapLocationId:
+                  duplicatedLocationIdMap[sourceBook.authoritativeLocation.mapLocationId] ||
+                  sourceBook.authoritativeLocation.mapLocationId,
+              }
+            : {}),
+        }
+      : undefined;
+
     const newBook: BookRecord = {
       ...sourceBook,
       id: newBookId,
@@ -536,15 +605,9 @@ export class BookManagerService {
             canonSettings: JSON.parse(JSON.stringify(sourceBook.canonSettings)),
           }
         : {}),
-      ...(sourceBook.plannedEvents?.length
-        ? {
-            plannedEvents: normalizePlannedEventsForBook(
-              sourceBook.plannedEvents,
-              newBookId,
-              sourceBook.storyTimeline?.currentStoryYear
-            ),
-          }
-        : {}),
+      ...(remappedDupPlannedEvents ? { plannedEvents: remappedDupPlannedEvents } : {}),
+      ...(remappedDupWorldMapState ? { worldMapState: remappedDupWorldMapState } : {}),
+      ...(remappedDupAuthLocation ? { authoritativeLocation: remappedDupAuthLocation } : {}),
     };
 
     await repo.saveImportedStory(newStory);
@@ -570,10 +633,26 @@ export class BookManagerService {
       throw new Error(`Linked story record not found for book: ${bookId}`);
     }
 
+    // Gather book-scoped Hierarchical World Maps, Independent Locations, and Normalized Markers
+    // first so any Location Assets linked from map locations are guaranteed to be packaged.
+    const [bookMaps, bookLocations, bookMarkers] = await Promise.all([
+      listWorldMapsForBook(book.id, repo),
+      listMapLocationsForBook(book.id, repo),
+      listMapMarkersForBook(book.id, repo),
+    ]);
+    const mapReferencedBgIds = new Set<string>();
+    for (const loc of bookLocations) {
+      if (loc.visualAssetId) mapReferencedBgIds.add(loc.visualAssetId);
+      for (const vid of loc.visualAssetIds || []) {
+        if (vid) mapReferencedBgIds.add(vid);
+      }
+    }
+
     // Gather backgrounds linked to or owned by this book
     const allBgs = await repo.getBackgrounds();
     const relevantBgs = allBgs.filter((bg) => {
       if (bg.bookId === book.id) return true;
+      if (mapReferencedBgIds.has(bg.id)) return true;
       if (book.backgroundIds?.length) return book.backgroundIds.includes(bg.id);
       return isBackgroundAccessibleToBook(bg, book);
     });
@@ -651,6 +730,14 @@ export class BookManagerService {
       plannedEvents.length > 0 ? { ...book, plannedEvents } : book;
     const exportedBook: BookRecord = sanitizeBookForCloud(bookWithEvents);
 
+    const packagedWorldMaps: SerializedWorldMapExport[] = [];
+    for (const wm of bookMaps) {
+      const serializedMap = await serializeWorldMapForExport(wm, repo);
+      if (serializedMap) {
+        packagedWorldMaps.push(serializedMap);
+      }
+    }
+
     return {
       version: 1,
       type: 'novelcraft_book_package',
@@ -665,6 +752,9 @@ export class BookManagerService {
       ...(customFonts.length > 0 ? { customFonts } : {}),
       ...(diaryBackgroundBase64 ? { diaryBackgroundBase64 } : {}),
       ...(plannedEvents.length > 0 ? { plannedEvents } : {}),
+      ...(packagedWorldMaps.length > 0 ? { worldMaps: packagedWorldMaps } : {}),
+      ...(bookLocations.length > 0 ? { mapLocations: bookLocations } : {}),
+      ...(bookMarkers.length > 0 ? { mapMarkers: bookMarkers } : {}),
     };
   }
 
@@ -927,6 +1017,23 @@ export class BookManagerService {
       }
     }
 
+    // Restore book-scoped hierarchical world maps, independent locations, and normalized markers
+    let importedMapLocationIdMap: Record<string, string> = {};
+    if (pkg.worldMaps?.length || pkg.mapLocations?.length || pkg.mapMarkers?.length) {
+      const importedMapResult = await importBookMapBundle({
+        targetBookId: bookId,
+        shouldRemapIds: shouldRename,
+        worldMaps: pkg.worldMaps,
+        mapLocations: pkg.mapLocations,
+        mapMarkers: pkg.mapMarkers,
+        sceneIdMap,
+        bgIdMap,
+        timestamp,
+        repo,
+      });
+      importedMapLocationIdMap = importedMapResult.locationIdMap;
+    }
+
     // Remap continuationPoint references if any asset IDs were deduplicated or re-scoped
     const remappedContinuationBg =
       bgIdMap[pkg.story.continuationPoint?.backgroundId] ||
@@ -1079,7 +1186,15 @@ export class BookManagerService {
     const restoredPlannedEvents =
       Array.isArray(rawImportedPlannedEvents) && rawImportedPlannedEvents.length > 0
         ? normalizePlannedEventsForBook(
-            rawImportedPlannedEvents,
+            rawImportedPlannedEvents.map((ev) => ({
+              ...ev,
+              ...(ev.mapLocationId
+                ? {
+                    mapLocationId:
+                      importedMapLocationIdMap[ev.mapLocationId] || ev.mapLocationId,
+                  }
+                : {}),
+            })),
             bookId,
             pkg.book.storyTimeline?.currentStoryYear
           )
@@ -1112,6 +1227,11 @@ export class BookManagerService {
                 })),
               }
             : {}),
+          ...(pkg.book.canonSettings.codex
+            ? {
+                codex: remapBookCanonCodex(pkg.book.canonSettings.codex, charIdMap),
+              }
+            : {}),
         }
       : undefined;
 
@@ -1135,6 +1255,48 @@ export class BookManagerService {
                       }
                     : {}),
                 },
+              }
+            : {}),
+        }
+      : undefined;
+
+    const remappedVoiceRouting = remapBookVoiceRouting(
+      pkg.book.voiceRouting,
+      charIdMap
+    );
+
+    const remappedWorldMapState = remapBookWorldMapState(pkg.book.worldMapState, {
+      targetBookId: bookId,
+      locationIdMap: importedMapLocationIdMap,
+      characterIdMap: charIdMap,
+      regenerateConnectionIds: shouldRename,
+    });
+
+    const remappedAuthoritativeLocation = pkg.book.authoritativeLocation
+      ? {
+          ...pkg.book.authoritativeLocation,
+          locationId:
+            bgIdMap[pkg.book.authoritativeLocation.locationId] ||
+            pkg.book.authoritativeLocation.locationId,
+          ...(pkg.book.authoritativeLocation.backgroundId
+            ? {
+                backgroundId:
+                  bgIdMap[pkg.book.authoritativeLocation.backgroundId] ||
+                  pkg.book.authoritativeLocation.backgroundId,
+              }
+            : {}),
+          ...(pkg.book.authoritativeLocation.sceneId
+            ? {
+                sceneId:
+                  sceneIdMap[pkg.book.authoritativeLocation.sceneId] ||
+                  pkg.book.authoritativeLocation.sceneId,
+              }
+            : {}),
+          ...(pkg.book.authoritativeLocation.mapLocationId
+            ? {
+                mapLocationId:
+                  importedMapLocationIdMap[pkg.book.authoritativeLocation.mapLocationId] ||
+                  pkg.book.authoritativeLocation.mapLocationId,
               }
             : {}),
         }
@@ -1167,6 +1329,11 @@ export class BookManagerService {
         ? { canonSettings: restoredCanonSettings }
         : {}),
       ...(remappedAiDirection !== undefined ? { aiDirection: remappedAiDirection } : {}),
+      ...(remappedVoiceRouting !== undefined ? { voiceRouting: remappedVoiceRouting } : {}),
+      ...(remappedWorldMapState !== undefined ? { worldMapState: remappedWorldMapState } : {}),
+      ...(remappedAuthoritativeLocation !== undefined
+        ? { authoritativeLocation: remappedAuthoritativeLocation }
+        : {}),
       ...(typeof pkg.book.displayPlayerSprite === 'boolean'
         ? { displayPlayerSprite: pkg.book.displayPlayerSprite }
         : {}),
@@ -1288,6 +1455,13 @@ export class BookManagerService {
       await deleteBookPrivateInteractions(bookId, repo);
     } catch (interErr) {
       console.warn(`Could not delete book-private interactions for book ${bookId}:`, interErr);
+    }
+
+    // 4b. Delete book-scoped world maps, locations, and markers (preserving other books & shared blobs)
+    try {
+      await deleteAllMapDataForBook(bookId, repo);
+    } catch (mapErr) {
+      console.warn(`Could not delete world map records for book ${bookId}:`, mapErr);
     }
 
     // 5. Delete the book record from storage

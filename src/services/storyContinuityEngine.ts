@@ -31,6 +31,12 @@ import { extractStructuredAttributesFromText } from './playerCharacterProfileSer
 import type { ScheduleResolutionResult } from './scheduleEngineService';
 import { deriveWeekdayFromDate, formatDisplayDateFromIso } from './timeEngineService';
 import { buildPlannedEventsPromptSection } from './plannedEventsService';
+import {
+  ConversationHistoryBeatLike,
+  detectOffTopicMemoryHijack,
+  detectSupersededRelationshipRegression,
+} from './conversationContinuityService';
+import { detectFabricatedProtagonistHistoryAndAgencyViolation } from './playerFactAuthorityService';
 
 export interface PlayerIdentityContext {
   protagonistName: string;
@@ -52,7 +58,11 @@ export interface ContinuityValidationIssue {
     | 'reasked_settled_identity'
     | 'epistemic_boundary_breach'
     | 'temporal_misattribution'
-    | 'schedule_contradiction';
+    | 'schedule_contradiction'
+    | 'off_topic_memory_hijack'
+    | 'superseded_relationship_regression'
+    | 'unprompted_protagonist_dialogue_agency'
+    | 'fabricated_protagonist_personal_history';
   severity: 'error' | 'warning';
   message: string;
   excerpt?: string;
@@ -1339,6 +1349,8 @@ export function validateTurnContinuityAndPerspective(params: {
   characters?: CharacterAsset[];
   characterProfiles?: CharacterFact[];
   storyBibleText?: string;
+  playerAction?: string;
+  recentHistory?: ConversationHistoryBeatLike[];
 }): ContinuityValidationResult {
   const issues: ContinuityValidationIssue[] = [];
   const fullText = getAllProseAndDialogueText(params.turn);
@@ -1707,12 +1719,115 @@ export function validateTurnContinuityAndPerspective(params: {
     }
   }
 
+  // 8. Off-Topic Story Memory Hijack Check:
+  // Detect when a character ignores the player's latest statement / active conversational topic
+  // and abruptly pivots to an unrelated older Story Memory event or unresolved conflict.
+  const presentNamesForContinuity = Array.from(
+    new Set(
+      [
+        ...(params.turn.characters || []).map((c) => c.characterName || c.characterId),
+        ...spokenLines.map((l) => l.speaker),
+        ...(identity.protagonistName ? [identity.protagonistName] : []),
+      ]
+        .map((n) => (n || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const allKnownNamesForContinuity = Array.from(
+    new Set(
+      [
+        ...(params.characters || []).map((c) => c.name),
+        ...presentNamesForContinuity,
+        ...(memory?.relationships || []).flatMap((r) => r.participants || []),
+        ...(memory?.events || []).flatMap((e) => e.participants || []),
+      ]
+        .map((n) => (n || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  const extraCorrectionBlocks: string[] = [];
+  if (memory && (params.playerAction || (params.recentHistory && params.recentHistory.length > 0))) {
+    const hijackCheck = detectOffTopicMemoryHijack({
+      turn: params.turn,
+      storyMemory: memory,
+      playerAction: params.playerAction,
+      recentHistory: params.recentHistory,
+      presentCharacterNames: presentNamesForContinuity,
+      allKnownCharacterNames: allKnownNamesForContinuity,
+      protagonistName: identity.protagonistName,
+    });
+    if (hijackCheck.detected && hijackCheck.reason) {
+      issues.push({
+        code: 'off_topic_memory_hijack',
+        severity: 'error',
+        message: hijackCheck.reason,
+        excerpt: hijackCheck.hijackedMemorySummary?.slice(0, 140),
+      });
+      if (hijackCheck.correctionFeedback) {
+        extraCorrectionBlocks.push(hijackCheck.correctionFeedback);
+      }
+    }
+  }
+
+  // 9. Superseded Relationship Dilemma Regression Check:
+  // Detect when dialogue treats an already-superseded romantic choice/dilemma as still open
+  // despite a later chronological relationship decision/established relationship.
+  if (memory) {
+    const relRegressionCheck = detectSupersededRelationshipRegression({
+      turn: params.turn,
+      storyMemory: memory,
+      knownCharacterNames: allKnownNamesForContinuity,
+    });
+    if (relRegressionCheck.detected && relRegressionCheck.reason) {
+      issues.push({
+        code: 'superseded_relationship_regression',
+        severity: 'error',
+        message: relRegressionCheck.reason,
+        excerpt: relRegressionCheck.supersededSummary?.slice(0, 140),
+      });
+      if (relRegressionCheck.correctionFeedback) {
+        extraCorrectionBlocks.push(relRegressionCheck.correctionFeedback);
+      }
+    }
+  }
+
+  // 10. Player-Character Fact Authority & Agency Check:
+  // Detect fabricated unestablished personal/family history attributed to the protagonist
+  // and unprompted AI-manufactured spoken dialogue for the player character.
+  const playerAuthorityViolations = detectFabricatedProtagonistHistoryAndAgencyViolation({
+    turn: params.turn,
+    playerCharacterProfile: params.playerCharacterProfile,
+    activeBook: params.activeBook,
+    storyBibleText: params.storyBibleText,
+    storyMemory: memory,
+    playerAction: params.playerAction,
+    recentHistory: params.recentHistory,
+    characters: params.characters,
+    protagonistName: identity.protagonistName,
+  });
+  for (const violation of playerAuthorityViolations) {
+    issues.push({
+      code: violation.code,
+      severity: 'error',
+      message: violation.message,
+      excerpt: violation.excerpt,
+    });
+    if (violation.correctionFeedback) {
+      extraCorrectionBlocks.push(violation.correctionFeedback);
+    }
+  }
+
   const correctionFeedback =
     issues.length > 0
       ? [
           '=== CONTINUITY & PERSPECTIVE CORRECTION REQUIRED (REGENERATE CLEANLY) ===',
           'Your previous draft had the following continuity/perspective errors that MUST be fixed:',
-          ...issues.map((iss, idx) => `${idx + 1}. [${iss.code}] ${iss.message}${iss.excerpt ? ` (Bad excerpt: "${iss.excerpt}")` : ''}`),
+          ...issues.map(
+            (iss, idx) =>
+              `${idx + 1}. [${iss.code}] ${iss.message}${iss.excerpt ? ` (Excerpt: "${iss.excerpt}")` : ''}`
+          ),
+          ...(extraCorrectionBlocks.length > 0 ? ['\n' + extraCorrectionBlocks.join('\n\n')] : []),
           'Rewrite the entire JSON response correcting these exact issues while advancing the scene naturally.',
         ].join('\n')
       : '';

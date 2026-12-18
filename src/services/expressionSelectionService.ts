@@ -968,7 +968,60 @@ const GENUINE_SURPRISE_RE =
   /\b(gasp(?:s|ed|ing)?|wide[- ]eyed|stunned|shocked|startled|astonished|blink(?:s|ed)?\s+in\s+(?:surprise|disbelief)|jaw\s+drop(?:s|ped)?|caught\s+off\s+guard|frozen\s+in\s+shock|what\?!|no\s+way!|impossible!)\b/i;
 
 const GENUINE_ANGER_RE =
-  /\b(furious|glar(?:es|ed|ing)|scowl(?:s|ed|ing)|snarl(?:s|ed|ing)|shout(?:s|ed|ing)?|yell(?:s|ed|ing)?|snap(?:s|ped)?\s+(?:back|angrily|sharply)|clench(?:es|ed|ing)\s+(?:your|her|his|their)\s+(?:jaw|fists?)|anger\s+flares?|outraged|defiant(?:ly)?|how\s+dare\s+you|enough!|seething|livid|rage)\b/i;
+  /\b(furious(?:ly)?|glar(?:es|ed|ing)|scowl(?:s|ed|ing)|snarl(?:s|ed|ing)|snap(?:s|ped)?\s+(?:back|angrily|sharply)|clench(?:es|ed|ing)\s+(?:your|her|his|their)\s+(?:jaw|fists?)|anger\s+flares?|outraged|defiant(?:ly)?|how\s+dare\s+you|enough!|seething|livid|rage|angrily|slams?\s+(?:his|her|their|your)\s+(?:palm|hand|fist))\b/i;
+
+const SPOKEN_SPEAKER_ANGER_RE =
+  /\b(?:how\s+dare\s+you\b|enough!|get\s+out!|shut\s+up(?:!|\b)|stay\s+(?:away|back)\s+from\s+me!|don't\s+touch\s+me!|you\s+ruined\b[^.!?\n]*!|i(?:'m|\s+am)\s+(?:so\s+|really\s+|truly\s+)?(?:angry|furious|livid|enraged|mad\s+at\s+you|sick\s+of\s+this)\b)/i;
+
+const NEGATED_SPEAKER_ANGER_RE =
+  /\b(?:i(?:'m|\s+am)|we(?:'re|\s+are)|nobody(?:'s|\s+is)|no\s+one(?:'s|\s+is))\s+not\s+(?:angry|mad|furious|upset|yelling|shouting)\b/i;
+
+const THIRD_PARTY_OR_DISCUSSED_EMOTION_CLAUSE_RE =
+  /(?:\b(?:he|she|they|him|her|them|someone|everyone|anyone|people|nobody|no\s+one|[A-Z][a-z]{2,})(?:'ll|'s|'d|'re|\s+(?:will|would|might|could|may|is|was|were|are|gets?|got|becomes?|became|seems?|seemed|looks?|looked|sounds?|sounded|feels?|felt|stays?|stayed|grows?|grew))\s+(?:be\s+|get\s+|so\s+|very\s+|really\s+|pretty\s+|quite\s+|just\s+|still\s+|always\s+|probably\s+|likely\s+)?(?:angry|furious|mad|livid|seething|enraged|outraged|upset|frustrated|annoyed|irritated|sad|afraid|scared|terrified|worried|anxious|nervous|panicked|heartbroken|jealous|bitter|resentful|hostile|violent)\b|\b(?:his|her|their|someone's|[A-Z][a-z]{2,}'s)\s+(?:anger|fury|rage|temper|wrath|hatred|blame|fear|grief|sadness|frustration|resentment|hostility|outburst)\b|\b(?:he|she|they|[A-Z][a-z]{2,})\s+(?:hates?|hated|blames?|blamed|yelled|shouted|snapped|fought|attacked|screamed|cried|panicked|raged|fumed|stormed|glared|scowled)\b|\b(?:there\s+(?:was|were|is|will\s+be|might\s+be)\s+(?:a\s+|an\s+|some\s+|so\s+much\s+)?(?:violent\s+)?(?:fight|conflict|argument|attack|brawl|battle|violence|screaming|shouting|anger|hatred|blame|ambush))\b|\bpeople\s+were\s+(?:screaming|shouting|fighting|blaming|yelling|panicking)\b|\b(?:talk(?:ing|ed)?|speak(?:ing)?|hear(?:d|ing)?|read(?:ing)?|tell(?:ing)?|told|mention(?:ed|ing)?)\s+(?:about|of)\s+(?:the\s+|that\s+|a\s+|his\s+|her\s+|their\s+)?(?:fight|conflict|anger|fury|hatred|blame|argument|attack|violence)\b|\bnot\s+at\s+(?:her|him|them|you|me)\b|\bat\s+(?:himself|herself|themselves)\b)/i;
+
+/**
+ * Extracts only the clauses of spoken dialogue that express the SPEAKER'S OWN
+ * emotional state, excluding clauses where the speaker is describing another person's
+ * feelings, hypothetical reactions ("he'll be angry"), or discussing a tense/violent topic.
+ */
+export function extractSpeakerOwnDialogueClauses(dialogueText: string): {
+  speakerOwnText: string;
+  hasThirdPartyOrDiscussedEmotion: boolean;
+} {
+  if (!dialogueText || !dialogueText.trim()) {
+    return { speakerOwnText: '', hasThirdPartyOrDiscussedEmotion: false };
+  }
+  const sentences = dialogueText
+    .split(/(?<=[.!?…])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const kept: string[] = [];
+  let hasThirdPartyOrDiscussedEmotion = false;
+
+  for (const sentence of sentences) {
+    const subClauses = sentence
+      .split(/\s*(?:;|—|--|,\s+(?=(?:he|she|they|him|her|his|their|people|someone|everyone|and\s+(?:he|she|they)|but\s+(?:not\s+at|he|she|they))\b))\s*/i)
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    for (const clause of subClauses) {
+      if (
+        THIRD_PARTY_OR_DISCUSSED_EMOTION_CLAUSE_RE.test(clause) ||
+        NEGATED_SPEAKER_ANGER_RE.test(clause)
+      ) {
+        hasThirdPartyOrDiscussedEmotion = true;
+        continue;
+      }
+      kept.push(clause);
+    }
+  }
+
+  return {
+    speakerOwnText: kept.join(' ').trim(),
+    hasThirdPartyOrDiscussedEmotion,
+  };
+}
 
 const GENUINE_FRUSTRATED_RE =
   /\b(frustrated|exasperated|irritated|annoyed|impatient(?:ly)?|sighs?\s+(?:heavily|in\s+exasperation|irritably)|pinch(?:es|ed)?\s+(?:the\s+bridge\s+of\s+)?(?:her|his|their|your)\s+nose|rubs?\s+(?:her|his|their|your)\s+temples|honestly!|for\s+heaven's\s+sake|not\s+again!)\b/i;
@@ -1004,7 +1057,7 @@ const GENUINE_CURIOUS_RE =
   /\b(curious(?:ly)?|intrigued|tilts?\s+(?:her|his|their|your)\s+head|studying\s+(?:him|her|them)|fascinated|fascinating|interesting|tell\s+me\s+more|how\s+does\s+that\s+work)\b/i;
 
 const CALM_EXPLANATORY_RE =
-  /\b(perfectly\s+reasonable|reasonable\s+exercise|makes\s+sense|naturally|of\s+course|obviously|simply|in\s+principle|the\s+reason\s+is|great\s+deal\s+(?:harder|easier)|standard\s+(?:practice|theory|rule|exercise)|textbook|precisely|exactly\s+so|calmly|matter[- ]of[- ]factly|patiently|steadily|evenly|quietly\s+explains|explains|points?\s+out|notes?\s+calmly|reminds?|confident(?:ly)?|assured(?:ly)?|composed)\b/i;
+  /\b(perfectly\s+reasonable|reasonable\s+exercise|makes\s+sense|naturally|of\s+course|obviously|simply|in\s+principle|the\s+reason\s+is|great\s+deal\s+(?:harder|easier)|standard\s+(?:practice|theory|rule|exercise)|textbook|precisely|exactly\s+so|calmly|matter[- ]of[- ]factly|patiently|steadily|evenly|quietly\s+explains|explains|points?\s+out|notes?\s+calmly|reminds?|confident(?:ly)?|assured(?:ly)?|composed|being\s+plain|plainly|deliberately|measured\s+(?:tone|voice))\b/i;
 
 const CALM_DISAGREEMENT_RE =
   /\b(not\s+quite|actually,|i\s+don't\s+think|i\s+disagree|that\s+isn't|that's\s+not\s+(?:true|right|accurate|how)|not\s+necessarily|hardly|on\s+the\s+contrary)\b/i;
@@ -1012,6 +1065,7 @@ const CALM_DISAGREEMENT_RE =
 /**
  * Analyzes ONLY a character's own dialogue + character-attributable narration.
  * Never infers confusion from "?" alone, never conflates grin/smile/laugh/raised_eyebrow,
+ * never misattributes a third party's described emotion ("he'll be angry") to the speaker,
  * and never infers sadness from a tense scene backdrop.
  */
 export function analyzeCharacterBeatEmotion(params: {
@@ -1020,6 +1074,8 @@ export function analyzeCharacterBeatEmotion(params: {
 }): BeatEmotionAnalysis {
   const dlg = (params.dialogueText || '').trim();
   const act = (params.characterActionText || '').trim();
+  const { speakerOwnText } = extractSpeakerOwnDialogueClauses(dlg);
+  const speakerAttributedCombined = [speakerOwnText, act].filter(Boolean).join(' ').trim();
   const combined = [dlg, act].filter(Boolean).join(' ').trim();
 
   if (!combined) {
@@ -1045,22 +1101,30 @@ export function analyzeCharacterBeatEmotion(params: {
   }
 
   const hasConcealedOrSarcasticCue = CONCEALED_OR_SARCASM_RE.test(combined);
-  const hasConfusionCue = GENUINE_CONFUSION_RE.test(combined);
-  const hasNervousCue = GENUINE_NERVOUS_RE.test(combined);
-  const hasEmbarrassedCue = GENUINE_EMBARRASSED_RE.test(combined);
-  const hasSurpriseCue = GENUINE_SURPRISE_RE.test(combined);
-  const hasAngerCue = GENUINE_ANGER_RE.test(combined);
-  const hasFrustratedCue = GENUINE_FRUSTRATED_RE.test(combined);
-  const hasSadnessCue = GENUINE_SAD_RE.test(combined);
-  const hasAffectionateCue = GENUINE_AFFECTIONATE_RE.test(combined);
-  const hasLaughCue = GENUINE_LAUGH_RE.test(combined);
-  const hasGrinCue = GENUINE_GRIN_RE.test(combined);
-  const hasSmirkCue = GENUINE_SMIRK_RE.test(combined);
-  const hasSmileCue = !hasConcealedOrSarcasticCue && GENUINE_SMILE_RE.test(combined);
-  const hasAmusedCue = GENUINE_AMUSED_RE.test(combined);
-  const hasHappyCue = GENUINE_HAPPY_RE.test(combined);
-  const hasRaisedEyebrowCue = GENUINE_RAISED_EYEBROW_RE.test(combined);
-  const hasCuriousCue = GENUINE_CURIOUS_RE.test(combined);
+  const hasConfusionCue = GENUINE_CONFUSION_RE.test(speakerAttributedCombined);
+  const hasNervousCue = GENUINE_NERVOUS_RE.test(speakerAttributedCombined);
+  const hasEmbarrassedCue = GENUINE_EMBARRASSED_RE.test(speakerAttributedCombined);
+  const hasSurpriseCue = GENUINE_SURPRISE_RE.test(speakerAttributedCombined);
+  const hasAngerCue =
+    GENUINE_ANGER_RE.test(act) ||
+    (!NEGATED_SPEAKER_ANGER_RE.test(dlg) &&
+      (SPOKEN_SPEAKER_ANGER_RE.test(speakerOwnText) ||
+        (speakerOwnText.length > 0 &&
+          /\b(glar(?:es|ed|ing)|scowl(?:s|ed|ing)|snarl(?:s|ed|ing)|how\s+dare\s+you|enough!)\b/i.test(
+            speakerOwnText
+          ))));
+  const hasFrustratedCue = GENUINE_FRUSTRATED_RE.test(speakerAttributedCombined);
+  const hasSadnessCue = GENUINE_SAD_RE.test(speakerAttributedCombined);
+  const hasAffectionateCue = GENUINE_AFFECTIONATE_RE.test(speakerAttributedCombined);
+  const hasLaughCue = GENUINE_LAUGH_RE.test(speakerAttributedCombined);
+  const hasGrinCue = GENUINE_GRIN_RE.test(speakerAttributedCombined);
+  const hasSmirkCue = GENUINE_SMIRK_RE.test(speakerAttributedCombined);
+  const hasSmileCue =
+    !hasConcealedOrSarcasticCue && GENUINE_SMILE_RE.test(speakerAttributedCombined);
+  const hasAmusedCue = GENUINE_AMUSED_RE.test(speakerAttributedCombined);
+  const hasHappyCue = GENUINE_HAPPY_RE.test(speakerAttributedCombined);
+  const hasRaisedEyebrowCue = GENUINE_RAISED_EYEBROW_RE.test(speakerAttributedCombined);
+  const hasCuriousCue = GENUINE_CURIOUS_RE.test(speakerAttributedCombined);
 
   const hasDistressOrConfusionCue =
     hasConfusionCue || hasNervousCue || hasEmbarrassedCue;
@@ -1132,12 +1196,19 @@ export function analyzeCharacterBeatEmotion(params: {
   // Physical facial actions explicitly attributed to this character in narration (`act`)
   // take precedence over incidental emotion words spoken inside dialogue (e.g. "when you're startled!").
   const detectFromSource = (
-    src: string
+    src: string,
+    isDialogueSource: boolean
   ): { emotion: CanonicalEmotionalState; confidence: 'high' | 'medium' } | null => {
     if (!src) return null;
     if (GENUINE_EMBARRASSED_RE.test(src)) return { emotion: 'embarrassed', confidence: 'high' };
     if (GENUINE_SURPRISE_RE.test(src)) return { emotion: 'surprised', confidence: 'high' };
-    if (GENUINE_ANGER_RE.test(src)) return { emotion: 'angry', confidence: 'high' };
+    if (
+      isDialogueSource
+        ? !NEGATED_SPEAKER_ANGER_RE.test(dlg) && SPOKEN_SPEAKER_ANGER_RE.test(src)
+        : GENUINE_ANGER_RE.test(src)
+    ) {
+      return { emotion: 'angry', confidence: 'high' };
+    }
     if (GENUINE_SAD_RE.test(src)) return { emotion: 'sad', confidence: 'high' };
     if (GENUINE_FRUSTRATED_RE.test(src)) return { emotion: 'frustrated', confidence: 'high' };
     if (GENUINE_CONFUSION_RE.test(src)) return { emotion: 'confused', confidence: 'high' };
@@ -1159,8 +1230,8 @@ export function analyzeCharacterBeatEmotion(params: {
   let detectedEmotion: CanonicalEmotionalState | null = null;
   let confidence: BeatEmotionAnalysis['confidence'] = 'none';
 
-  const actMatch = detectFromSource(act);
-  const dlgMatch = !actMatch ? detectFromSource(dlg) : null;
+  const actMatch = detectFromSource(act, false);
+  const dlgMatch = !actMatch ? detectFromSource(speakerOwnText, true) : null;
   const chosenCue = actMatch || dlgMatch;
 
   if (chosenCue) {

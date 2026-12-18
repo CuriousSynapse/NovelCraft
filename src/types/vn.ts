@@ -374,8 +374,10 @@ export interface PlannedEventRecord {
   startTime?: string;
   /** Optional 24-hour end time (HH:mm) */
   endTime?: string;
-  /** Optional physical location */
+  /** Optional physical location display text */
   location?: string;
+  /** Optional stable MapLocationRecord.id linking this planned event to the book's World Map */
+  mapLocationId?: string;
   /** Optional people/characters involved */
   participants?: string[];
   /** Optional description or additional notes */
@@ -559,6 +561,7 @@ export interface StructuredDialogueLine {
   characterId?: string;
   expression?: string;
   emotion?: string;
+  vocalDelivery?: string;
   protagonistExpression?: string;
   protagonistEmotion?: string;
 }
@@ -570,6 +573,7 @@ export interface StructuredStoryBlock {
   characterId?: string;
   expression?: string;
   emotion?: string;
+  vocalDelivery?: string;
   protagonistExpression?: string;
   protagonistEmotion?: string;
 }
@@ -592,6 +596,28 @@ export type LocationDetectionStatus =
   | 'uncertain'
   | 'unmatched_destination';
 
+export type LocationTransitionStage =
+  | 'location_mention'
+  | 'travel_intention'
+  | 'departure_or_movement'
+  | 'arrival'
+  | 'established_presence'
+  | 'memory_or_hypothetical'
+  | 'same_location'
+  | 'uncertain';
+
+export type LocationEvidenceSource =
+  | 'narration'
+  | 'dialogue'
+  | 'both'
+  | 'context'
+  | 'none';
+
+export type LocationRejectionCategory =
+  | 'objective_structural_error'
+  | 'semantic_non_transition'
+  | 'uncertainty_requires_confirmation';
+
 export interface SceneTransitionUpdate {
   transition: boolean;
   location: string;
@@ -600,6 +626,16 @@ export interface SceneTransitionUpdate {
   sceneDescription?: string;
   reason?: SceneTransitionReason;
   arrivalSegmentIndex?: number;
+  /** Semantic stage interpreted by the AI across narration, dialogue, and story context */
+  transitionStage?: LocationTransitionStage;
+  /** Where the supporting transition evidence originated */
+  evidenceSource?: LocationEvidenceSource;
+  /** Brief quote or factual summary of the story evidence supporting this interpretation */
+  supportingEvidence?: string;
+  /** Concise explanation of how the AI interpreted the movement/location context */
+  interpretation?: string;
+  /** Optional confidence signal from the AI */
+  confidence?: 'high' | 'medium' | 'low';
 }
 
 export interface ExplicitLocationTransitionTarget {
@@ -609,7 +645,19 @@ export interface ExplicitLocationTransitionTarget {
   sceneId?: string;
   description?: string;
   isInitialized: boolean;
-  source: 'scene' | 'background' | 'recent' | 'custom';
+  source: 'scene' | 'background' | 'recent' | 'custom' | 'map';
+  /** Optional stable MapLocationRecord.id for destination when initiated from or matched to the World Map */
+  mapLocationId?: string;
+  /** Optional stable MapLocationRecord.id of the departure location */
+  originMapLocationId?: string;
+  /** Ordered MapLocationRecord.id path for multi-step or direct route travel */
+  routeLocationIds?: string[];
+  /** Human-readable ordered location names along the selected route */
+  routeLocationNames?: string[];
+  /** Concise route summary (e.g., "Tower Courtyard -> Grand Staircase -> Observatory") */
+  routeSummary?: string;
+  /** Travel notes or constraints gathered along the selected route */
+  travelConstraints?: string[];
 }
 
 export type BeatCharacterPresenceSource =
@@ -654,6 +702,24 @@ export interface LocationTransitionDecisionRecord {
   aiProposedLocationName?: string;
   aiProposedTransition: boolean;
   aiProposedReason?: string;
+  /** AI's semantic interpretation of the proposed transition */
+  aiInterpretation?: string;
+  /** Classified semantic transition stage (mention, intention, departure, arrival, established presence, etc.) */
+  transitionStage?: LocationTransitionStage;
+  /** Whether supporting story evidence came from dialogue, narration, both, or broader context */
+  evidenceSource?: LocationEvidenceSource;
+  /** Concrete story excerpt/summary used to evaluate the proposal */
+  supportingEvidence?: string;
+  /** Exact application validation rule that accepted, held, or rejected the proposal */
+  validationRule?: string;
+  /** Distinguishes objective structural errors, semantic non-transitions, and genuine uncertainty */
+  rejectionCategory?: LocationRejectionCategory;
+  /** True when arrival is genuinely uncertain and the user should be offered confirmation */
+  requiresUserConfirmation?: boolean;
+  /** Objective check: whether the proposed destination exists in the active book */
+  destinationExistsInBook?: boolean;
+  /** Objective check: whether the proposed destination is consistent with the active book's location hierarchy */
+  hierarchyConsistent?: boolean;
   acceptedLocationId: string;
   acceptedLocationName: string;
   accepted: boolean;
@@ -686,6 +752,8 @@ export interface BookAuthoritativeLocationState {
   category?: string;
   locationDescription?: string;
   sceneId?: string;
+  /** Optional stable MapLocationRecord.id linked to the current authoritative physical location */
+  mapLocationId?: string;
   source: AuthoritativeLocationSource;
   overrideActive: boolean;
   version: number;
@@ -706,6 +774,20 @@ export interface BookAuthoritativeLocationState {
     destinationId?: string;
     destinationName: string;
     startedAt: number;
+  } | null;
+  pendingConfirmation?: {
+    locationId: string;
+    locationName: string;
+    backgroundId?: string;
+    sceneId?: string;
+    locationDescription?: string;
+    interpretation?: string;
+    aiInterpretation?: string;
+    supportingEvidence?: string;
+    evidenceSource?: LocationEvidenceSource;
+    validationRule?: string;
+    reason?: string;
+    detectedAt: number;
   } | null;
   unmatchedDestination?: {
     locationId: string;
@@ -775,6 +857,7 @@ export interface StoryBeatSegment {
   characterId?: string;
   expression?: string;
   emotion?: string;
+  vocalDelivery?: string;
   protagonistExpression?: string;
   protagonistEmotion?: string;
   sceneId?: string;
@@ -827,6 +910,8 @@ export interface StoryTurn {
   speaker: string;
   dialogue: string;
   narration?: string;
+  emotion?: string;
+  vocalDelivery?: string;
   protagonistExpression?: string;
   protagonistEmotion?: string;
   choices?: StoryChoice[];
@@ -1049,6 +1134,19 @@ export interface MemoryAgreementHistoryEntry {
   timestamp: number;
 }
 
+export type MemoryProvenance =
+  | 'player_input'
+  | 'verified_story_event'
+  | 'imported_canon'
+  | 'ai_claim_unverified'
+  | 'speculative';
+
+export type MemoryEpistemicStatus =
+  | 'occurred'
+  | 'character_belief'
+  | 'character_claim'
+  | 'uncertain';
+
 export interface StoryAgreementMemory {
   id: string;
   participants: string[];
@@ -1063,6 +1161,8 @@ export interface StoryAgreementMemory {
   sourceTurnIds: string[];
   sourceMessageIds: string[];
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
   chronologicalOrder?: number;
   sourceTurnIndex?: number;
@@ -1097,6 +1197,8 @@ export interface StoryFactMemory {
   sourceTurnIds: string[];
   sourceMessageIds: string[];
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
   chronologicalOrder?: number;
   sourceTurnIndex?: number;
@@ -1176,6 +1278,8 @@ export interface StoryEventMemory {
   sourceTurnIds: string[];
   sourceMessageIds: string[];
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
   chronologicalOrder?: number;
   sourceTurnIndex?: number;
@@ -1204,6 +1308,8 @@ export interface CharacterKnowledgeItem {
   temporalConfidence?: TemporalConfidence;
   temporalStatus?: EventTemporalStatus;
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
   chronologicalOrder?: number;
   extractedFromLegacy?: boolean;
@@ -1215,11 +1321,24 @@ export interface CharacterKnowledgeItem {
 export interface CharacterKnowledgeState {
   characterKey: string;
   characterId?: string;
+  /** Optional stable reference to BookCanonCodex character ID (avoids duplicating static canon profile) */
+  canonCharacterId?: string;
   characterName: string;
   knownFacts: CharacterKnowledgeItem[];
   beliefs: string[];
   unawareOf: string[];
   obligations: string[];
+  updatedAt: number;
+}
+
+export interface CharacterDynamicStateRecord {
+  canonCharacterId: string;
+  characterName: string;
+  currentEmotionalState?: string;
+  psychologicalShift?: string;
+  activeGoals?: string[];
+  recentDevelopments?: string[];
+  lastUpdatedTurnId?: string;
   updatedAt: number;
 }
 
@@ -1232,10 +1351,27 @@ export type RelationshipDevelopmentType =
   | 'shared_experience'
   | 'other';
 
+export type RelationshipStateKind =
+  | 'romantic_feeling'
+  | 'romantic_pursuit'
+  | 'established_relationship'
+  | 'rejected_advance'
+  | 'relationship_decision'
+  | 'unresolved_conflict'
+  | 'general';
+
 export interface RelationshipDevelopmentMemory {
   id: string;
   participants: [string, string];
+  /** Optional stable references to BookCanonCodex character & relationship IDs */
+  characterAId?: string;
+  characterBId?: string;
+  canonRelationshipId?: string;
   type: RelationshipDevelopmentType;
+  /** Structured facet distinguishing feelings, pursuit, established relationships, rejections, decisions, and conflicts */
+  stateKind?: RelationshipStateKind;
+  /** Optional lifecycle status (active, superseded by later decision, resolved, or background) */
+  relationshipStatus?: 'active' | 'superseded' | 'resolved' | 'background';
   summary: string;
   impact?: string;
   inBookDate?: string;
@@ -1246,6 +1382,8 @@ export interface RelationshipDevelopmentMemory {
   sourceTurnIds: string[];
   sourceMessageIds: string[];
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
   chronologicalOrder?: number;
   sourceTurnIndex?: number;
@@ -1270,6 +1408,8 @@ export interface TurnMemoryAgreementUpdateInput {
   inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
   temporalConfidence?: TemporalConfidence;
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
 }
 
@@ -1285,6 +1425,8 @@ export interface TurnMemoryFactUpdateInput {
   inBookTimeOfDay?: 'morning' | 'afternoon' | 'evening' | 'night';
   temporalConfidence?: TemporalConfidence;
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
 }
 
@@ -1310,6 +1452,8 @@ export interface TurnMemoryEventUpdateInput {
   isRecallOnly?: boolean;
   recalledBy?: string;
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
 }
 
@@ -1322,15 +1466,21 @@ export interface TurnMemoryCharacterKnowledgeInput {
   unawareOf?: string;
   obligation?: string;
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
 }
 
 export interface TurnMemoryRelationshipUpdateInput {
   participants: string[];
   type?: RelationshipDevelopmentType;
+  stateKind?: RelationshipStateKind;
+  relationshipStatus?: 'active' | 'superseded' | 'resolved' | 'background';
   summary: string;
   impact?: string;
   confidence?: MemoryConfidenceStatus;
+  provenance?: MemoryProvenance;
+  epistemicStatus?: MemoryEpistemicStatus;
   evidenceQuote?: string;
 }
 
@@ -1433,6 +1583,8 @@ export interface StoryMemoryState {
   facts: StoryFactMemory[];
   events: StoryEventMemory[];
   characterKnowledge: Record<string, CharacterKnowledgeState>;
+  /** Dynamic per-character emotional/psychological/goal state keyed by canonCharacterId */
+  characterDynamicStates?: Record<string, CharacterDynamicStateRecord>;
   relationships: RelationshipDevelopmentMemory[];
   historicalBackfill?: HistoricalMemoryBackfillState;
   preBackfillBackup?: Omit<StoryMemoryState, 'preBackfillBackup'>;
@@ -1639,6 +1791,176 @@ export interface RejectedAuSuggestionRecord {
   rejectedAt: number;
 }
 
+// =========================================================================
+// Book Canon: Structured Character & Relationship Codex
+// (Persistent entity-based per-book canon cleanly separated from dynamic StoryMemoryState)
+// =========================================================================
+
+export type CodexCharacterNarrativeRole =
+  | 'protagonist'
+  | 'deuteragonist'
+  | 'antagonist'
+  | 'mentor'
+  | 'ally'
+  | 'rival'
+  | 'supporting'
+  | 'recurring'
+  | 'minor'
+  | 'other';
+
+export type CodexRecordProvenance =
+  | 'manual'
+  | 'migrated_asset'
+  | 'migrated_story_bible'
+  | 'migrated_canon_collection'
+  | 'migrated_continuity_rule'
+  | 'migrated_memory';
+
+export interface CodexCharacterRecord {
+  id: string;
+  name: string;
+  aliases: string[];
+  /** Optional link to book-scoped CharacterAsset.id */
+  linkedAssetId?: string;
+  age?: string;
+  demographicDetails?: string;
+  narrativeRole: CodexCharacterNarrativeRole;
+  affiliations: string[];
+  backgroundHistory?: string;
+  corePersonality?: string;
+  valuesAndBeliefs?: string;
+  motivationsAndAmbitions?: string;
+  strengths: string[];
+  weaknesses: string[];
+  fearsAndInsecurities: string[];
+  speechPatternsAndVocabulary?: string;
+  behaviouralTendencies?: string;
+  /** Established character boundaries, hard constraints, and behavioural limits */
+  boundariesAndConstraints: string[];
+  /** Extensible custom key-value attributes (e.g. House, Blood Status, Wand, Title) */
+  customAttributes: Record<string, string>;
+  tags: string[];
+  notes?: string;
+  provenance?: CodexRecordProvenance;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CodexRelationshipRecord {
+  id: string;
+  /** Stable reference to CodexCharacterRecord.id for Character A */
+  characterAId: string;
+  /** Stable reference to CodexCharacterRecord.id for Character B */
+  characterBId: string;
+  /** Supports overlapping / multi-type relationships (e.g. ["Sibling", "Rival", "Reluctant Ally"]) */
+  relationshipTypes: string[];
+  /** Established canonical relationship summary */
+  description: string;
+  /** Asymmetric perspective: how Character A views, feels about, and treats Character B */
+  perspectiveAtoB?: string;
+  /** Asymmetric perspective: how Character B views, feels about, and treats Character A */
+  perspectiveBtoA?: string;
+  /** Shared canonical history prior to or established in this book */
+  sharedHistory?: string;
+  /** Recurring interaction patterns and established power/emotional dynamics */
+  establishedDynamics?: string;
+  /** Boundaries, tensions, secrets, or taboo topics between A and B */
+  boundariesAndTensions?: string;
+  tags: string[];
+  notes?: string;
+  provenance?: CodexRecordProvenance;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type CodexWorldLoreCategory =
+  | 'world'
+  | 'setting'
+  | 'faction'
+  | 'location'
+  | 'magic_system'
+  | 'object'
+  | 'culture'
+  | 'rule'
+  | 'other';
+
+export interface CodexWorldLoreRecord {
+  id: string;
+  title: string;
+  category: CodexWorldLoreCategory;
+  summary: string;
+  details?: string;
+  /** Stable references to related CodexCharacterRecord.id values */
+  relatedCharacterIds: string[];
+  customAttributes: Record<string, string>;
+  tags: string[];
+  provenance?: CodexRecordProvenance;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CodexTimelineEventRecord {
+  id: string;
+  title: string;
+  eraOrDate?: string;
+  chronologicalOrder?: number;
+  summary: string;
+  details?: string;
+  /** Stable references to participating CodexCharacterRecord.id values */
+  participantCharacterIds: string[];
+  locationName?: string;
+  consequences?: string;
+  tags: string[];
+  provenance?: CodexRecordProvenance;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type CodexGeneralFactScope =
+  | 'world'
+  | 'character'
+  | 'relationship'
+  | 'plot'
+  | 'rule';
+
+export interface CodexGeneralFactRecord {
+  id: string;
+  statement: string;
+  scope: CodexGeneralFactScope;
+  priority: 'authoritative' | 'standard';
+  /** Optional stable references to CodexCharacterRecord.id values */
+  relatedCharacterIds: string[];
+  /** Optional stable references to CodexRelationshipRecord.id values */
+  relatedRelationshipIds: string[];
+  sourceLabel?: string;
+  tags: string[];
+  provenance?: CodexRecordProvenance;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CodexMigrationAuditRecord {
+  migratedAt: number;
+  sources: string[];
+  addedCharacters: number;
+  addedRelationships: number;
+  addedWorldLore: number;
+  addedTimelineEvents: number;
+  addedGeneralFacts: number;
+  linkedMemoryRecords: number;
+}
+
+export interface BookCanonCodex {
+  version: number;
+  characters: CodexCharacterRecord[];
+  relationships: CodexRelationshipRecord[];
+  worldLore: CodexWorldLoreRecord[];
+  timelineEvents: CodexTimelineEventRecord[];
+  generalFacts: CodexGeneralFactRecord[];
+  migrationHistory?: CodexMigrationAuditRecord[];
+  updatedAt: number;
+}
+
 export interface BookCanonConfig {
   enabled: boolean;
   collectionId?: string;
@@ -1647,6 +1969,8 @@ export interface BookCanonConfig {
   deviations: BookCanonDeviation[];
   /** Player-rejected AU suggestions or suppressed document matches so they never reappear */
   rejectedAuSuggestions?: RejectedAuSuggestionRecord[];
+  /** Book-specific structured Character & Relationship Codex (5 sections) */
+  codex?: BookCanonCodex;
   updatedAt?: number;
 }
 
@@ -1654,7 +1978,12 @@ export type CanonFactSourceKind =
   | 'book_canon_rule'
   | 'book_au_override'
   | 'universe_canon_entry'
-  | 'story_bible_extracted';
+  | 'story_bible_extracted'
+  | 'codex_character'
+  | 'codex_relationship'
+  | 'codex_world_lore'
+  | 'codex_timeline_event'
+  | 'codex_general_fact';
 
 export type CanonAuthorityTier = 1 | 2 | 3 | 4 | 5;
 
@@ -1706,6 +2035,11 @@ export interface CanonFactsAssemblyReport {
     bookCanonRules: number;
     bookAuOverrides: number;
     universeEntries: number;
+    codexCharacters?: number;
+    codexRelationships?: number;
+    codexWorldLore?: number;
+    codexTimelineEvents?: number;
+    codexGeneralFacts?: number;
   };
   includedCount: number;
   excludedCount: number;
@@ -1895,6 +2229,18 @@ export interface ImportedMessage {
   playerActionId?: string;
   turnId?: string;
   providerResponseId?: string;
+  /** Optional read-only presentation snapshot captured at commit time for faithful beat history review */
+  presentationSnapshot?: {
+    backgroundId?: string;
+    locationName?: string;
+    locationDescription?: string;
+    characters?: SceneCharacterPlacement[];
+    expression?: string;
+    emotion?: string;
+    vocalDelivery?: string;
+    protagonistExpression?: string;
+    protagonistEmotion?: string;
+  };
 }
 
 export type SourceType = 'transcript' | 'story_bible' | 'combined';
@@ -2665,6 +3011,30 @@ export interface BookRecord {
 
   // Book-scoped purely visual preference: whether to display the player (protagonist) sprite on stage (defaults to true)
   displayPlayerSprite?: boolean;
+
+  // Book-scoped selective TTS model routing (Standard TTS vs Fish Audio Drama 3 vs No Voice per character)
+  voiceRouting?: BookVoiceRoutingConfig;
+
+  // Book-scoped World Map gameplay state: connections, character physical positions, and discovery/visibility state
+  worldMapState?: BookWorldMapState;
+}
+
+export type CharacterVoiceModelTier = 's3_pro' | 'standard' | 'drama_3' | 'none';
+
+export type CharacterVoicePerformanceMode = 'natural' | 'minimal_direction';
+
+export interface BookVoiceRoutingConfig {
+  /** Per-character voice model selection keyed by stable characterId (or normalized speaker key for custom speakers) */
+  characterModelTiers: Record<string, CharacterVoiceModelTier>;
+  /** Optional per-character performance mode ('natural' | 'minimal_direction'); defaults to 'natural' for S3 Pro */
+  characterPerformanceModes?: Record<string, CharacterVoicePerformanceMode>;
+  /** Explicit opt-in: allow falling back to Standard TTS if Drama 3 fails (defaults strictly to false) */
+  allowDrama3FallbackToStandard?: boolean;
+  /** Optional player/protagonist voice tier (defaults strictly to 'none' = No Voice) */
+  playerVoiceTier?: CharacterVoiceModelTier;
+  /** Optional player/protagonist performance mode when voiced */
+  playerPerformanceMode?: CharacterVoicePerformanceMode;
+  updatedAt?: number;
 }
 
 export type CustomFontFormat = 'ttf' | 'otf' | 'woff2';
@@ -2720,6 +3090,10 @@ export interface BookExportPackage {
   diaryBackgroundBase64?: string;
   /** Explicit top-level copy of book-specific planned events for export/import resilience */
   plannedEvents?: PlannedEventRecord[];
+  /** Book-scoped hierarchical world maps, independent locations, and normalized map markers */
+  worldMaps?: SerializedWorldMapExport[];
+  mapLocations?: MapLocationRecord[];
+  mapMarkers?: MapMarkerRecord[];
 }
 
 export interface WorkspaceBackupCounts {
@@ -2735,6 +3109,9 @@ export interface WorkspaceBackupCounts {
   localStorageKeys: number;
   diaryEntries?: number;
   customFonts?: number;
+  worldMaps?: number;
+  mapLocations?: number;
+  mapMarkers?: number;
 }
 
 export interface EncryptedWorkspaceCredentials {
@@ -2833,6 +3210,9 @@ export interface WorkspaceRestoreCategoryCounts {
   localStorageKeys: number;
   diaryEntries?: number;
   customFonts?: number;
+  worldMaps?: number;
+  mapLocations?: number;
+  mapMarkers?: number;
 }
 
 export interface WorkspaceRestoreResult {
@@ -2853,3 +3233,190 @@ export interface WorkspaceBackupMetadata {
   counts: WorkspaceBackupCounts;
   hasEncryptedCredentials: boolean;
 }
+
+// ============================================================================
+// Hierarchical World Map System (Milestone 1 — Book-Scoped Map & Location Foundation)
+// ============================================================================
+
+export type MapLevelType =
+  | 'world'
+  | 'continent'
+  | 'region'
+  | 'city'
+  | 'building'
+  | 'floor'
+  | 'room'
+  | 'custom';
+
+export type LocationType =
+  | 'world'
+  | 'continent'
+  | 'country'
+  | 'region'
+  | 'city'
+  | 'village'
+  | 'outdoor'
+  | 'building'
+  | 'floor'
+  | 'room'
+  | 'custom';
+
+export type LocationVisibility =
+  | 'always_visible'
+  | 'discovered'
+  | 'hidden_until_discovered';
+
+/**
+ * Book-scoped visual map record (geographic map, city plan, building floor plan, room layout).
+ * Binary image bytes live in IndexedDB `blobs` (and cloud `asset_blobs`), never embedded as base64 here.
+ */
+export interface WorldMapRecord {
+  id: string;
+  bookId: string;
+  name: string;
+  description?: string;
+  blobId: string;
+  mimeType: string;
+  fileSize: number;
+  width: number;
+  height: number;
+  mapLevel: MapLevelType;
+  customMapLevelLabel?: string;
+  parentMapId?: string | null;
+  parentLocationId?: string | null;
+  metadata?: Record<string, any>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * Independent book-scoped location record with a stable ID and flexible arbitrary hierarchy.
+ * Markers reference locations rather than defining them; deleting or replacing a map never deletes locations.
+ */
+export interface MapLocationRecord {
+  id: string;
+  bookId: string;
+  name: string;
+  description: string;
+  parentLocationId?: string | null;
+  locationType: LocationType;
+  customLocationTypeLabel?: string;
+  /** Optional map representing the visual layout/interior of this location */
+  mapId?: string | null;
+  /** Optional primary NovelCraft Location Asset (BackgroundAsset ID) linked to this physical location */
+  visualAssetId?: string | null;
+  /** Optional list of linked visual variant BackgroundAsset IDs representing this same physical location */
+  visualAssetIds?: string[];
+  /** Optional normalized physical location key grouping visual variants from NovelCraft's Location Assets */
+  physicalLocationKey?: string | null;
+  visibility: LocationVisibility;
+  /** Legacy/future references to existing SceneConfig IDs in the same book (preserved untouched in storage) */
+  associatedSceneIds: string[];
+  metadata?: Record<string, any>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * Spatial pin placing an independent location onto a specific map using normalized (0..1) image coordinates.
+ */
+export interface MapMarkerRecord {
+  id: string;
+  bookId: string;
+  mapId: string;
+  locationId: string;
+  /** Normalized horizontal coordinate [0, 1] relative to the original map image width */
+  x: number;
+  /** Normalized vertical coordinate [0, 1] relative to the original map image height */
+  y: number;
+  labelOverride?: string;
+  styleOverride?: string;
+  metadata?: Record<string, any>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SerializedWorldMapExport extends Omit<WorldMapRecord, 'blobId'> {
+  base64Data: string;
+  originalBlobId?: string;
+}
+
+export type MapConnectionDirection = 'bidirectional' | 'one_way';
+
+/**
+ * Explicit navigable connection or travel route between two book-scoped MapLocationRecords.
+ * Parent-child hierarchical containment automatically provides implicit traversal without needing manual connections.
+ */
+export interface MapConnectionRecord {
+  id: string;
+  bookId: string;
+  fromLocationId: string;
+  toLocationId: string;
+  direction: MapConnectionDirection;
+  /** Optional short label (e.g., "Stone Bridge", "Hidden Staircase", "Main Gate") */
+  label?: string;
+  /** Optional narrative description of the path or journey */
+  travelDescription?: string;
+  /** Optional travel constraint or requirement (e.g., "Locked after curfew", "Requires ferry") */
+  travelConstraint?: string;
+  /** Optional blocked flag — route exists structurally but is currently impassable */
+  isBlocked?: boolean;
+  /** Explanation shown when a route is blocked */
+  blockedReason?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type CharacterMapPositionSource =
+  | 'travel'
+  | 'scene_arrival'
+  | 'manual'
+  | 'initial';
+
+/**
+ * Persistent physical position of a character (or the protagonist) in a book's location hierarchy.
+ * Always keyed by stable characterId and linked to a stable MapLocationRecord.id.
+ * Physical position is distinct from active scene participation: a character may physically be in a room
+ * or nearby wing without currently being staged in the active visual beat.
+ */
+export interface CharacterMapPositionRecord {
+  characterId: string;
+  locationId: string;
+  updatedAt: number;
+  source: CharacterMapPositionSource;
+  /** Optional last turn ID where this physical position was established */
+  turnId?: string;
+  /** Optional note about why/how the character is here */
+  note?: string;
+}
+
+export type MapDiscoverySource =
+  | 'arrival'
+  | 'story_event'
+  | 'user_action'
+  | 'initial';
+
+export interface MapDiscoveryEventRecord {
+  locationId: string;
+  discoveredAt: number;
+  source: MapDiscoverySource;
+  note?: string;
+}
+
+/**
+ * Additive book-scoped gameplay state for the World Map System.
+ * Stored on BookRecord so it persists seamlessly across IndexedDB, .novelcraft export/import,
+ * workspace backup/restore, and cloud sync without altering existing world_maps / map_locations stores.
+ */
+export interface BookWorldMapState {
+  connections: MapConnectionRecord[];
+  /** Physical positions keyed by stable characterId (including '__player__' for protagonist) */
+  characterPositions: Record<string, CharacterMapPositionRecord>;
+  /** Stable MapLocationRecord.id values explicitly discovered by the player in this book */
+  discoveredLocationIds: string[];
+  /** Chronological discovery audit trail (arrival, story_event, user_action, initial) */
+  discoveryHistory?: MapDiscoveryEventRecord[];
+  updatedAt: number;
+}
+
+

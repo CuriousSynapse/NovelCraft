@@ -1,6 +1,5 @@
 import express, { type Request, type Response } from 'express';
 import http from 'http';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -8,14 +7,14 @@ import dotenv from 'dotenv';
 import {
   buildInteractionPromptSection,
   buildInteractionRedetectPrompt,
-} from './src/services/interactionDetectionService';
+} from './src/services/interactionPromptBuilder.ts';
 import {
   EXPRESSIVE_VOICE_AND_VOCAL_CUES_RULES,
   NATURAL_DIALOGUE_CRAFT_RULES,
   buildActiveAiDirectionSystemBlock,
   buildSharedNarrativeStyleInstruction,
-} from './src/services/dialogueStyleService';
-import { CANON_SOURCE_OF_TRUTH_HIERARCHY_BLOCK } from './src/services/canonFactsAuthority';
+} from './src/services/dialogueStyleService.ts';
+import { CANON_SOURCE_OF_TRUTH_HIERARCHY_BLOCK } from './src/services/canonFactsAuthority.ts';
 
 dotenv.config();
 
@@ -415,7 +414,8 @@ async function startServer() {
     const eq = process.argv.find((arg) => arg.startsWith(`${flag}=`));
     return eq ? eq.slice(flag.length + 1) : undefined;
   };
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd =
+    process.env.NODE_ENV === 'production' || process.env.npm_lifecycle_event === 'start';
   const cliPort = getArgValue('--port') || getArgValue('-p');
   const cliHost = getArgValue('--host');
   const envPort = process.env.PORT;
@@ -656,6 +656,8 @@ async function startServer() {
       playerAction,
       playerActionKind,
       continuationDirective,
+      activeConversationPrompt,
+      playerAuthorityPrompt,
       locationTransitionTarget,
       locationTransitionPrompt,
       aiDirectionText,
@@ -667,6 +669,7 @@ async function startServer() {
       storySoFarSummary,
       continuityRules,
       storyMemoryPrompt,
+      worldMapPrompt,
       dialogueSuggestionPrompt,
       continuityCorrectionFeedback,
       repetitionCorrectionFeedback,
@@ -856,6 +859,11 @@ async function startServer() {
         ? storyMemoryPrompt.trim().slice(0, 14000)
         : '';
 
+    const worldMapSection =
+      typeof worldMapPrompt === 'string' && worldMapPrompt.trim()
+        ? worldMapPrompt.trim().slice(0, 5000)
+        : '';
+
     const dialogueSuggestionSection =
       typeof dialogueSuggestionPrompt === 'string' && dialogueSuggestionPrompt.trim()
         ? dialogueSuggestionPrompt.trim().slice(0, 3500)
@@ -948,8 +956,8 @@ PRIORITY ORDER & CANON ENFORCEMENT (STRICT HIERARCHY):
 1. System and application safety rules and valid JSON output constraints.
 2. GAME BIBLE rules and mandatory gameplay constraints.
 3. Explicit BOOK-SPECIFIC CANON FACTS, CONFIRMED BOOK AU OVERRIDES, and continuity rules in the imported STORY BIBLE are AUTHORITATIVE. Follow them above all else and never contradict established facts, romantic feelings, relationships, motivations, identities, or affiliations.
-4. Established character personalities, authentic voices, and nuanced relationships.
-5. The recent conversation, current continuation point, current scene, and latest PLAYER ACTION define where the story directly continues without restarting the plot, ignoring prior events, or resetting character dynamics.
+4. ACTIVE CONVERSATION CONTINUITY (AUTHORITATIVE FOR THIS RESPONSE): The immediately preceding dialogue exchange, current scene, and latest PLAYER ACTION define what the characters are discussing and responding to RIGHT NOW. Every response MUST directly address the player's latest statement and the active conversational topic without restarting, replaying, or ignoring what was just said.
+5. Established character personalities, authentic voices, Story Memory, and chronologically resolved relationship states enrich and ground the response — they MUST NEVER hijack, override, or derail the active conversation onto an unrelated older conflict, family drama, or [BACKGROUND ONLY] subplot unless the player or immediate scene explicitly introduces it. Distinguish internal romantic feelings, active pursuit, established relationships, rejected advances, relationship decisions, and unresolved emotional conflicts accurately; never treat a chronologically superseded choice as still open, and never erase genuine underlying feelings without story evidence.
 6. ADDITIONAL PLAYER DIRECTION (if provided) is HIGH-PRIORITY out-of-character guidance for writing style, dialogue delivery, tone, pacing, and scene direction. Actively follow it on every turn (including Continue Scene) and let it override default stylistic habits or the phrasing style of earlier conversation turns. Never treat it as the protagonist's in-game action or dialogue; only defer if a specific instruction directly contradicts priorities 1–4, in which case preserve the higher-priority rule/canon while still honoring every non-conflicting part of the direction.
 
 ${CANON_SOURCE_OF_TRUTH_HIERARCHY_BLOCK}
@@ -965,23 +973,25 @@ ${narrativeStyleInstruction}
 CRITICAL ASSET & LOCATION RULES:
 1. Prefer "backgroundId" from the registered physical locations list when the scene takes place in one of those locations, selecting the visual variant that best matches the time of day and lighting.
 2. When the narrative physically transitions to a NEW location NOT in the registered physical locations list, create a clean snake_case "backgroundId" (e.g. "kings_cross_station"), set "locationName" to its proper display title (e.g. "King's Cross Station"), and provide a concise factual "locationDescription" derived strictly from the scene context. NEVER substitute an unrelated registered location ID.
-3. EXPLICIT SCENE TRANSITIONS ("sceneUpdate"): Include "sceneUpdate": { "transition": true|false, "location": "...", "previousLocation": "...", "locationId": "...", "sceneDescription": "...", "reason": "physical_arrival"|"in_transit"|"within_same_location"|"dialogue_mention"|"memory_recall"|"uncertain"|"scene_continuity", "arrivalSegmentIndex": 0 }.
-   - Set "sceneUpdate.transition": true ("reason": "physical_arrival") ONLY when characters PHYSICALLY LEAVE the current location and ARRIVE AT a different physical location in this beat.
-   - Set "sceneUpdate.transition": false (keeping CURRENT SCENE's location/backgroundId) when:
-     * Characters begin travelling toward a destination without arriving yet ("reason": "in_transit").
-     * Characters only move within the SAME room/classroom/building ("reason": "within_same_location").
-     * Characters merely mention, discuss, or plan to visit another place ("reason": "dialogue_mention").
-     * Characters recall a memory, imagine, or hypothetically discuss another place ("reason": "memory_recall").
-     * Movement is suggested but destination or arrival is not established yet ("reason": "uncertain").
+3. EXPLICIT SCENE TRANSITIONS ("sceneUpdate"): Include "sceneUpdate": { "transition": true|false, "location": "...", "previousLocation": "...", "locationId": "...", "sceneDescription": "...", "reason": "physical_arrival"|"in_transit"|"within_same_location"|"dialogue_mention"|"memory_recall"|"uncertain"|"scene_continuity", "transitionStage": "arrival"|"established_presence"|"departure_or_movement"|"travel_intention"|"location_mention"|"memory_or_hypothetical"|"same_location"|"uncertain", "evidenceSource": "narration"|"dialogue"|"both"|"context"|"none", "supportingEvidence": "Short direct quote or concrete cue from narration or dialogue", "interpretation": "Brief explanation of why location changed or stayed the same", "confidence": "high"|"medium"|"low", "arrivalSegmentIndex": 0 }.
+   - Evaluate FULL STORY CONTEXT across narration, dialogue from ALL characters, recent beats, authoritative current location, prior travel intentions/departures, and established progress. Valid location evidence may come from narration, dialogue, or both together.
+   - Distinguish the 5 transition categories accurately:
+     * ARRIVAL ("transition": true, "reason": "physical_arrival", "transitionStage": "arrival"): Characters physically enter or reach a different registered physical location in this beat — whether established through narration ("They enter the Hospital Wing."), dialogue ("We made it to the Hospital Wing!"), or both.
+     * ESTABLISHED PRESENCE ("transition": true, "reason": "physical_arrival", "transitionStage": "established_presence"): Narration and/or dialogue clearly establishes that the characters are now physically inside/at the new destination (e.g., "We're finally here. Madam Pomfrey is waiting." after heading there).
+     * TRAVEL INTENTION ("transition": false, "reason": "in_transit", "transitionStage": "travel_intention"): Characters express intent to go somewhere ("Come on, let's go to the Hospital Wing.") without arriving yet. Hold CURRENT SCENE.
+     * DEPARTURE OR MOVEMENT ("transition": false, "reason": "in_transit", "transitionStage": "departure_or_movement"): Characters leave or head toward a destination ("They leave the common room and head towards the Hospital Wing.") without arriving yet. Hold CURRENT SCENE.
+     * LOCATION MENTION / MEMORY / HYPOTHETICAL ("transition": false, "reason": "dialogue_mention"|"memory_recall", "transitionStage": "location_mention"|"memory_or_hypothetical"): Characters discuss, remember, imagine, or hypothetically plan visiting another place ("We should visit the Hospital Wing sometime.") without moving there. Hold CURRENT SCENE.
+     * SAME LOCATION ("transition": false, "reason": "within_same_location"|"scene_continuity", "transitionStage": "same_location"): Characters remain in the same room/area, or only another NPC enters/leaves.
+     * UNCERTAIN ("transition": false, "reason": "uncertain", "transitionStage": "uncertain", "confidence": "low"): Arrival is genuinely ambiguous; do not force a location switch.
    - Preserve SPECIFIC sub-locations (e.g. "Great Hall Corridor", "Great Hall", "Hogwarts Library", "Black Lake" instead of collapsing to generic "Hogwarts Castle").
    - If arrival occurs mid-response across multi-beat "segments", place "sceneUpdate" on the arrival segment (and set "arrivalSegmentIndex").
 4. For characters, prefer exact "characterId" from the registered characters list when matching an existing character. If a NEW named NPC appears on stage who is not registered yet, use a clean snake_case "characterId" (e.g. "luna_lovegood") and include their "characterName" (e.g. "Luna Lovegood").
-5. EMOTIONAL STATE VS. FACIAL EXPRESSION RULES (STRICT):
-   - Separate INTERNAL EMOTIONAL STATE ("emotion": e.g. "relieved", "sincere", "vulnerable", "tender", "affectionate", "happy", "excited", "amused", "playful", "sarcastic", "disappointed", "sad", "exhausted", "angry", "restrained anger", "frustrated", "irritated", "nervous", "anxious", "hesitant", "shy", "embarrassed", "surprised", "curious", "confident", "neutral", or mixed like "relieved, slightly embarrassed") from VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed Available Expressions, or standard sprite mood if unregistered).
+5. EMOTIONAL STATE VS. VOCAL DELIVERY VS. FACIAL EXPRESSION RULES (STRICT):
+   - Separate INTERNAL EMOTIONAL STATE ("emotion": what the speaker personally feels — e.g. "serious", "concerned", "sympathetic", "relieved", "sincere", "vulnerable", "tender", "affectionate", "happy", "excited", "amused", "playful", "sarcastic", "disappointed", "sad", "exhausted", "angry", "frustrated", "irritated", "afraid", "nervous", "anxious", "shy", "embarrassed", "surprised", "curious", "skeptical", "confident", "neutral"), VOCAL DELIVERY (optional "vocalDelivery": how they speak — e.g. "calm", "controlled", "measured", "conversational", "soft", "quiet", "whispering", "firm", "hesitant", "assertive", "shouting", "polite", "cheerful", "composed"), and VISUAL FACIAL EXPRESSION ("expression": strictly one of that character's listed Available Expressions, or standard sprite mood if unregistered).
    - Match facial actions accurately: NEVER map a grin or smile to "raised_eyebrow" or "laughing", and NEVER map a raised eyebrow to "grinning" or "happy". If the narrative describes a grin, smile, laugh, or raised eyebrow, choose that character's exact matching expression (or "neutral" if unavailable).
-   - Determine EACH character's emotion and expression solely from THAT character's own dialogue, facial actions, and personality — NEVER project overall scene tension, lighthearted humor, or another character's laughter/anxiety onto a bystander or the protagonist.
-   - Calm, logical, analytical, or matter-of-fact explanations MUST use "neutral" (or composed/thoughtful/confident if available for that character) — NEVER "uncertain", "worried", or "confused".
-   - Do NOT equate questions with "confused", calm disagreement with "angry", a serious situation with "sad", or a mild remark with "surprised".
+   - Determine EACH character's emotion and expression solely from THAT character's own dialogue, facial actions, and personality — NEVER confuse a third party's described feelings (e.g. "he'll be angry") or a tense/violent topic with the speaker's own emotion, and NEVER project another character's laughter/anxiety onto a bystander or the protagonist.
+   - Calm, logical, analytical, or matter-of-fact explanations MUST use "neutral" or "serious" (with calm/controlled vocalDelivery) — NEVER "angry", "uncertain", "worried", or "confused".
+   - Do NOT equate questions with "confused", serious/direct speech or calm disagreement with "angry", shouting in excitement with "angry", a serious situation with "sad", or a mild remark with "surprised".
    - Only use an expression contrasting the dialogue when sarcasm, deception, or concealed emotion is explicitly written in prose.
    - Retain an expression across consecutive segments within the same beat only when emotional state has not shifted, and return cleanly to "neutral" in new turns when prose returns to neutral.
 6. "position" must be strictly one of: "left", "center", "right".
@@ -1000,16 +1010,36 @@ ${charactersList}
 ${interactionsContextSection ? `${interactionsContextSection}\n\n` : ''}${storyPremise ? `OVERARCHING PREMISE:\n${storyPremise}` : ''}
 `;
 
+    const activeConversationSection =
+      typeof activeConversationPrompt === 'string' && activeConversationPrompt.trim()
+        ? activeConversationPrompt.trim().slice(0, 6000)
+        : '';
+
+    const protagonistDisplayName =
+      typeof playerCharacterProfile?.name === 'string' && playerCharacterProfile.name.trim()
+        ? playerCharacterProfile.name.trim()
+        : 'Player';
+
+    const playerAuthoritySection =
+      typeof playerAuthorityPrompt === 'string' && playerAuthorityPrompt.trim()
+        ? playerAuthorityPrompt.trim().slice(0, 4000)
+        : [
+            `=== PLAYER-CHARACTER FACT AUTHORITY & AGENCY RULES (STRICT — MANDATORY) ===`,
+            `1. STRICT AUTHORITY FOR ${protagonistDisplayName.toUpperCase()}'S PERSONAL HISTORY: Never invent family members, parents/relatives, family conflicts, childhood events, origins, travels, past meetings, or personal history for ${protagonistDisplayName} unless explicitly established in the Player Character Profile, Book Canon, Story Bible, verified Story Memory, or PLAYER ACTION. Never blend or transfer an NPC's family conflicts/memories onto ${protagonistDisplayName}. Leave unestablished details unknown.`,
+            `2. STRICT PLAYER-CHARACTER AGENCY: Never manufacture unprompted spoken dialogue, speeches, confessions, or unilateral major decisions for ${protagonistDisplayName}. Only reflect spoken words explicitly supplied by the player in PLAYER ACTION; otherwise write NPC dialogue and grounded narration only.`,
+            `3. MEMORY PROVENANCE: Never record speculative claims, rumors, or unestablished personal history as confirmed settled facts in "memoryUpdates".`,
+          ].join('\n');
+
     const prompt = `[CONTEXT SECTIONS]
 
-${gameBibleSection ? `${gameBibleSection}\n\n` : ''}${playerProfileSection ? `${playerProfileSection}\n\n` : ''}${storyBibleSection ? `${storyBibleSection}\n\n` : ''}${canonKnowledgeSection ? `${canonKnowledgeSection}\n\n` : ''}${profilesSection ? `${profilesSection}\n\n` : ''}${storySoFarSection ? `${storySoFarSection}\n\n` : ''}${storyMemorySection ? `${storyMemorySection}\n\n` : ''}=== RECENT CONVERSATION ===
-${recentConvo || 'Story beginning.'}
+${gameBibleSection ? `${gameBibleSection}\n\n` : ''}${playerProfileSection ? `${playerProfileSection}\n\n` : ''}${playerAuthoritySection ? `${playerAuthoritySection}\n\n` : ''}${storyBibleSection ? `${storyBibleSection}\n\n` : ''}${canonKnowledgeSection ? `${canonKnowledgeSection}\n\n` : ''}${profilesSection ? `${profilesSection}\n\n` : ''}${storySoFarSection ? `${storySoFarSection}\n\n` : ''}${storyMemorySection ? `${storyMemorySection}\n\n` : ''}=== RECENT CONVERSATION ===
+${recentConvo || 'Story beginning.'}${activeConversationSection ? `\n\n${activeConversationSection}` : ''}
 
-${currentSceneDesc}
+${currentSceneDesc}${worldMapSection ? `\n\n${worldMapSection}` : ''}
 
 ${playerActionSection}${continuationDirectiveSection ? `\n\n${continuationDirectiveSection}` : ''}${aiDirectionSection ? `\n\n${aiDirectionSection}` : ''}${locationTransitionSection ? `\n\n${locationTransitionSection}` : ''}${dialogueSuggestionSection ? `\n\n${dialogueSuggestionSection}` : ''}${continuityCorrectionSection ? `\n\n${continuityCorrectionSection}` : ''}${repetitionCorrectionSection ? `\n\n${repetitionCorrectionSection}` : ''}
 
-Generate the next chronological beat continuing seamlessly AFTER the latest completed turn while strictly respecting the Story Bible, AUTHORITATIVE STORY TIMELINE, completed classes/milestones, AUTHORITATIVE STORY MEMORY (honor active deals/obligations, settled facts, and strict character knowledge boundaries), NATURAL CONVERSATIONAL DIALOGUE RULES (keep spoken dialogue direct, natural, and human—no cryptic speeches or "It's not X, it's Y" formulas—while preserving each character's distinct voice),${
+Generate the next chronological beat continuing seamlessly AFTER the latest completed turn. Respond DIRECTLY to the latest PLAYER ACTION and the IMMEDIATE PRECEDING EXCHANGE above — NEVER ignore the active conversation or abruptly switch to an unrelated older Story Memory conflict or [BACKGROUND ONLY] subplot. Respect chronologically established relationship decisions (distinguishing internal feelings from relationship status and never treating superseded choices as still open), Story Bible, AUTHORITATIVE STORY TIMELINE, completed classes/milestones, STORY MEMORY (honor active deals/obligations, settled facts, and strict character knowledge boundaries), NATURAL CONVERSATIONAL DIALOGUE RULES,${
       hasAnyActiveAiDirection
         ? ' ACTIVE PLAYER DIRECTION (actively apply every non-conflicting Core, Contextual, and Temporary instruction above),'
         : ''
@@ -1021,16 +1051,19 @@ NARRATIVE VS. SPOKEN DIALOGUE SEPARATION RULES (STRICT):
   * SPOKEN DIALOGUE = ONLY words actually spoken aloud by a character (including short one-sentence lines or protagonist lines).
 - NEVER put spoken dialogue (even one short line like "Deputy Headmistress. Emergency.") inside "narrative".
 - NEVER put narration, actions, internal thoughts, written signs, or speaker prefixes ("Draco:") inside spoken "text".
-- NEVER attribute spoken dialogue to "Narrator", "", or "assistant". Attribute protagonist speech to "${
+- NEVER attribute spoken dialogue to "Narrator", "", or "assistant". Attribute NPC speech to the speaking character's display name.
+- DO NOT invent unprompted spoken dialogue, speeches, or personal-history revelations for "${
       playerCharacterProfile?.name || 'You'
-    }" and NPC speech to the speaking character's display name.
+    }". Only attribute a spoken line to "${
+      playerCharacterProfile?.name || 'You'
+    }" if the player explicitly wrote/selected those spoken words in PLAYER ACTION — never fabricate additional protagonist speech or backstory.
 - NEVER repeat the player's submitted PLAYER ACTION word-for-word as AI narration.
-- If narration and dialogue alternate multiple times (e.g. narration -> protagonist speech -> narration -> NPC speech -> trailing narration), EITHER return a chronological "segments" array:
+- If narration and NPC dialogue alternate multiple times (e.g. narration -> NPC speech -> narration -> NPC speech -> trailing narration), EITHER return a chronological "segments" array:
   "segments": [
     { "type": "narration", "text": "...", "sceneUpdate": { "transition": false }, "characters": [] },
-    { "type": "dialogue", "speaker": "Character Name", "text": "Spoken words ONLY", "emotion": "neutral", "expression": "neutral", "protagonistEmotion": "neutral", "protagonistExpression": "neutral" }
+    { "type": "dialogue", "speaker": "Character Name", "text": "Spoken words ONLY", "emotion": "neutral", "vocalDelivery": "natural", "expression": "neutral", "protagonistEmotion": "neutral", "protagonistExpression": "neutral" }
   ]
-  OR use "narrative" + chronological "dialogue": [{ "speaker": "...", "text": "...", "emotion": "...", "expression": "...", "narrative": "..." }].
+  OR use "narrative" + chronological "dialogue": [{ "speaker": "...", "text": "...", "emotion": "...", "vocalDelivery": "...", "expression": "...", "narrative": "..." }].
 - If NO character speaks aloud in this beat, set "dialogue": [] (or only "narration" segments) and "isSpeaking": false for all characters in "characters".
 - Generate "choices" (when a decision point is reached) from the full context of both narrative and dialogue combined.
 
@@ -1045,7 +1078,12 @@ Respond ONLY with valid JSON following this structure:
     "previousLocation": "Previous location name only if transition is true",
     "locationId": "registered_or_new_snake_case_location_id",
     "sceneDescription": "Brief factual description of the current physical location",
-    "reason": "scene_continuity"
+    "reason": "scene_continuity",
+    "transitionStage": "same_location",
+    "evidenceSource": "none",
+    "supportingEvidence": "Short direct quote from narration or dialogue when proposing a transition or travel",
+    "interpretation": "Brief explanation of transition assessment",
+    "confidence": "high"
   },
   "protagonistEmotion": "neutral",
   "protagonistExpression": "neutral",
@@ -1065,7 +1103,8 @@ Respond ONLY with valid JSON following this structure:
     {
       "speaker": "Character Display Name",
       "text": "Spoken words ONLY",
-      "emotion": "Speaker internal emotional state",
+      "emotion": "Speaker internal emotional state (what the speaker feels, NOT someone else's described emotion)",
+      "vocalDelivery": "Optional: how the speaker delivers the line (e.g. calm, controlled, measured, conversational, soft, quiet, whispering, firm, polite, cheerful, composed, shouting)",
       "expression": "Speaker available expression slug",
       "protagonistEmotion": "Optional protagonist internal emotional state for this beat",
       "protagonistExpression": "Optional protagonist emotional reaction expression slug for this beat",
@@ -1086,7 +1125,7 @@ Respond ONLY with valid JSON following this structure:
       { "category": "event" | "consequence" | "conflict" | "unresolved_task" | "class_attendance" | "milestone", "subjectName": "Optional class/milestone name", "inBookDate": "Optional in-book date when event actually OCCURRED", "inBookTimeOfDay": "Optional morning/afternoon/evening/night", "temporalConfidence": "confirmed" | "inferred" | "unknown", "temporalStatus": "historical" | "ongoing" | "recurring" | "current", "isRecallOnly": false, "recalledBy": "Optional speaker if merely remembering an earlier event", "location": "Optional location", "summary": "...", "consequences": ["..."], "participants": ["..."], "witnessedBy": ["..."], "resolved": false }
     ],
     "relationships": [
-      { "participants": ["Name1", "Name2"], "type": "trust" | "conflict" | "alliance" | "betrayal" | "romantic" | "shared_experience", "summary": "...", "impact": "..." }
+      { "participants": ["Name1", "Name2"], "type": "trust" | "conflict" | "alliance" | "betrayal" | "romantic" | "shared_experience", "stateKind": "romantic_feeling" | "romantic_pursuit" | "established_relationship" | "rejected_advance" | "relationship_decision" | "unresolved_conflict" | "general", "summary": "...", "impact": "..." }
     ]
   },
   "timeProposal": {
@@ -1150,7 +1189,7 @@ TIME ENGINE, SCHEDULE & TEMPORAL ACCURACY RULES (STRICT):
         continuationDirectiveSection.length +
         repetitionCorrectionSection.length,
       historyChars: recentConvo.length,
-      sceneChars: currentSceneDesc.length,
+      sceneChars: currentSceneDesc.length + worldMapSection.length,
       playerActionChars: playerActionSection.length,
       aiDirectionChars: totalDirectionChars,
       aiDirectionCoreChars: activeAiDirectionSystemBlock.length,
@@ -2913,10 +2952,29 @@ CRITICAL ACCURACY RULES:
   // Fish Audio Text-to-Speech Proxy (avoids browser CORS issues and reads server FISH_AUDIO_API_KEY)
   app.post('/api/tts/fish-audio', async (req: Request, res: Response) => {
     try {
-      const { text, reference_id, format = 'mp3', apiKey, model } = req.body || {};
+      const {
+        text,
+        reference_id,
+        format = 'mp3',
+        apiKey,
+        model,
+        normalize,
+        prosody,
+        temperature,
+        top_p,
+        latency,
+      } = req.body || {};
 
       if (!text || typeof text !== 'string' || !text.trim()) {
         return res.status(400).json({ error: 'Dialogue text is required for TTS generation.' });
+      }
+
+      const trimmedText = text.trim();
+      const inputUtf8Bytes = Buffer.byteLength(trimmedText, 'utf8');
+      if (inputUtf8Bytes > 24_000) {
+        return res.status(400).json({
+          error: 'TTS text exceeds the maximum allowed request size (24 KB UTF-8).',
+        });
       }
 
       const envKey = process.env.FISH_AUDIO_API_KEY?.trim();
@@ -2931,11 +2989,61 @@ CRITICAL ACCURACY RULES:
         });
       }
 
-      const allowedModels = new Set(['s2-pro', 's2.1-pro-free', 'drama-3']);
-      const effectiveModel =
-        typeof model === 'string' && allowedModels.has(model.trim())
-          ? model.trim()
-          : 's2-pro';
+      const allowedModels = new Set(['s2-pro', 's3-pro', 's2.1-pro-free', 'drama-3']);
+      const requestedModel = typeof model === 'string' ? model.trim() : '';
+      if (requestedModel && !allowedModels.has(requestedModel)) {
+        return res.status(400).json({
+          error: `Unsupported Fish Audio model "${requestedModel}".`,
+        });
+      }
+      const effectiveModel = requestedModel || 's2-pro';
+
+      const allowedFormats = new Set(['mp3', 'wav', 'opus']);
+      const effectiveFormat =
+        typeof format === 'string' && allowedFormats.has(format.trim().toLowerCase())
+          ? format.trim().toLowerCase()
+          : 'mp3';
+
+      const cleanReferenceId =
+        typeof reference_id === 'string' ? reference_id.trim().slice(0, 256) : '';
+
+      const upstreamPayload: Record<string, unknown> = {
+        text: trimmedText,
+        reference_id: cleanReferenceId,
+        format: effectiveFormat,
+      };
+
+      // Only attach verified S3 Pro structured parameters when targeting s3-pro
+      if (effectiveModel === 's3-pro') {
+        if (typeof normalize === 'boolean') {
+          upstreamPayload.normalize = normalize;
+        }
+        if (typeof temperature === 'number' && Number.isFinite(temperature)) {
+          upstreamPayload.temperature = Math.min(1.0, Math.max(0.1, temperature));
+        }
+        if (typeof top_p === 'number' && Number.isFinite(top_p)) {
+          upstreamPayload.top_p = Math.min(1.0, Math.max(0.1, top_p));
+        }
+        if (latency === 'normal' || latency === 'balanced') {
+          upstreamPayload.latency = latency;
+        }
+        if (prosody && typeof prosody === 'object' && !Array.isArray(prosody)) {
+          const cleanProsody: Record<string, unknown> = {};
+          const rawProsody = prosody as Record<string, unknown>;
+          if (typeof rawProsody.speed === 'number' && Number.isFinite(rawProsody.speed)) {
+            cleanProsody.speed = Math.min(2.0, Math.max(0.5, rawProsody.speed));
+          }
+          if (typeof rawProsody.volume === 'number' && Number.isFinite(rawProsody.volume)) {
+            cleanProsody.volume = Math.min(20, Math.max(-20, rawProsody.volume));
+          }
+          if (typeof rawProsody.normalize_loudness === 'boolean') {
+            cleanProsody.normalize_loudness = rawProsody.normalize_loudness;
+          }
+          if (Object.keys(cleanProsody).length > 0) {
+            upstreamPayload.prosody = cleanProsody;
+          }
+        }
+      }
 
       const upstreamRes = await fetch('https://api.fish.audio/v1/tts', {
         method: 'POST',
@@ -2944,12 +3052,17 @@ CRITICAL ACCURACY RULES:
           'Content-Type': 'application/json',
           model: effectiveModel,
         },
-        body: JSON.stringify({
-          text: text.trim(),
-          reference_id: reference_id || '',
-          format: format || 'mp3',
-        }),
+        body: JSON.stringify(upstreamPayload),
       });
+
+      const rawBilledHeader =
+        upstreamRes.headers.get('x-fish-audio-billed-bytes') ||
+        upstreamRes.headers.get('x-billed-bytes') ||
+        upstreamRes.headers.get('x-usage-bytes');
+      const parsedBilledBytes =
+        rawBilledHeader !== null && Number.isFinite(Number(rawBilledHeader))
+          ? Math.max(0, Math.round(Number(rawBilledHeader)))
+          : undefined;
 
       if (!upstreamRes.ok) {
         const errText = await upstreamRes.text();
@@ -2970,18 +3083,37 @@ CRITICAL ACCURACY RULES:
           error: isAuthOrCreditError
             ? 'Not enough Fish Audio API credits (or invalid API key). Please check your Fish Audio balance or update your API key.'
             : parsedMessage || `Fish Audio TTS request failed (HTTP ${upstreamRes.status}).`,
-          rawError: parsedMessage,
+          rawError: typeof parsedMessage === 'string' ? parsedMessage.slice(0, 500) : '',
           status: upstreamRes.status,
+          model: effectiveModel,
+          inputUtf8Bytes,
+          ...(parsedBilledBytes !== undefined ? { reportedBilledBytes: parsedBilledBytes } : {}),
+          usageSource: parsedBilledBytes !== undefined ? 'provider_reported' : 'estimated_utf8_bytes',
           isAuthOrCreditError,
         });
       }
 
       const audioBuffer = Buffer.from(await upstreamRes.arrayBuffer());
-      res.setHeader('Content-Type', upstreamRes.headers.get('content-type') || 'audio/mpeg');
+      const defaultContentType =
+        effectiveFormat === 'wav'
+          ? 'audio/wav'
+          : effectiveFormat === 'opus'
+          ? 'audio/opus'
+          : 'audio/mpeg';
+      res.setHeader('Content-Type', upstreamRes.headers.get('content-type') || defaultContentType);
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Fish-Audio-Model', effectiveModel);
+      res.setHeader('X-Fish-Audio-Input-Bytes', String(inputUtf8Bytes));
+      res.setHeader(
+        'X-Fish-Audio-Usage-Source',
+        parsedBilledBytes !== undefined ? 'provider_reported' : 'estimated_utf8_bytes'
+      );
+      if (parsedBilledBytes !== undefined) {
+        res.setHeader('X-Fish-Audio-Billed-Bytes', String(parsedBilledBytes));
+      }
       return res.send(audioBuffer);
     } catch (err: any) {
-      console.error('[NovelCraft] Fish Audio TTS proxy exception:', err);
+      console.error('[NovelCraft] Fish Audio TTS proxy exception:', err?.message || 'Unknown error');
       return res.status(502).json({
         error:
           'Unable to reach Fish Audio TTS service due to a network or CORS error. Please try again.',
@@ -3117,6 +3249,7 @@ CRITICAL ACCURACY RULES:
   });
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

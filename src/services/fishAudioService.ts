@@ -1,14 +1,27 @@
 import {
   DEFAULT_FISH_AUDIO_MODEL,
+  DRAMA_3_FISH_AUDIO_MODEL,
+  S3_PRO_FISH_AUDIO_MODEL,
   FishAudioModel,
+  FishAudioStandardModel,
   FishAudioStoredSettings,
   StorageLike,
+  isPlaceholderVoiceId,
   isValidFishAudioModel,
   loadFishAudioSettings,
+  lookupRegisteredCharacterVoice,
+  resolveCharacterTtsRouting,
   resolveCharacterVoiceId,
   resolveNarratorVoiceId,
+  resolveStandardFishAudioModel,
 } from '../config/characterVoices';
-import { CharacterAsset } from '../types/vn';
+import {
+  BookVoiceRoutingConfig,
+  CharacterAsset,
+  CharacterVoiceModelTier,
+  CharacterVoicePerformanceMode,
+} from '../types/vn';
+import { resolveCharacterAsset } from './assetMatcher';
 import {
   PreviousTtsToneContext,
   RecentDialogueTurnContext,
@@ -21,9 +34,27 @@ import {
   stripMarkdownForNarrationTts,
   stripStageDirectionsForTts,
 } from './ttsEmotionService';
+import {
+  Drama3PerformanceDiagnosticRecord,
+  Drama3PerformancePlan,
+  Drama3PerformanceSegment,
+  Drama3SegmentDiagnostic,
+  planDrama3Performance,
+} from './drama3PerformancePlanner';
+import {
+  TtsUsageMeasurementSource,
+  TtsUsageTracker,
+  estimateFishAudioCostUsd,
+  measureUtf8Bytes,
+  ttsUsageTracker,
+} from './ttsUsageService';
 
 export { stripStageDirectionsForTts, stripMarkdownForNarrationTts };
 export type {
+  Drama3PerformanceDiagnosticRecord,
+  Drama3PerformancePlan,
+  Drama3PerformanceSegment,
+  Drama3SegmentDiagnostic,
   PreviousTtsToneContext,
   RecentDialogueTurnContext,
   TtsDeliveryPlan,
@@ -53,12 +84,22 @@ export interface FishAudioPlaybackState {
   sequenceActive: boolean;
   sequenceIndex: number;
   sequenceLength: number;
+  /** Zero-based segment index of an active multi-segment performance (null when idle) */
+  activePerformanceSegmentIndex?: number | null;
+  /** Total speech segments in the active performance (0 when idle) */
+  activePerformanceSegmentCount?: number;
 }
 
 export class FishAudioTtsError extends Error {
   status?: number;
   isAuthOrCreditError: boolean;
   isNetworkError: boolean;
+  model?: FishAudioModel;
+  isPremiumModelFailure: boolean;
+  characterId?: string;
+  speaker?: string;
+  fallbackAttempted: boolean;
+  reportedBilledBytes?: number;
 
   constructor(
     message: string,
@@ -66,6 +107,12 @@ export class FishAudioTtsError extends Error {
       status?: number;
       isAuthOrCreditError?: boolean;
       isNetworkError?: boolean;
+      model?: FishAudioModel;
+      isPremiumModelFailure?: boolean;
+      characterId?: string;
+      speaker?: string;
+      fallbackAttempted?: boolean;
+      reportedBilledBytes?: number;
     }
   ) {
     super(message);
@@ -73,6 +120,14 @@ export class FishAudioTtsError extends Error {
     this.status = options?.status;
     this.isAuthOrCreditError = Boolean(options?.isAuthOrCreditError);
     this.isNetworkError = Boolean(options?.isNetworkError);
+    this.model = options?.model;
+    this.isPremiumModelFailure = Boolean(
+      options?.isPremiumModelFailure ?? options?.model === DRAMA_3_FISH_AUDIO_MODEL
+    );
+    this.characterId = options?.characterId;
+    this.speaker = options?.speaker;
+    this.fallbackAttempted = Boolean(options?.fallbackAttempted);
+    this.reportedBilledBytes = options?.reportedBilledBytes;
   }
 }
 
@@ -90,16 +145,93 @@ export function buildFishAudioHeaders(
   };
 }
 
+export interface FishAudioS3ProRequestOptions {
+  /** S3 Pro context-aware text normalization (default true for natural conversational speech) */
+  normalize?: boolean;
+  /** S3 Pro structured prosody controls (speed: 0.5-2.0, volume: -20..20 dB, normalize_loudness) */
+  prosody?: {
+    speed?: number;
+    volume?: number;
+    normalize_loudness?: boolean;
+  };
+  /** S3 Pro sampling temperature (0.1-1.0) */
+  temperature?: number;
+  /** S3 Pro nucleus sampling top_p (0.1-1.0) */
+  top_p?: number;
+  /** Latency preference ('normal' | 'balanced') */
+  latency?: 'normal' | 'balanced';
+}
+
 export function buildFishAudioRequestBody(params: {
   text: string;
   referenceId: string;
   format?: 'mp3' | 'wav' | 'opus';
-}): { text: string; reference_id: string; format: string } {
-  return {
+  model?: FishAudioModel;
+  s3ProOptions?: FishAudioS3ProRequestOptions;
+}): Record<string, unknown> & { text: string; reference_id: string; format: string } {
+  const body: Record<string, unknown> & { text: string; reference_id: string; format: string } = {
     text: params.text,
     reference_id: params.referenceId,
     format: params.format || 'mp3',
   };
+
+  // Attach verified S3 Pro structured API parameters ONLY when targeting s3-pro
+  if (params.model === S3_PRO_FISH_AUDIO_MODEL && params.s3ProOptions) {
+    const opts = params.s3ProOptions;
+    if (typeof opts.normalize === 'boolean') {
+      body.normalize = opts.normalize;
+    }
+    if (typeof opts.temperature === 'number' && Number.isFinite(opts.temperature)) {
+      body.temperature = opts.temperature;
+    }
+    if (typeof opts.top_p === 'number' && Number.isFinite(opts.top_p)) {
+      body.top_p = opts.top_p;
+    }
+    if (opts.latency === 'normal' || opts.latency === 'balanced') {
+      body.latency = opts.latency;
+    }
+    if (opts.prosody && typeof opts.prosody === 'object') {
+      const cleanProsody: Record<string, unknown> = {};
+      if (typeof opts.prosody.speed === 'number' && Number.isFinite(opts.prosody.speed)) {
+        cleanProsody.speed = opts.prosody.speed;
+      }
+      if (typeof opts.prosody.volume === 'number' && Number.isFinite(opts.prosody.volume)) {
+        cleanProsody.volume = opts.prosody.volume;
+      }
+      if (typeof opts.prosody.normalize_loudness === 'boolean') {
+        cleanProsody.normalize_loudness = opts.prosody.normalize_loudness;
+      }
+      if (Object.keys(cleanProsody).length > 0) {
+        body.prosody = cleanProsody;
+      }
+    }
+  }
+
+  return body;
+}
+
+export function serializeS3ProOptionsForFingerprint(
+  model: FishAudioModel,
+  opts?: FishAudioS3ProRequestOptions
+): string {
+  if (model !== S3_PRO_FISH_AUDIO_MODEL || !opts) return '';
+  const parts: string[] = [];
+  if (typeof opts.normalize === 'boolean') parts.push(`norm:${opts.normalize ? 1 : 0}`);
+  if (typeof opts.temperature === 'number' && Number.isFinite(opts.temperature)) {
+    parts.push(`temp:${opts.temperature}`);
+  }
+  if (typeof opts.top_p === 'number' && Number.isFinite(opts.top_p)) {
+    parts.push(`topp:${opts.top_p}`);
+  }
+  if (opts.latency) parts.push(`lat:${opts.latency}`);
+  if (opts.prosody) {
+    if (typeof opts.prosody.speed === 'number') parts.push(`spd:${opts.prosody.speed}`);
+    if (typeof opts.prosody.volume === 'number') parts.push(`vol:${opts.prosody.volume}`);
+    if (typeof opts.prosody.normalize_loudness === 'boolean') {
+      parts.push(`loud:${opts.prosody.normalize_loudness ? 1 : 0}`);
+    }
+  }
+  return parts.join(';');
 }
 
 export function isAuthOrBalanceStatus(status?: number): boolean {
@@ -123,8 +255,16 @@ export interface ResolvedClipDescriptor {
   messageId: string;
   mode: FishAudioSegmentMode;
   speaker?: string;
+  characterId?: string | null;
+  bookId?: string | null;
   voiceId: string;
   model: FishAudioModel;
+  standardModel: FishAudioStandardModel;
+  routingTier: CharacterVoiceModelTier;
+  performanceMode?: CharacterVoicePerformanceMode;
+  voiceDisabled: boolean;
+  allowFallbackToStandard: boolean;
+  format: 'mp3' | 'wav' | 'opus';
   cleanSpokenText: string;
   ttsDirectedText: string;
   fingerprint: string;
@@ -136,23 +276,92 @@ export interface ResolvedClipDescriptor {
   hasManualToneOverride: boolean;
   enabled: boolean;
   isPlayerDialogue: boolean;
+  hasRegisteredVoice: boolean;
+  voiceUnavailableReason:
+    | 'missing_voice'
+    | 'voice_disabled'
+    | 'dialogue_tts_disabled'
+    | 'narrative_tts_disabled'
+    | 'empty_text'
+    | null;
 }
 
 export interface PrepareClipResult {
-  status: 'ready' | 'disabled' | 'empty' | 'skipped_player_boundary' | 'aborted';
+  status:
+    | 'ready'
+    | 'disabled'
+    | 'missing_voice'
+    | 'empty'
+    | 'skipped_player_boundary'
+    | 'aborted';
   fromCache: boolean;
   fingerprint?: string;
   voiceId?: string;
   model?: FishAudioModel;
+  actualModel?: FishAudioModel;
+  performanceMode?: CharacterVoicePerformanceMode;
+  fallbackUsed?: boolean;
+  voiceDisabled?: boolean;
+  unavailableReason?: ResolvedClipDescriptor['voiceUnavailableReason'];
   resolution?: TtsToneResolution;
 }
 
 export interface PlayPreparedClipResult {
-  action: 'playing' | 'stopped' | 'disabled' | 'skipped_player_boundary';
+  action:
+    | 'playing'
+    | 'stopped'
+    | 'disabled'
+    | 'missing_voice'
+    | 'voice_disabled'
+    | 'skipped_player_boundary';
   fromCache: boolean;
+  unavailableReason?: ResolvedClipDescriptor['voiceUnavailableReason'];
+  actualModel?: FishAudioModel;
+  performanceMode?: CharacterVoicePerformanceMode;
+  fallbackUsed?: boolean;
   appliedTone?: TtsToneResolution;
   deliveryPlan?: TtsDeliveryPlan;
   completionPromise?: Promise<ClipCompletionOutcome>;
+}
+
+export interface VoiceComparisonSampleOptions {
+  voiceId: string;
+  text: string;
+  model: FishAudioModel;
+  performanceMode: CharacterVoicePerformanceMode;
+  speaker?: string;
+  characterId?: string | null;
+  character?: CharacterAsset | null;
+  bookId?: string | null;
+  narrationText?: string;
+  aiEmotion?: string | null;
+  aiVocalDelivery?: string | null;
+  apiKey?: string;
+  format?: 'mp3' | 'wav' | 'opus';
+  autoToneEnabled?: boolean;
+  inlineVocalCuesEnabled?: boolean;
+  s3ProOptions?: FishAudioS3ProRequestOptions;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface VoiceComparisonSampleResult {
+  status: 'ok';
+  model: FishAudioModel;
+  performanceMode: CharacterVoicePerformanceMode;
+  voiceId: string;
+  cleanSpokenText: string;
+  sentText: string;
+  appliedTag: string | null;
+  segmentCount: number;
+  fromCache: boolean;
+  audioBlob: Blob;
+  inputUtf8Bytes: number;
+  reportedBilledBytes?: number;
+  usageSource: TtsUsageMeasurementSource;
+  estimatedCostUsd: number;
+  durationMs: number;
+  resolution: TtsToneResolution;
 }
 
 export function buildAudioClipFingerprint(params: {
@@ -160,8 +369,39 @@ export function buildAudioClipFingerprint(params: {
   model: FishAudioModel;
   voiceId: string;
   ttsDirectedText: string;
+  format?: 'mp3' | 'wav' | 'opus';
+  performanceMode?: CharacterVoicePerformanceMode;
+  autoToneEnabled?: boolean;
+  inlineVocalCuesEnabled?: boolean;
+  toneKey?: string;
+  emotion?: string;
+  delivery?: string | null;
+  s3ProOptions?: FishAudioS3ProRequestOptions;
 }): string {
-  return `${params.mode}|${params.model}|${params.voiceId}|${params.ttsDirectedText}`;
+  const format = params.format || 'mp3';
+  const effectivePerformanceMode =
+    params.performanceMode ||
+    (params.mode === 'dialogue'
+      ? params.model === S3_PRO_FISH_AUDIO_MODEL
+        ? 'natural'
+        : 'minimal_direction'
+      : undefined);
+  const s3Sig = serializeS3ProOptionsForFingerprint(params.model, params.s3ProOptions);
+  const settingsSig = [
+    format,
+    effectivePerformanceMode ? `pm:${effectivePerformanceMode}` : '',
+    typeof params.autoToneEnabled === 'boolean' ? `auto:${params.autoToneEnabled ? 1 : 0}` : '',
+    typeof params.inlineVocalCuesEnabled === 'boolean'
+      ? `cues:${params.inlineVocalCuesEnabled ? 1 : 0}`
+      : '',
+    params.toneKey ? `tone:${params.toneKey}` : '',
+    params.emotion ? `emo:${params.emotion}` : '',
+    params.delivery && params.delivery !== 'natural' ? `del:${params.delivery}` : '',
+    s3Sig ? `s3:${s3Sig}` : '',
+  ]
+    .filter(Boolean)
+    .join(',');
+  return `${params.mode}|${params.model}|${params.voiceId}|${settingsSig}|${params.ttsDirectedText}`;
 }
 
 interface CacheEntry {
@@ -169,13 +409,19 @@ interface CacheEntry {
   blob: Blob;
   voiceId: string;
   model: FishAudioModel;
+  performanceMode?: CharacterVoicePerformanceMode;
+  format: 'mp3' | 'wav' | 'opus';
   text: string;
   speaker?: string;
+  characterId?: string | null;
+  bookId?: string | null;
   fingerprint: string;
   resolution?: TtsToneResolution;
   autoToneEnabled?: boolean;
   inlineVocalCuesEnabled?: boolean;
   hasManualToneOverride?: boolean;
+  reportedBilledBytes?: number;
+  usageSource?: TtsUsageMeasurementSource;
   cachedAt: number;
 }
 
@@ -187,6 +433,7 @@ export interface FishAudioServiceDeps {
   revokeObjectURL?: (url: string) => void;
   storage?: StorageLike | null;
   loadSettings?: () => FishAudioStoredSettings;
+  usageTracker?: TtsUsageTracker;
   /** Optional multiplier for `[pause]` / `[long pause]` durations (defaults to 1.0 real milliseconds) */
   pauseDurationScale?: number;
 }
@@ -194,9 +441,17 @@ export interface FishAudioServiceDeps {
 export interface PlayDialogueOptions {
   messageId: string;
   speaker?: string;
+  characterId?: string | null;
   text: string;
   apiKey?: string;
   model?: FishAudioModel;
+  format?: 'mp3' | 'wav' | 'opus';
+  bookId?: string | null;
+  bookVoiceRouting?: BookVoiceRoutingConfig | null;
+  tierOverride?: CharacterVoiceModelTier;
+  performanceModeOverride?: CharacterVoicePerformanceMode;
+  allowFallbackToStandard?: boolean;
+  s3ProOptions?: FishAudioS3ProRequestOptions;
   voiceIdOverride?: string;
   defaultVoiceIdOverride?: string;
   customVoiceMap?: Record<string, string>;
@@ -207,6 +462,7 @@ export interface PlayDialogueOptions {
   isProtagonist?: boolean;
   aiEmotion?: string | null;
   aiExpression?: string | null;
+  aiVocalDelivery?: string | null;
   recentHistory?: RecentDialogueTurnContext[];
   previousTtsTone?: PreviousTtsToneContext | null;
   relationshipHints?: string[];
@@ -221,6 +477,9 @@ export interface PlayNarrationOptions {
   narrationText: string;
   apiKey?: string;
   model?: FishAudioModel;
+  format?: 'mp3' | 'wav' | 'opus';
+  bookId?: string | null;
+  bookVoiceRouting?: BookVoiceRoutingConfig | null;
   narratorVoiceIdOverride?: string;
   defaultVoiceIdOverride?: string;
   autoToneEnabled?: boolean;
@@ -237,6 +496,7 @@ type ClipCompletionOutcome = 'ended' | 'cancelled' | 'error';
 export class FishAudioService {
   private audioCache = new Map<string, CacheEntry>();
   private messageIdToFingerprint = new Map<string, string>();
+  private failedFingerprints = new Set<string>();
   private inFlightSyntheses = new Map<
     string,
     {
@@ -264,8 +524,12 @@ export class FishAudioService {
     sequenceActive: false,
     sequenceIndex: 0,
     sequenceLength: 0,
+    activePerformanceSegmentIndex: null,
+    activePerformanceSegmentCount: 0,
   };
   private listeners = new Set<(state: FishAudioPlaybackState) => void>();
+  private performanceDiagnostics = new Map<string, Drama3PerformanceDiagnosticRecord>();
+  private diagnosticListeners = new Set<() => void>();
   private muted = false;
   private muteListeners = new Set<(muted: boolean) => void>();
   private requestCounter = 0;
@@ -277,6 +541,7 @@ export class FishAudioService {
   private createObjectURL: (blob: Blob) => string;
   private revokeObjectURL: (url: string) => void;
   private loadSettingsFn: () => FishAudioStoredSettings;
+  private usageTracker: TtsUsageTracker;
   private pauseDurationScale: number;
 
   constructor(deps?: FishAudioServiceDeps) {
@@ -302,10 +567,155 @@ export class FishAudioService {
       });
     this.loadSettingsFn =
       deps?.loadSettings || (() => loadFishAudioSettings(deps?.storage));
+    this.usageTracker =
+      deps?.usageTracker ||
+      (deps?.storage !== undefined ? new TtsUsageTracker(deps.storage) : ttsUsageTracker);
     this.pauseDurationScale =
       typeof deps?.pauseDurationScale === 'number' && deps.pauseDurationScale >= 0
         ? deps.pauseDurationScale
         : 1;
+  }
+
+  getUsageTracker(): TtsUsageTracker {
+    return this.usageTracker;
+  }
+
+  getPerformanceDiagnostic(messageId: string): Drama3PerformanceDiagnosticRecord | null {
+    const rec = this.performanceDiagnostics.get(messageId);
+    if (!rec) return null;
+    return {
+      ...rec,
+      segments: rec.segments.map((s) => ({ ...s, emphasis: [...s.emphasis], vocalEvents: [...s.vocalEvents] })),
+      synthesisFailures: rec.synthesisFailures.map((f) => ({ ...f })),
+      playbackOrder: [...rec.playbackOrder],
+      reusedAnalysis: { ...rec.reusedAnalysis },
+    };
+  }
+
+  getRecentPerformanceDiagnostics(): Drama3PerformanceDiagnosticRecord[] {
+    return Array.from(this.performanceDiagnostics.values())
+      .map((rec) => ({
+        ...rec,
+        segments: rec.segments.map((s) => ({ ...s, emphasis: [...s.emphasis], vocalEvents: [...s.vocalEvents] })),
+        synthesisFailures: rec.synthesisFailures.map((f) => ({ ...f })),
+        playbackOrder: [...rec.playbackOrder],
+        reusedAnalysis: { ...rec.reusedAnalysis },
+      }))
+      .reverse();
+  }
+
+  clearPerformanceDiagnostics(): void {
+    this.performanceDiagnostics.clear();
+    this.notifyDiagnosticListeners();
+  }
+
+  subscribeDiagnostics(listener: () => void): () => void {
+    this.diagnosticListeners.add(listener);
+    return () => {
+      this.diagnosticListeners.delete(listener);
+    };
+  }
+
+  private notifyDiagnosticListeners(): void {
+    this.diagnosticListeners.forEach((fn) => fn());
+  }
+
+  private upsertPerformanceDiagnostic(
+    record: Drama3PerformanceDiagnosticRecord
+  ): Drama3PerformanceDiagnosticRecord {
+    if (this.performanceDiagnostics.has(record.messageId)) {
+      this.performanceDiagnostics.delete(record.messageId);
+    }
+    this.performanceDiagnostics.set(record.messageId, record);
+    while (this.performanceDiagnostics.size > 25) {
+      const oldest = this.performanceDiagnostics.keys().next().value;
+      if (!oldest) break;
+      this.performanceDiagnostics.delete(oldest);
+    }
+    this.notifyDiagnosticListeners();
+    return record;
+  }
+
+  private createPerformanceDiagnosticRecord(params: {
+    messageId: string;
+    speaker?: string;
+    characterId?: string | null;
+    bookId?: string | null;
+    voiceId: string;
+    model: FishAudioModel;
+    plan: Drama3PerformancePlan;
+    format: 'mp3' | 'wav' | 'opus';
+    autoToneEnabled?: boolean;
+    inlineVocalCuesEnabled?: boolean;
+  }): Drama3PerformanceDiagnosticRecord {
+    const {
+      messageId,
+      speaker,
+      characterId,
+      bookId,
+      voiceId,
+      model,
+      plan,
+      format,
+      autoToneEnabled,
+      inlineVocalCuesEnabled,
+    } = params;
+    const segments: Drama3SegmentDiagnostic[] = plan.segments.map((seg) => ({
+      index: seg.index,
+      text: seg.text,
+      emotion: seg.emotion,
+      intention: seg.intention,
+      delivery: seg.delivery,
+      intensity: seg.intensity,
+      pacing: seg.pacing,
+      emphasis: [...seg.emphasis],
+      pauseAfterMs: seg.pauseAfterMs,
+      vocalEvents: [...seg.vocalEvents],
+      boundaryReason: seg.boundaryReason,
+      fishAudioInstructionTag: seg.fishAudioInstructionTag,
+      ttsText: seg.ttsText,
+      fingerprint: buildAudioClipFingerprint({
+        mode: 'dialogue',
+        model,
+        voiceId,
+        ttsDirectedText: seg.ttsText,
+        format,
+        performanceMode: seg.resolution?.performanceMode,
+        autoToneEnabled,
+        inlineVocalCuesEnabled,
+        toneKey: seg.resolution?.toneKey,
+        emotion: seg.resolution?.emotion,
+        delivery: seg.resolution?.delivery,
+      }),
+      utf8Bytes: measureUtf8Bytes(seg.ttsText),
+      cacheStatus: 'pending',
+      apiRequestIssued: false,
+    }));
+
+    return this.upsertPerformanceDiagnostic({
+      messageId,
+      timestamp: Date.now(),
+      speaker: speaker || plan.speaker || 'Speaker',
+      characterId: characterId || null,
+      bookId: bookId || null,
+      originalDialogue: plan.originalDialogue,
+      selectedVoiceId: voiceId,
+      selectedModel: model,
+      plannerActivated: true,
+      wasSegmented: plan.wasSegmented,
+      segmentationSummary: plan.segmentationSummary,
+      textPreservationVerified: plan.textPreservationVerified,
+      reusedAnalysis: { ...plan.reusedAnalysis },
+      segments,
+      cacheHits: 0,
+      cacheMisses: 0,
+      apiRequests: 0,
+      synthesisFailures: [],
+      playbackOrder: [],
+      totalUtf8BytesSent: 0,
+      estimatedFishAudioCostUsd: 0,
+      extraLlmCalls: 0,
+    });
   }
 
   getState(): FishAudioPlaybackState {
@@ -568,7 +978,9 @@ export class FishAudioService {
       this.state.loadingMessageId !== null ||
       this.state.pausedMessageId !== null ||
       this.state.activeMode !== null ||
-      this.state.sequenceActive
+      this.state.sequenceActive ||
+      this.state.activePerformanceSegmentIndex !== null ||
+      (this.state.activePerformanceSegmentCount || 0) > 0
     ) {
       this.updateState({
         loadingMessageId: null,
@@ -578,6 +990,8 @@ export class FishAudioService {
         sequenceActive: false,
         sequenceIndex: 0,
         sequenceLength: 0,
+        activePerformanceSegmentIndex: null,
+        activePerformanceSegmentCount: 0,
       });
     }
   }
@@ -599,6 +1013,7 @@ export class FishAudioService {
   clearCache() {
     this.audioCache.clear();
     this.messageIdToFingerprint.clear();
+    this.failedFingerprints.clear();
   }
 
   getCacheSize(): number {
@@ -607,7 +1022,7 @@ export class FishAudioService {
 
   /**
    * Invalidates cached entries matching a predicate (e.g. when a character voice,
-   * narrator voice, or Fish Audio model changes) and cancels obsolete in-flight syntheses.
+   * narrator voice, or Fish Audio model tier changes) and cancels obsolete in-flight syntheses.
    */
   invalidateCacheEntries(predicate?: (entry: CacheEntry) => boolean): number {
     if (!predicate) {
@@ -620,6 +1035,7 @@ export class FishAudioService {
     for (const [fp, entry] of Array.from(this.audioCache.entries())) {
       if (predicate(entry)) {
         this.audioCache.delete(fp);
+        this.failedFingerprints.delete(fp);
         removed++;
       }
     }
@@ -632,15 +1048,16 @@ export class FishAudioService {
   }
 
   /**
-   * Selectively invalidates ONLY cached clips whose Fish Audio voice, model, or delivery
-   * settings (auto-emotion / inline vocal cues) no longer match current settings.
+   * Selectively invalidates ONLY cached clips whose Fish Audio voice, per-character model tier,
+   * or delivery settings (auto-emotion / inline vocal cues) no longer match current settings.
    * Unaffected characters' cached audio remains intact.
    */
-  invalidateCacheForCurrentSettings(): number {
+  invalidateCacheForCurrentSettings(
+    bookId?: string | null,
+    bookVoiceRouting?: BookVoiceRoutingConfig | null
+  ): number {
     const settings = this.loadSettingsFn();
-    const effectiveModel: FishAudioModel = isValidFishAudioModel(settings.model)
-      ? settings.model
-      : DEFAULT_FISH_AUDIO_MODEL;
+    const standardModel = resolveStandardFishAudioModel(settings);
     const narratorVoiceId = resolveNarratorVoiceId(
       settings.characterVoices,
       settings.narratorVoiceId,
@@ -649,11 +1066,35 @@ export class FishAudioService {
     const effectiveAutoEmotion = settings.autoEmotionEnabled !== false;
     const effectiveInlineCues = settings.inlineVocalCuesEnabled !== false;
 
+    // Reset previous failure locks when settings change so the user can retry after fixing config
+    this.failedFingerprints.clear();
+
     return this.invalidateCacheEntries((entry) => {
-      if (entry.model !== effectiveModel) return true;
+      const entryBookId = bookId ?? entry.bookId ?? null;
+      const hasBookContext = Boolean(entryBookId || bookVoiceRouting);
+
       if (entry.mode === 'narrative') {
+        const expectedNarrModel: FishAudioModel = hasBookContext
+          ? standardModel
+          : isValidFishAudioModel(settings.model)
+          ? settings.model
+          : standardModel;
+        if (entry.model !== expectedNarrModel) return true;
         return entry.voiceId !== narratorVoiceId;
       }
+
+      const routing = resolveCharacterTtsRouting({
+        characterId: entry.characterId,
+        speakerName: entry.speaker,
+        bookId: entryBookId,
+        bookVoiceRouting: entryBookId === bookId ? bookVoiceRouting : undefined,
+        settings,
+      });
+      if (routing.voiceDisabled || entry.model !== routing.model) return true;
+      if (entry.performanceMode && entry.performanceMode !== routing.performanceMode) {
+        return true;
+      }
+
       const expectedVoiceId = resolveCharacterVoiceId(
         entry.speaker,
         settings.characterVoices,
@@ -746,6 +1187,8 @@ export class FishAudioService {
             loadingMessageId: null,
             playingMessageId: null,
             pausedMessageId: null,
+            activePerformanceSegmentIndex: null,
+            activePerformanceSegmentCount: 0,
             ...(this.state.sequenceActive ? {} : { activeMode: null }),
           });
         }
@@ -760,6 +1203,8 @@ export class FishAudioService {
           playingMessageId: null,
           pausedMessageId: null,
           activeMode: null,
+          activePerformanceSegmentIndex: null,
+          activePerformanceSegmentCount: 0,
         });
       }
     };
@@ -792,13 +1237,41 @@ export class FishAudioService {
     return { completionPromise };
   }
 
+  private parseReportedBilledBytes(
+    response?: Response,
+    errJson?: Record<string, any> | null
+  ): number | undefined {
+    const fromJson = errJson?.reportedBilledBytes;
+    if (typeof fromJson === 'number' && Number.isFinite(fromJson) && fromJson >= 0) {
+      return Math.round(fromJson);
+    }
+    const headerVal =
+      response?.headers?.get?.('x-fish-audio-billed-bytes') ||
+      response?.headers?.get?.('x-billed-bytes') ||
+      response?.headers?.get?.('x-usage-bytes');
+    if (headerVal) {
+      const parsed = Number(headerVal);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.round(parsed);
+      }
+    }
+    return undefined;
+  }
+
   private async fetchSynthesizedBlob(params: {
     mode: FishAudioSegmentMode;
     messageId: string;
     speaker?: string;
+    characterId?: string | null;
+    bookId?: string | null;
     ttsDirectedText: string;
     referenceId: string;
     effectiveModel: FishAudioModel;
+    standardModel?: FishAudioStandardModel;
+    performanceMode?: CharacterVoicePerformanceMode;
+    allowFallbackToStandard?: boolean;
+    format?: 'mp3' | 'wav' | 'opus';
+    s3ProOptions?: FishAudioS3ProRequestOptions;
     resolution: TtsToneResolution;
     autoToneEnabled?: boolean;
     inlineVocalCuesEnabled?: boolean;
@@ -806,14 +1279,25 @@ export class FishAudioService {
     apiKey?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
+    isBackgroundPreload?: boolean;
+    fallbackFromModel?: FishAudioModel;
+    performanceSegmentIndex?: number;
+    performanceSegmentCount?: number;
   }): Promise<CacheEntry> {
     const {
       mode,
       messageId,
       speaker,
+      characterId,
+      bookId,
       ttsDirectedText,
       referenceId,
       effectiveModel,
+      standardModel,
+      performanceMode,
+      allowFallbackToStandard = false,
+      format = 'mp3',
+      s3ProOptions,
       resolution,
       autoToneEnabled,
       inlineVocalCuesEnabled,
@@ -821,13 +1305,30 @@ export class FishAudioService {
       apiKey,
       signal,
       timeoutMs = DEFAULT_TTS_REQUEST_TIMEOUT_MS,
+      isBackgroundPreload = false,
+      fallbackFromModel,
+      performanceSegmentIndex,
+      performanceSegmentCount,
     } = params;
+
+    const effectiveS3ProOptions: FishAudioS3ProRequestOptions | undefined =
+      effectiveModel === S3_PRO_FISH_AUDIO_MODEL
+        ? s3ProOptions || { normalize: true }
+        : undefined;
 
     const fingerprint = buildAudioClipFingerprint({
       mode,
       model: effectiveModel,
       voiceId: referenceId,
       ttsDirectedText,
+      format,
+      performanceMode: performanceMode || resolution?.performanceMode,
+      autoToneEnabled,
+      inlineVocalCuesEnabled,
+      toneKey: resolution?.toneKey,
+      emotion: resolution?.emotion,
+      delivery: resolution?.delivery,
+      s3ProOptions: effectiveS3ProOptions,
     });
 
     const cached = this.getCachedEntry(fingerprint);
@@ -841,6 +1342,28 @@ export class FishAudioService {
       abortErr.name = 'AbortError';
       throw abortErr;
     }
+
+    // Prevent repeated automatic background retries for failed Drama 3 or S3 Pro clips
+    if (
+      isBackgroundPreload &&
+      (effectiveModel === DRAMA_3_FISH_AUDIO_MODEL || effectiveModel === S3_PRO_FISH_AUDIO_MODEL) &&
+      this.failedFingerprints.has(fingerprint)
+    ) {
+      const modelLabel =
+        effectiveModel === DRAMA_3_FISH_AUDIO_MODEL ? 'Drama 3' : 'S3 Pro';
+      throw new FishAudioTtsError(
+        `Fish Audio ${modelLabel} previously failed for ${speaker || 'this character'}; skipping automatic background retry to avoid duplicate requests.`,
+        {
+          model: effectiveModel,
+          isPremiumModelFailure: effectiveModel === DRAMA_3_FISH_AUDIO_MODEL,
+          characterId: characterId || undefined,
+          speaker,
+          fallbackAttempted: false,
+        }
+      );
+    }
+
+    const isRetry = this.failedFingerprints.has(fingerprint);
 
     // Deduplicate concurrent TTS synthesis requests for the exact same fingerprint
     let shared = this.inFlightSyntheses.get(fingerprint);
@@ -859,13 +1382,59 @@ export class FishAudioService {
             }, timeoutMs)
           : null;
 
+      const recordFailure = (opts: {
+        httpStatus?: number;
+        errorMessage: string;
+        reportedBilledBytes?: number;
+      }) => {
+        this.failedFingerprints.add(fingerprint);
+        this.usageTracker.record({
+          bookId,
+          mode,
+          characterId: characterId || undefined,
+          speakerName: speaker,
+          voiceId: referenceId,
+          model: effectiveModel,
+          performanceMode: performanceMode || resolution?.performanceMode,
+          status: 'failed',
+          inputText: ttsDirectedText,
+          reportedBilledBytes: opts.reportedBilledBytes,
+          usageSource:
+            typeof opts.reportedBilledBytes === 'number'
+              ? 'provider_reported'
+              : 'estimated_utf8_bytes',
+          httpStatus: opts.httpStatus,
+          errorMessage: opts.errorMessage,
+          isRetry,
+          fallbackUsed: Boolean(fallbackFromModel),
+          fallbackFromModel,
+          performanceSegmentIndex,
+          performanceSegmentCount,
+        });
+      };
+
+      const buildModelAwareMessage = (baseMsg: string, status?: number): string => {
+        if (
+          effectiveModel !== DRAMA_3_FISH_AUDIO_MODEL &&
+          effectiveModel !== S3_PRO_FISH_AUDIO_MODEL
+        ) {
+          return baseMsg;
+        }
+        const modelLabel = effectiveModel === DRAMA_3_FISH_AUDIO_MODEL ? 'Drama 3' : 'S3 Pro';
+        const who = speaker ? ` for ${speaker}` : '';
+        const codePart = status ? ` (HTTP ${status})` : '';
+        return `Fish Audio ${modelLabel} failed${who}${codePart}: ${baseMsg}`;
+      };
+
       const promise = (async (): Promise<CacheEntry> => {
         let response: Response;
         try {
           const requestBody = buildFishAudioRequestBody({
             text: ttsDirectedText,
             referenceId,
-            format: 'mp3',
+            format,
+            model: effectiveModel,
+            s3ProOptions: effectiveS3ProOptions,
           });
 
           const isDirectFishUrl = this.endpoint.includes('api.fish.audio');
@@ -889,19 +1458,35 @@ export class FishAudioService {
           });
         } catch (err: any) {
           if (timedOut) {
-            throw new FishAudioTtsError(
-              `Fish Audio TTS request timed out after ${Math.round(timeoutMs / 1000)}s.`,
-              { isAuthOrCreditError: false, isNetworkError: true }
+            const msg = buildModelAwareMessage(
+              `Request timed out after ${Math.round(timeoutMs / 1000)}s.`
             );
+            recordFailure({ errorMessage: msg });
+            throw new FishAudioTtsError(msg, {
+              isAuthOrCreditError: false,
+              isNetworkError: true,
+              model: effectiveModel,
+              isPremiumModelFailure: effectiveModel === DRAMA_3_FISH_AUDIO_MODEL,
+              characterId: characterId || undefined,
+              speaker,
+              fallbackAttempted: false,
+            });
           }
           if (err?.name === 'AbortError' || controller.signal.aborted) {
             const abortErr = new Error('TTS request aborted');
             abortErr.name = 'AbortError';
             throw abortErr;
           }
-          throw new FishAudioTtsError(FISH_AUDIO_NETWORK_ERROR, {
+          const msg = buildModelAwareMessage(FISH_AUDIO_NETWORK_ERROR);
+          recordFailure({ errorMessage: msg });
+          throw new FishAudioTtsError(msg, {
             isAuthOrCreditError: false,
             isNetworkError: true,
+            model: effectiveModel,
+            isPremiumModelFailure: effectiveModel === DRAMA_3_FISH_AUDIO_MODEL,
+            characterId: characterId || undefined,
+            speaker,
+            fallbackAttempted: false,
           });
         } finally {
           if (timer) clearTimeout(timer);
@@ -909,11 +1494,12 @@ export class FishAudioService {
 
         if (!response.ok) {
           let errorBodyMessage = '';
+          let errJson: Record<string, any> | null = null;
           let flaggedAuthOrCredit = isAuthOrBalanceStatus(response.status);
           try {
             const contentType = response.headers?.get?.('content-type') || '';
             if (contentType.includes('application/json')) {
-              const errJson = await response.json();
+              errJson = await response.json();
               errorBodyMessage = errJson?.error || errJson?.message || '';
               if (errJson?.isAuthOrCreditError) {
                 flaggedAuthOrCredit = true;
@@ -925,22 +1511,51 @@ export class FishAudioService {
             // Ignore body parse errors
           }
 
+          const reportedBilledBytes = this.parseReportedBilledBytes(response, errJson);
+
           if (flaggedAuthOrCredit) {
-            throw new FishAudioTtsError(FISH_AUDIO_CREDIT_OR_KEY_ERROR, {
+            const msg =
+              effectiveModel === DRAMA_3_FISH_AUDIO_MODEL ||
+              effectiveModel === S3_PRO_FISH_AUDIO_MODEL
+                ? buildModelAwareMessage(FISH_AUDIO_CREDIT_OR_KEY_ERROR, response.status)
+                : FISH_AUDIO_CREDIT_OR_KEY_ERROR;
+            recordFailure({
+              httpStatus: response.status,
+              errorMessage: msg,
+              reportedBilledBytes,
+            });
+            throw new FishAudioTtsError(msg, {
               status: response.status,
               isAuthOrCreditError: true,
               isNetworkError: false,
+              model: effectiveModel,
+              isPremiumModelFailure: effectiveModel === DRAMA_3_FISH_AUDIO_MODEL,
+              characterId: characterId || undefined,
+              speaker,
+              fallbackAttempted: false,
+              reportedBilledBytes,
             });
           }
 
-          throw new FishAudioTtsError(
-            errorBodyMessage || `Fish Audio TTS request failed (HTTP ${response.status}).`,
-            {
-              status: response.status,
-              isAuthOrCreditError: false,
-              isNetworkError: false,
-            }
-          );
+          const rawFailure =
+            errorBodyMessage || `Fish Audio TTS request failed (HTTP ${response.status}).`;
+          const msg = buildModelAwareMessage(rawFailure, response.status);
+          recordFailure({
+            httpStatus: response.status,
+            errorMessage: msg,
+            reportedBilledBytes,
+          });
+          throw new FishAudioTtsError(msg, {
+            status: response.status,
+            isAuthOrCreditError: false,
+            isNetworkError: false,
+            model: effectiveModel,
+            isPremiumModelFailure: effectiveModel === DRAMA_3_FISH_AUDIO_MODEL,
+            characterId: characterId || undefined,
+            speaker,
+            fallbackAttempted: false,
+            reportedBilledBytes,
+          });
         }
 
         let audioBlob: Blob;
@@ -955,24 +1570,62 @@ export class FishAudioService {
             abortErr.name = 'AbortError';
             throw abortErr;
           }
-          throw new FishAudioTtsError(
-            blobErr?.message || 'Failed to decode Fish Audio audio stream.',
-            { isAuthOrCreditError: false, isNetworkError: false }
+          const msg = buildModelAwareMessage(
+            blobErr?.message || 'Failed to decode Fish Audio audio stream.'
           );
+          recordFailure({ errorMessage: msg });
+          throw new FishAudioTtsError(msg, {
+            isAuthOrCreditError: false,
+            isNetworkError: false,
+            model: effectiveModel,
+            isPremiumModelFailure: effectiveModel === DRAMA_3_FISH_AUDIO_MODEL,
+            characterId: characterId || undefined,
+            speaker,
+            fallbackAttempted: false,
+          });
         }
+
+        const reportedBilledBytes = this.parseReportedBilledBytes(response, null);
+        const usageSource: TtsUsageMeasurementSource =
+          typeof reportedBilledBytes === 'number' ? 'provider_reported' : 'estimated_utf8_bytes';
+        this.failedFingerprints.delete(fingerprint);
+        this.usageTracker.record({
+          bookId,
+          mode,
+          characterId: characterId || undefined,
+          speakerName: speaker,
+          voiceId: referenceId,
+          model: effectiveModel,
+          performanceMode: performanceMode || resolution?.performanceMode,
+          status: 'generated',
+          inputText: ttsDirectedText,
+          reportedBilledBytes,
+          usageSource,
+          isRetry,
+          fallbackUsed: Boolean(fallbackFromModel),
+          fallbackFromModel,
+          performanceSegmentIndex,
+          performanceSegmentCount,
+        });
 
         const entry: CacheEntry = {
           mode,
           blob: audioBlob,
           voiceId: referenceId,
           model: effectiveModel,
+          performanceMode: performanceMode || resolution?.performanceMode,
+          format,
           text: ttsDirectedText,
           speaker,
+          characterId: characterId || null,
+          bookId: bookId || null,
           fingerprint,
           resolution,
           autoToneEnabled,
           inlineVocalCuesEnabled,
           hasManualToneOverride,
+          reportedBilledBytes,
+          usageSource,
           cachedAt: Date.now(),
         };
         this.setCachedEntry(messageId, entry);
@@ -989,68 +1642,123 @@ export class FishAudioService {
 
     shared.refCount += 1;
 
-    if (!signal) {
+    const waitForShared = async (): Promise<CacheEntry> => {
+      if (!signal) {
+        try {
+          const entry = await shared!.promise;
+          this.messageIdToFingerprint.set(messageId, entry.fingerprint);
+          return entry;
+        } finally {
+          shared!.refCount = Math.max(0, shared!.refCount - 1);
+        }
+      }
+
+      // Race shared synthesis against caller's AbortSignal without aborting other active waiters
+      return await new Promise<CacheEntry>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          shared!.refCount = Math.max(0, shared!.refCount - 1);
+          if (shared!.refCount === 0) {
+            try {
+              shared!.controller.abort();
+            } catch {
+              // ignore
+            }
+          }
+          const abortErr = new Error('TTS request aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        };
+
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+
+        shared!.promise.then(
+          (entry) => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            shared!.refCount = Math.max(0, shared!.refCount - 1);
+            this.messageIdToFingerprint.set(messageId, entry.fingerprint);
+            resolve(entry);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            shared!.refCount = Math.max(0, shared!.refCount - 1);
+            reject(err);
+          }
+        );
+      });
+    };
+
+    try {
+      return await waitForShared();
+    } catch (err: any) {
+      // Explicit opt-in fallback ONLY: NEVER silently downgrade Drama 3 to Standard TTS!
+      const canFallback =
+        effectiveModel === DRAMA_3_FISH_AUDIO_MODEL &&
+        allowFallbackToStandard === true &&
+        !fallbackFromModel &&
+        Boolean(standardModel) &&
+        err instanceof FishAudioTtsError &&
+        !err.isAuthOrCreditError &&
+        !signal?.aborted;
+
+      if (!canFallback || !standardModel) {
+        throw err;
+      }
+
       try {
-        const entry = await shared.promise;
-        this.messageIdToFingerprint.set(messageId, fingerprint);
-        return entry;
-      } finally {
-        shared.refCount = Math.max(0, shared.refCount - 1);
+        return await this.fetchSynthesizedBlob({
+          ...params,
+          effectiveModel: standardModel,
+          allowFallbackToStandard: false,
+          fallbackFromModel: DRAMA_3_FISH_AUDIO_MODEL,
+        });
+      } catch (fallbackErr: any) {
+        if (fallbackErr?.name === 'AbortError' || signal?.aborted) {
+          throw fallbackErr;
+        }
+        throw new FishAudioTtsError(
+          `${err.message} Explicit Standard TTS fallback (${standardModel}) also failed: ${
+            fallbackErr?.message || 'Unknown error'
+          }`,
+          {
+            status: fallbackErr?.status ?? err.status,
+            isAuthOrCreditError: Boolean(fallbackErr?.isAuthOrCreditError),
+            isNetworkError: Boolean(fallbackErr?.isNetworkError),
+            model: DRAMA_3_FISH_AUDIO_MODEL,
+            isPremiumModelFailure: true,
+            characterId: characterId || undefined,
+            speaker,
+            fallbackAttempted: true,
+            reportedBilledBytes: err.reportedBilledBytes,
+          }
+        );
       }
     }
-
-    // Race shared synthesis against caller's AbortSignal without aborting other active waiters
-    return await new Promise<CacheEntry>((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        shared!.refCount = Math.max(0, shared!.refCount - 1);
-        if (shared!.refCount === 0) {
-          try {
-            shared!.controller.abort();
-          } catch {
-            // ignore
-          }
-        }
-        const abortErr = new Error('TTS request aborted');
-        abortErr.name = 'AbortError';
-        reject(abortErr);
-      };
-
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      shared!.promise.then(
-        (entry) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          shared!.refCount = Math.max(0, shared!.refCount - 1);
-          this.messageIdToFingerprint.set(messageId, fingerprint);
-          resolve(entry);
-        },
-        (err) => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener('abort', onAbort);
-          shared!.refCount = Math.max(0, shared!.refCount - 1);
-          reject(err);
-        }
-      );
-    });
   }
 
   private async synthesizeAndPlayClip(params: {
     mode: FishAudioSegmentMode;
     messageId: string;
     speaker?: string;
+    characterId?: string | null;
+    bookId?: string | null;
     ttsDirectedText: string;
     referenceId: string;
     effectiveModel: FishAudioModel;
+    standardModel?: FishAudioStandardModel;
+    performanceMode?: CharacterVoicePerformanceMode;
+    allowFallbackToStandard?: boolean;
+    format?: 'mp3' | 'wav' | 'opus';
     resolution: TtsToneResolution;
     deliveryPlan?: TtsDeliveryPlan;
     autoToneEnabled?: boolean;
@@ -1063,6 +1771,8 @@ export class FishAudioService {
   }): Promise<{
     action: 'playing' | 'stopped';
     fromCache: boolean;
+    actualModel?: FishAudioModel;
+    fallbackUsed?: boolean;
     appliedTone?: TtsToneResolution;
     deliveryPlan?: TtsDeliveryPlan;
     completionPromise?: Promise<ClipCompletionOutcome>;
@@ -1071,9 +1781,15 @@ export class FishAudioService {
       mode,
       messageId,
       speaker,
+      characterId,
+      bookId,
       ttsDirectedText,
       referenceId,
       effectiveModel,
+      standardModel,
+      performanceMode,
+      allowFallbackToStandard = false,
+      format = 'mp3',
       resolution,
       deliveryPlan,
       autoToneEnabled,
@@ -1127,8 +1843,14 @@ export class FishAudioService {
         mode,
         messageId,
         speaker,
+        characterId,
+        bookId,
         referenceId,
         effectiveModel,
+        standardModel,
+        performanceMode,
+        allowFallbackToStandard,
+        format,
         resolution,
         deliveryPlan,
         autoToneEnabled,
@@ -1145,18 +1867,73 @@ export class FishAudioService {
       deliveryPlan?.steps.length === 1 && deliveryPlan.steps[0].kind === 'speech'
         ? deliveryPlan.steps[0].ttsText
         : ttsDirectedText;
+    const effectiveResolution =
+      deliveryPlan?.steps.length === 1 && deliveryPlan.steps[0].kind === 'speech'
+        ? deliveryPlan.steps[0].resolution
+        : resolution;
 
+    const singleDiagnostic =
+      deliveryPlan?.performancePlan && mode === 'dialogue'
+        ? this.createPerformanceDiagnosticRecord({
+            messageId,
+            speaker,
+            characterId,
+            bookId,
+            voiceId: referenceId,
+            model: effectiveModel,
+            plan: deliveryPlan.performancePlan,
+            format,
+            autoToneEnabled,
+            inlineVocalCuesEnabled,
+          })
+        : null;
+
+    const effectiveS3ProOptions: FishAudioS3ProRequestOptions | undefined =
+      effectiveModel === S3_PRO_FISH_AUDIO_MODEL ? { normalize: true } : undefined;
+
+    const resolvedPerfMode = performanceMode || effectiveResolution?.performanceMode;
     const fingerprint = buildAudioClipFingerprint({
       mode,
       model: effectiveModel,
       voiceId: referenceId,
       ttsDirectedText: effectiveDirectedText,
+      format,
+      performanceMode: resolvedPerfMode,
+      autoToneEnabled,
+      inlineVocalCuesEnabled,
+      toneKey: effectiveResolution?.toneKey,
+      emotion: effectiveResolution?.emotion,
+      delivery: effectiveResolution?.delivery,
+      s3ProOptions: effectiveS3ProOptions,
     });
 
-    // Check in-memory Blob cache first (validating mode, text, voiceId, AND model via fingerprint)
+    // Check in-memory Blob cache first (validating mode, text, voiceId, format, delivery, AND model)
     const cached = this.getCachedEntry(fingerprint);
     if (cached) {
       this.messageIdToFingerprint.set(messageId, fingerprint);
+      this.usageTracker.record({
+        bookId,
+        mode,
+        characterId: characterId || undefined,
+        speakerName: speaker,
+        voiceId: referenceId,
+        model: cached.model,
+        status: 'cached',
+        inputText: effectiveDirectedText,
+        ...(singleDiagnostic ? { performanceSegmentIndex: 0, performanceSegmentCount: 1 } : {}),
+      });
+      if (singleDiagnostic && singleDiagnostic.segments[0]) {
+        singleDiagnostic.segments[0].cacheStatus = 'hit';
+        singleDiagnostic.segments[0].apiRequestIssued = false;
+        singleDiagnostic.segments[0].actualModel = cached.model;
+        singleDiagnostic.cacheHits = 1;
+        singleDiagnostic.playbackOrder.push(0);
+        this.notifyDiagnosticListeners();
+      }
+      this.updateState({
+        activePerformanceSegmentIndex: singleDiagnostic ? 0 : null,
+        activePerformanceSegmentCount: singleDiagnostic ? 1 : 0,
+      });
       const { completionPromise } = await this.playBlob(
         messageId,
         cached.blob,
@@ -1166,7 +1943,9 @@ export class FishAudioService {
       return {
         action: 'playing',
         fromCache: true,
-        appliedTone: cached.resolution || resolution,
+        actualModel: cached.model,
+        fallbackUsed: false,
+        appliedTone: cached.resolution || effectiveResolution,
         deliveryPlan,
         completionPromise,
       };
@@ -1177,6 +1956,8 @@ export class FishAudioService {
       playingMessageId: null,
       pausedMessageId: null,
       activeMode: mode,
+      activePerformanceSegmentIndex: singleDiagnostic ? 0 : null,
+      activePerformanceSegmentCount: singleDiagnostic ? 1 : 0,
     });
 
     const playbackAbortController = new AbortController();
@@ -1202,16 +1983,24 @@ export class FishAudioService {
         mode,
         messageId,
         speaker,
+        characterId,
+        bookId,
         ttsDirectedText: effectiveDirectedText,
         referenceId,
         effectiveModel,
-        resolution,
+        standardModel,
+        performanceMode: resolvedPerfMode,
+        allowFallbackToStandard,
+        format,
+        s3ProOptions: effectiveS3ProOptions,
+        resolution: effectiveResolution,
         autoToneEnabled,
         inlineVocalCuesEnabled,
         hasManualToneOverride,
         apiKey,
         signal: playbackAbortController.signal,
         timeoutMs,
+        ...(singleDiagnostic ? { performanceSegmentIndex: 0, performanceSegmentCount: 1 } : {}),
       });
     } catch (err: any) {
       if (signal) {
@@ -1231,15 +2020,33 @@ export class FishAudioService {
             playingMessageId: null,
             pausedMessageId: null,
             activeMode: null,
+            activePerformanceSegmentIndex: null,
+            activePerformanceSegmentCount: 0,
           });
         }
         return { action: 'stopped', fromCache: false };
+      }
+      if (singleDiagnostic && singleDiagnostic.segments[0]) {
+        singleDiagnostic.segments[0].cacheStatus = 'failed';
+        singleDiagnostic.segments[0].apiRequestIssued = true;
+        singleDiagnostic.segments[0].errorMessage = err?.message || 'Synthesis failed';
+        singleDiagnostic.cacheMisses = 1;
+        singleDiagnostic.apiRequests = 1;
+        singleDiagnostic.synthesisFailures.push({
+          segmentIndex: 0,
+          message: err?.message || 'Synthesis failed',
+          status: err?.status,
+          timestamp: Date.now(),
+        });
+        this.notifyDiagnosticListeners();
       }
       this.updateState({
         loadingMessageId: null,
         playingMessageId: null,
         pausedMessageId: null,
         activeMode: null,
+        activePerformanceSegmentIndex: null,
+        activePerformanceSegmentCount: 0,
       });
       throw err;
     }
@@ -1255,6 +2062,19 @@ export class FishAudioService {
       return { action: 'stopped', fromCache: false };
     }
 
+    if (singleDiagnostic && singleDiagnostic.segments[0]) {
+      const segBytes = singleDiagnostic.segments[0].utf8Bytes;
+      singleDiagnostic.segments[0].cacheStatus = 'miss';
+      singleDiagnostic.segments[0].apiRequestIssued = true;
+      singleDiagnostic.segments[0].actualModel = entry.model;
+      singleDiagnostic.cacheMisses = 1;
+      singleDiagnostic.apiRequests = 1;
+      singleDiagnostic.totalUtf8BytesSent = segBytes;
+      singleDiagnostic.estimatedFishAudioCostUsd = estimateFishAudioCostUsd(entry.model, segBytes);
+      singleDiagnostic.playbackOrder.push(0);
+      this.notifyDiagnosticListeners();
+    }
+
     const { completionPromise } = await this.playBlob(
       messageId,
       entry.blob,
@@ -1264,23 +2084,32 @@ export class FishAudioService {
     return {
       action: 'playing',
       fromCache: false,
-      appliedTone: entry.resolution || resolution,
+      actualModel: entry.model,
+      fallbackUsed: entry.model !== effectiveModel,
+      appliedTone: entry.resolution || effectiveResolution,
       deliveryPlan,
       completionPromise,
     };
   }
 
   /**
-   * Executes a multi-step TTS delivery plan (e.g., speech -> real silence pause -> speech,
-   * or mid-line emotional/whisper delivery shifts) in strict chronological order, pre-fetching
-   * later segments in parallel while earlier segments play so transitions feel seamless.
+   * Executes a multi-step TTS delivery plan (e.g., Drama 3 Sequential Performance Synthesis,
+   * speech -> real silence pause -> speech, or mid-line delivery shifts) in strict chronological
+   * order. Uses bounded lookahead buffering so the next segment is ready before the current
+   * segment finishes while avoiding wasted requests if playback stops early.
    */
   private async synthesizeAndPlayDeliveryPlan(params: {
     mode: FishAudioSegmentMode;
     messageId: string;
     speaker?: string;
+    characterId?: string | null;
+    bookId?: string | null;
     referenceId: string;
     effectiveModel: FishAudioModel;
+    standardModel?: FishAudioStandardModel;
+    performanceMode?: CharacterVoicePerformanceMode;
+    allowFallbackToStandard?: boolean;
+    format?: 'mp3' | 'wav' | 'opus';
     resolution: TtsToneResolution;
     deliveryPlan: TtsDeliveryPlan;
     autoToneEnabled?: boolean;
@@ -1293,6 +2122,8 @@ export class FishAudioService {
   }): Promise<{
     action: 'playing' | 'stopped';
     fromCache: boolean;
+    actualModel?: FishAudioModel;
+    fallbackUsed?: boolean;
     appliedTone?: TtsToneResolution;
     deliveryPlan: TtsDeliveryPlan;
     completionPromise?: Promise<ClipCompletionOutcome>;
@@ -1301,8 +2132,14 @@ export class FishAudioService {
       mode,
       messageId,
       speaker,
+      characterId,
+      bookId,
       referenceId,
       effectiveModel,
+      standardModel,
+      performanceMode,
+      allowFallbackToStandard = false,
+      format = 'mp3',
       resolution,
       deliveryPlan,
       autoToneEnabled,
@@ -1321,7 +2158,31 @@ export class FishAudioService {
       return { action: 'stopped', fromCache: false, deliveryPlan };
     }
 
+    const totalSpeechSegments = speechSteps.length;
+    const isDrama3Performance = Boolean(deliveryPlan.performancePlan && mode === 'dialogue');
+    const diagnostic =
+      isDrama3Performance && deliveryPlan.performancePlan
+        ? this.createPerformanceDiagnosticRecord({
+            messageId,
+            speaker,
+            characterId,
+            bookId,
+            voiceId: referenceId,
+            model: effectiveModel,
+            plan: deliveryPlan.performancePlan,
+            format,
+            autoToneEnabled,
+            inlineVocalCuesEnabled,
+          })
+        : null;
+
+    const speechOrdinalByStepIndex = new Map<number, number>();
+    speechSteps.forEach((s, ordinal) => {
+      speechOrdinalByStepIndex.set(s.index, ordinal);
+    });
+
     const stepFingerprints = new Map<number, string>();
+    const preCachedSteps = new Set<number>();
     let allCached = true;
     for (const s of speechSteps) {
       const fp = buildAudioClipFingerprint({
@@ -1329,9 +2190,19 @@ export class FishAudioService {
         model: effectiveModel,
         voiceId: referenceId,
         ttsDirectedText: s.ttsText,
+        format,
+        performanceMode: performanceMode || s.resolution?.performanceMode,
+        autoToneEnabled,
+        inlineVocalCuesEnabled,
+        toneKey: s.resolution?.toneKey,
+        emotion: s.resolution?.emotion,
+        delivery: s.resolution?.delivery,
+        s3ProOptions: effectiveModel === S3_PRO_FISH_AUDIO_MODEL ? { normalize: true } : undefined,
       });
       stepFingerprints.set(s.index, fp);
-      if (!this.audioCache.has(fp)) {
+      if (this.audioCache.has(fp)) {
+        preCachedSteps.add(s.index);
+      } else {
         allCached = false;
       }
     }
@@ -1368,20 +2239,65 @@ export class FishAudioService {
         playingMessageId: null,
         pausedMessageId: null,
         activeMode: mode,
+        activePerformanceSegmentIndex: 0,
+        activePerformanceSegmentCount: totalSpeechSegments,
       });
     }
 
-    // Start fetching every uncached speech segment in parallel so subsequent segments after a
-    // pause or tone shift are ready immediately without awkward network lag.
+    // Bounded lookahead synthesizer: ensures each uncached segment is fetched at most once,
+    // caches each segment independently, and records accurate per-segment diagnostics.
     const stepPromises = new Map<number, Promise<CacheEntry>>();
-    for (const s of speechSteps) {
+    const ensureSpeechSegmentStarted = (ordinal: number): Promise<CacheEntry> | undefined => {
+      const s = speechSteps[ordinal];
+      if (!s) return undefined;
+      const existing = stepPromises.get(s.index);
+      if (existing) return existing;
+
+      const diagSeg = diagnostic?.segments[ordinal];
+      const fp = stepFingerprints.get(s.index)!;
+      const cachedEntry = this.getCachedEntry(fp);
+      if (cachedEntry) {
+        this.usageTracker.record({
+          bookId,
+          mode,
+          characterId: characterId || undefined,
+          speakerName: speaker,
+          voiceId: referenceId,
+          model: cachedEntry.model,
+          status: 'cached',
+          inputText: s.ttsText,
+          ...(isDrama3Performance
+            ? {
+                performanceSegmentIndex: ordinal,
+                performanceSegmentCount: totalSpeechSegments,
+              }
+            : {}),
+        });
+        if (diagnostic && diagSeg && diagSeg.cacheStatus === 'pending') {
+          diagSeg.cacheStatus = 'hit';
+          diagSeg.apiRequestIssued = false;
+          diagSeg.actualModel = cachedEntry.model;
+          diagnostic.cacheHits += 1;
+          this.notifyDiagnosticListeners();
+        }
+        const resolved = Promise.resolve(cachedEntry);
+        stepPromises.set(s.index, resolved);
+        return resolved;
+      }
+
       const p = this.fetchSynthesizedBlob({
         mode,
         messageId,
         speaker,
+        characterId,
+        bookId,
         ttsDirectedText: s.ttsText,
         referenceId,
         effectiveModel,
+        standardModel,
+        performanceMode: performanceMode || s.resolution?.performanceMode,
+        allowFallbackToStandard,
+        format,
         resolution: s.resolution,
         autoToneEnabled,
         inlineVocalCuesEnabled,
@@ -1389,17 +2305,80 @@ export class FishAudioService {
         apiKey,
         signal: playbackAbortController.signal,
         timeoutMs,
-      });
+        ...(isDrama3Performance
+          ? {
+              performanceSegmentIndex: ordinal,
+              performanceSegmentCount: totalSpeechSegments,
+            }
+          : {}),
+      }).then(
+        (entry) => {
+          if (diagnostic && diagSeg && diagSeg.cacheStatus === 'pending') {
+            diagSeg.cacheStatus = 'miss';
+            diagSeg.apiRequestIssued = true;
+            diagSeg.actualModel = entry.model;
+            diagnostic.cacheMisses += 1;
+            diagnostic.apiRequests += 1;
+            diagnostic.totalUtf8BytesSent += diagSeg.utf8Bytes;
+            diagnostic.estimatedFishAudioCostUsd += estimateFishAudioCostUsd(
+              entry.model,
+              diagSeg.utf8Bytes
+            );
+            this.notifyDiagnosticListeners();
+          }
+          return entry;
+        },
+        (err: any) => {
+          if (
+            diagnostic &&
+            diagSeg &&
+            diagSeg.cacheStatus === 'pending' &&
+            err?.name !== 'AbortError' &&
+            !playbackAbortController.signal.aborted
+          ) {
+            diagSeg.cacheStatus = 'failed';
+            diagSeg.apiRequestIssued = true;
+            diagSeg.errorMessage = err?.message || 'Segment synthesis failed.';
+            diagnostic.cacheMisses += 1;
+            diagnostic.apiRequests += 1;
+            diagnostic.synthesisFailures.push({
+              segmentIndex: ordinal,
+              message: err?.message || 'Segment synthesis failed.',
+              status: err?.status,
+              timestamp: Date.now(),
+            });
+            this.notifyDiagnosticListeners();
+          }
+          throw err;
+        }
+      );
+
       // Prevent unhandled rejection if an earlier step cancels or errors first
       p.catch(() => {});
       stepPromises.set(s.index, p);
+      return p;
+    };
+
+    // For Drama 3 Sequential Performance Synthesis, use bounded lookahead of 2 segments
+    // (current + next) so transitions stay seamless without firing unnecessary requests
+    // for far-ahead segments if playback stops or fails early.
+    const initialPrefetchCount = isDrama3Performance
+      ? Math.min(2, speechSteps.length)
+      : speechSteps.length;
+    for (let ord = 0; ord < initialPrefetchCount; ord++) {
+      ensureSpeechSegmentStarted(ord);
     }
 
     // Wait for the first speech step before entering 'playing' state so errors surface synchronously
     let firstEntry: CacheEntry;
     try {
-      firstEntry = await stepPromises.get(speechSteps[0].index)!;
+      firstEntry = await ensureSpeechSegmentStarted(0)!;
     } catch (err: any) {
+      try {
+        playbackAbortController.abort();
+      } catch {
+        // ignore
+      }
       cleanupController();
       if (
         requestToken !== this.requestCounter ||
@@ -1412,6 +2391,8 @@ export class FishAudioService {
             playingMessageId: null,
             pausedMessageId: null,
             activeMode: null,
+            activePerformanceSegmentIndex: null,
+            activePerformanceSegmentCount: 0,
           });
         }
         return { action: 'stopped', fromCache: false, deliveryPlan };
@@ -1421,6 +2402,8 @@ export class FishAudioService {
         playingMessageId: null,
         pausedMessageId: null,
         activeMode: null,
+        activePerformanceSegmentIndex: null,
+        activePerformanceSegmentCount: 0,
       });
       throw err;
     }
@@ -1439,6 +2422,16 @@ export class FishAudioService {
     const steps = deliveryPlan.steps;
     const firstStepIndex = steps.findIndex((st) => st.kind === 'speech');
     const isOnlyStep = firstStepIndex === steps.length - 1;
+
+    if (diagnostic) {
+      diagnostic.playbackOrder.push(0);
+      this.notifyDiagnosticListeners();
+    }
+
+    this.updateState({
+      activePerformanceSegmentIndex: 0,
+      activePerformanceSegmentCount: totalSpeechSegments,
+    });
 
     const firstPlay = await this.playBlob(
       messageId,
@@ -1471,9 +2464,11 @@ export class FishAudioService {
           }
 
           // Speech step
+          const ordinal = speechOrdinalByStepIndex.get(step.index) ?? 0;
+
           let segEntry: CacheEntry;
           try {
-            segEntry = await stepPromises.get(step.index)!;
+            segEntry = await ensureSpeechSegmentStarted(ordinal)!;
           } catch {
             if (requestToken === this.requestCounter) {
               this.updateState({
@@ -1481,6 +2476,8 @@ export class FishAudioService {
                 playingMessageId: null,
                 pausedMessageId: null,
                 activeMode: null,
+                activePerformanceSegmentIndex: null,
+                activePerformanceSegmentCount: 0,
               });
             }
             return requestToken === this.requestCounter ? 'error' : 'cancelled';
@@ -1489,6 +2486,21 @@ export class FishAudioService {
           if (requestToken !== this.requestCounter || signal?.aborted) {
             return 'cancelled';
           }
+
+          // Prefetch the next segment ONLY after the current segment is confirmed ready to play
+          if (isDrama3Performance) {
+            ensureSpeechSegmentStarted(ordinal + 1);
+          }
+
+          if (diagnostic) {
+            diagnostic.playbackOrder.push(ordinal);
+            this.notifyDiagnosticListeners();
+          }
+
+          this.updateState({
+            activePerformanceSegmentIndex: ordinal,
+            activePerformanceSegmentCount: totalSpeechSegments,
+          });
 
           const segPlay = await this.playBlob(
             messageId,
@@ -1508,6 +2520,8 @@ export class FishAudioService {
             loadingMessageId: null,
             playingMessageId: null,
             pausedMessageId: null,
+            activePerformanceSegmentIndex: null,
+            activePerformanceSegmentCount: 0,
             ...(this.state.sequenceActive ? {} : { activeMode: null }),
           });
         }
@@ -1520,6 +2534,8 @@ export class FishAudioService {
     return {
       action: 'playing',
       fromCache: allCached,
+      actualModel: firstEntry.model,
+      fallbackUsed: firstEntry.model !== effectiveModel,
       appliedTone: firstEntry.resolution || resolution,
       deliveryPlan,
       completionPromise,
@@ -1528,11 +2544,37 @@ export class FishAudioService {
 
   private resolveDialogueClipParams(options: PlayDialogueOptions) {
     const storedSettings = this.loadSettingsFn();
-    const effectiveModel: FishAudioModel = isValidFishAudioModel(options.model)
-      ? options.model
-      : isValidFishAudioModel(storedSettings.model)
-      ? storedSettings.model
-      : DEFAULT_FISH_AUDIO_MODEL;
+
+    // Strictly resolve ONLY the actual speaking character (never mentions, narration, or scene cast)
+    const resolvedSpeakerChar =
+      options.character ||
+      (options.speaker && options.allCharacters?.length
+        ? resolveCharacterAsset(options.characterId, options.speaker, options.allCharacters)
+        : null);
+    const resolvedCharacterId =
+      options.characterId?.trim() || resolvedSpeakerChar?.id?.trim() || null;
+
+    const routing = resolveCharacterTtsRouting({
+      characterId: resolvedCharacterId,
+      speakerName: options.speaker,
+      isProtagonist: options.isProtagonist,
+      bookId: options.bookId,
+      bookVoiceRouting: options.bookVoiceRouting,
+      explicitModelOverride: options.model,
+      explicitTierOverride: options.tierOverride,
+      explicitPerformanceModeOverride: options.performanceModeOverride,
+      settings: storedSettings,
+    });
+
+    const effectiveModel: FishAudioModel = routing.model || routing.standardModel;
+    // Strictly never allow silent fallback for S3 Pro; Drama 3 only when explicitly opted in
+    const allowFallbackToStandard =
+      effectiveModel === DRAMA_3_FISH_AUDIO_MODEL
+        ? typeof options.allowFallbackToStandard === 'boolean'
+          ? options.allowFallbackToStandard
+          : routing.allowFallbackToStandard
+        : false;
+    const format: 'mp3' | 'wav' | 'opus' = options.format || 'mp3';
 
     const effectiveAutoTone =
       typeof options.autoToneEnabled === 'boolean'
@@ -1547,23 +2589,39 @@ export class FishAudioService {
     const manualNorm = options.toneOverride?.trim().toLowerCase();
     const hasManualToneOverride = Boolean(manualNorm && manualNorm !== 'auto');
 
-    const prepared = prepareFishAudioDialogue({
+    const toneInput = {
       dialogueText: options.text,
       speaker: options.speaker,
       narrationText: options.narrationText,
-      character: options.character,
+      character: resolvedSpeakerChar || options.character,
       allCharacters: options.allCharacters,
       isProtagonist: options.isProtagonist,
       aiEmotion: options.aiEmotion,
       aiExpression: options.aiExpression,
+      aiVocalDelivery: options.aiVocalDelivery,
       recentHistory: options.recentHistory,
       previousTtsTone: options.previousTtsTone,
       relationshipHints: options.relationshipHints,
       model: effectiveModel,
+      performanceMode: routing.performanceMode,
       autoToneEnabled: effectiveAutoTone,
       inlineVocalCuesEnabled: effectiveInlineCues,
       manualToneOverride: options.toneOverride,
-    });
+    };
+
+    // Selective Activation: ONLY NPC characters explicitly routed to Fish Audio Drama 3
+    // enter Sequential Performance Synthesis. Standard TTS, No Voice, Player, and Narrator
+    // retain the existing untouched TTS pipeline.
+    const useDrama3PerformancePlanner = Boolean(
+      !routing.voiceDisabled &&
+        routing.tier === 'drama_3' &&
+        effectiveModel === DRAMA_3_FISH_AUDIO_MODEL &&
+        !options.isProtagonist
+    );
+
+    const prepared = useDrama3PerformancePlanner
+      ? planDrama3Performance(toneInput).prepared
+      : prepareFishAudioDialogue(toneInput);
 
     const mergedVoiceMap = {
       ...storedSettings.characterVoices,
@@ -1572,8 +2630,15 @@ export class FishAudioService {
     const effectiveDefaultVoice =
       options.defaultVoiceIdOverride?.trim() || storedSettings.defaultVoiceId;
 
+    const voiceRegistration = lookupRegisteredCharacterVoice({
+      speakerName: options.speaker,
+      character: resolvedSpeakerChar || options.character,
+      customVoiceMap: mergedVoiceMap,
+      voiceIdOverride: options.voiceIdOverride,
+    });
+
     const referenceId =
-      options.voiceIdOverride?.trim() ||
+      voiceRegistration.voiceId ||
       resolveCharacterVoiceId(
         options.speaker,
         mergedVoiceMap,
@@ -1583,22 +2648,35 @@ export class FishAudioService {
 
     return {
       storedSettings,
+      routing,
+      resolvedCharacterId,
       effectiveModel,
+      standardModel: routing.standardModel,
+      allowFallbackToStandard,
+      format,
       effectiveAutoTone,
       effectiveInlineCues,
       hasManualToneOverride,
       prepared,
       referenceId,
+      hasRegisteredVoice: voiceRegistration.hasRegisteredVoice,
     };
   }
 
   private resolveNarrationClipParams(options: PlayNarrationOptions) {
     const storedSettings = this.loadSettingsFn();
+    const standardModel = resolveStandardFishAudioModel(storedSettings);
+    const hasBookContext = Boolean(options.bookId?.trim() || options.bookVoiceRouting);
+
+    // Narrator NEVER gets bumped to Drama 3 by any character selection in the book.
     const effectiveModel: FishAudioModel = isValidFishAudioModel(options.model)
       ? options.model
+      : hasBookContext
+      ? standardModel
       : isValidFishAudioModel(storedSettings.model)
       ? storedSettings.model
-      : DEFAULT_FISH_AUDIO_MODEL;
+      : standardModel;
+    const format: 'mp3' | 'wav' | 'opus' = options.format || 'mp3';
 
     const effectiveAutoTone =
       typeof options.autoToneEnabled === 'boolean'
@@ -1630,10 +2708,13 @@ export class FishAudioService {
     return {
       storedSettings,
       effectiveModel,
+      standardModel,
+      format,
       effectiveAutoTone,
       hasManualToneOverride,
       prepared,
       referenceId,
+      hasRegisteredVoice: !isPlaceholderVoiceId(referenceId),
     };
   }
 
@@ -1647,69 +2728,140 @@ export class FishAudioService {
       const {
         storedSettings,
         effectiveModel,
+        standardModel,
+        format,
         effectiveAutoTone,
         hasManualToneOverride,
         prepared,
         referenceId,
+        hasRegisteredVoice,
       } = this.resolveNarrationClipParams(item);
       const fingerprint = buildAudioClipFingerprint({
         mode: 'narrative',
         model: effectiveModel,
         voiceId: referenceId,
         ttsDirectedText: prepared.ttsText,
+        format,
+        autoToneEnabled: effectiveAutoTone,
+        inlineVocalCuesEnabled: false,
+        toneKey: prepared.resolution?.toneKey,
       });
+      const narrativeEnabled = Boolean(
+        item.forcePlay || storedSettings.narrativeTtsEnabled !== false
+      );
+      const hasPlayableAudio = Boolean(prepared.cleanSpokenText);
+      const voiceUnavailableReason: ResolvedClipDescriptor['voiceUnavailableReason'] =
+        !narrativeEnabled
+          ? 'narrative_tts_disabled'
+          : !hasRegisteredVoice
+          ? 'missing_voice'
+          : !hasPlayableAudio
+          ? 'empty_text'
+          : null;
       return {
         messageId: item.messageId,
         mode: 'narrative',
         speaker: 'Narrator',
+        characterId: 'narrator',
+        bookId: item.bookId || null,
         voiceId: referenceId,
         model: effectiveModel,
+        standardModel,
+        routingTier: effectiveModel === DRAMA_3_FISH_AUDIO_MODEL ? 'drama_3' : 'standard',
+        voiceDisabled: false,
+        allowFallbackToStandard: false,
+        format,
         cleanSpokenText: prepared.cleanSpokenText,
         ttsDirectedText: prepared.ttsText,
         fingerprint,
         resolution: prepared.resolution,
-        hasPlayableAudio: Boolean(prepared.cleanSpokenText),
+        hasPlayableAudio,
         autoToneEnabled: effectiveAutoTone,
         inlineVocalCuesEnabled: false,
         hasManualToneOverride,
-        enabled: Boolean(item.forcePlay || storedSettings.narrativeTtsEnabled !== false),
+        enabled: narrativeEnabled,
         isPlayerDialogue: false,
+        hasRegisteredVoice,
+        voiceUnavailableReason,
       };
     }
 
     const {
       storedSettings,
+      routing,
+      resolvedCharacterId,
       effectiveModel,
+      standardModel,
+      allowFallbackToStandard,
+      format,
       effectiveAutoTone,
       effectiveInlineCues,
       hasManualToneOverride,
       prepared,
       referenceId,
+      hasRegisteredVoice,
     } = this.resolveDialogueClipParams(item);
     const hasSpeechStep = prepared.deliveryPlan.steps.some((s) => s.kind === 'speech');
+    const singleSpeechStep =
+      prepared.deliveryPlan.steps.length === 1 && prepared.deliveryPlan.steps[0].kind === 'speech'
+        ? prepared.deliveryPlan.steps[0]
+        : null;
+    const resolvedStepRes = singleSpeechStep ? singleSpeechStep.resolution : prepared.resolution;
     const fingerprint = buildAudioClipFingerprint({
       mode: 'dialogue',
       model: effectiveModel,
       voiceId: referenceId,
-      ttsDirectedText: prepared.ttsText,
+      ttsDirectedText: singleSpeechStep ? singleSpeechStep.ttsText : prepared.ttsText,
+      format,
+      performanceMode: routing.performanceMode,
+      autoToneEnabled: effectiveAutoTone,
+      inlineVocalCuesEnabled: effectiveInlineCues,
+      toneKey: resolvedStepRes?.toneKey,
+      emotion: resolvedStepRes?.emotion,
+      delivery: resolvedStepRes?.delivery,
+      s3ProOptions: effectiveModel === S3_PRO_FISH_AUDIO_MODEL ? { normalize: true } : undefined,
     });
+    const dialogueChannelEnabled = Boolean(
+      item.forcePlay || storedSettings.dialogueTtsEnabled !== false
+    );
+    const hasPlayableAudio = Boolean(prepared.cleanSpokenText) || hasSpeechStep;
+    const voiceUnavailableReason: ResolvedClipDescriptor['voiceUnavailableReason'] =
+      routing.voiceDisabled
+        ? 'voice_disabled'
+        : !dialogueChannelEnabled
+        ? 'dialogue_tts_disabled'
+        : !hasRegisteredVoice
+        ? 'missing_voice'
+        : !hasPlayableAudio
+        ? 'empty_text'
+        : null;
     return {
       messageId: item.messageId,
       mode: 'dialogue',
       speaker: item.speaker,
+      characterId: resolvedCharacterId,
+      bookId: item.bookId || null,
       voiceId: referenceId,
       model: effectiveModel,
+      standardModel,
+      routingTier: routing.tier,
+      performanceMode: routing.performanceMode,
+      voiceDisabled: routing.voiceDisabled,
+      allowFallbackToStandard,
+      format,
       cleanSpokenText: prepared.cleanSpokenText,
       ttsDirectedText: prepared.ttsText,
       fingerprint,
       resolution: prepared.resolution,
       deliveryPlan: prepared.deliveryPlan,
-      hasPlayableAudio: Boolean(prepared.cleanSpokenText) || hasSpeechStep,
+      hasPlayableAudio,
       autoToneEnabled: effectiveAutoTone,
       inlineVocalCuesEnabled: effectiveInlineCues,
       hasManualToneOverride,
-      enabled: Boolean(item.forcePlay || storedSettings.dialogueTtsEnabled !== false),
+      enabled: Boolean(!routing.voiceDisabled && dialogueChannelEnabled),
       isPlayerDialogue: Boolean(item.isProtagonist),
+      hasRegisteredVoice,
+      voiceUnavailableReason,
     };
   }
 
@@ -1719,11 +2871,17 @@ export class FishAudioService {
    */
   isClipPrepared(item: FishAudioSequenceItem): boolean {
     const desc = this.resolveClipDescriptor(item);
-    if (desc.isPlayerDialogue || !desc.enabled || !desc.hasPlayableAudio) {
+    if (
+      desc.isPlayerDialogue ||
+      desc.voiceDisabled ||
+      !desc.enabled ||
+      !desc.hasPlayableAudio
+    ) {
       return false;
     }
     const speechSteps =
       desc.deliveryPlan?.steps.filter((s): s is TtsSpeechStep => s.kind === 'speech') || [];
+    const s3Opts = desc.model === S3_PRO_FISH_AUDIO_MODEL ? { normalize: true } : undefined;
     if (speechSteps.length > 1) {
       return speechSteps.every((step) =>
         this.audioCache.has(
@@ -1732,6 +2890,14 @@ export class FishAudioService {
             model: desc.model,
             voiceId: desc.voiceId,
             ttsDirectedText: step.ttsText,
+            format: desc.format,
+            performanceMode: step.resolution?.performanceMode || desc.performanceMode,
+            autoToneEnabled: desc.autoToneEnabled,
+            inlineVocalCuesEnabled: desc.inlineVocalCuesEnabled,
+            toneKey: step.resolution?.toneKey,
+            emotion: step.resolution?.emotion,
+            delivery: step.resolution?.delivery,
+            s3ProOptions: s3Opts,
           })
         )
       );
@@ -1743,6 +2909,14 @@ export class FishAudioService {
           model: desc.model,
           voiceId: desc.voiceId,
           ttsDirectedText: speechSteps[0].ttsText,
+          format: desc.format,
+          performanceMode: speechSteps[0].resolution?.performanceMode || desc.performanceMode,
+          autoToneEnabled: desc.autoToneEnabled,
+          inlineVocalCuesEnabled: desc.inlineVocalCuesEnabled,
+          toneKey: speechSteps[0].resolution?.toneKey,
+          emotion: speechSteps[0].resolution?.emotion,
+          delivery: speechSteps[0].resolution?.delivery,
+          s3ProOptions: s3Opts,
         })
       );
     }
@@ -1752,26 +2926,57 @@ export class FishAudioService {
   /**
    * Prepares (synthesizes and caches) audio for an upcoming narration or NPC dialogue clip
    * (including all segments of a multi-segment delivery plan) WITHOUT interrupting active audio.
-   * Strictly refuses player dialogue (never sends player speech to Fish Audio TTS).
+   * Strictly refuses player dialogue and No Voice characters (never calls Fish Audio TTS).
    */
   async prepareClip(
     item: FishAudioSequenceItem,
-    options?: { signal?: AbortSignal; timeoutMs?: number }
+    options?: { signal?: AbortSignal; timeoutMs?: number; isBackgroundPreload?: boolean }
   ): Promise<PrepareClipResult> {
     const desc = this.resolveClipDescriptor(item);
     if (desc.isPlayerDialogue) {
       return { status: 'skipped_player_boundary', fromCache: false };
     }
-    if (!desc.enabled) {
-      return { status: 'disabled', fromCache: false };
+    if (desc.voiceDisabled || !desc.enabled) {
+      return {
+        status: 'disabled',
+        fromCache: false,
+        voiceDisabled: desc.voiceDisabled,
+        unavailableReason: desc.voiceUnavailableReason,
+      };
+    }
+    if (
+      options?.isBackgroundPreload &&
+      (desc.model === DRAMA_3_FISH_AUDIO_MODEL || desc.model === S3_PRO_FISH_AUDIO_MODEL) &&
+      this.failedFingerprints.has(desc.fingerprint)
+    ) {
+      const modelLabel =
+        desc.model === DRAMA_3_FISH_AUDIO_MODEL ? 'Drama 3' : 'S3 Pro';
+      throw new FishAudioTtsError(
+        `Fish Audio ${modelLabel} previously failed for ${desc.speaker || 'this character'}; skipping automatic background retry to avoid duplicate requests.`,
+        {
+          model: desc.model,
+          isPremiumModelFailure: desc.model === DRAMA_3_FISH_AUDIO_MODEL,
+          characterId: desc.characterId || undefined,
+          speaker: desc.speaker,
+          fallbackAttempted: false,
+        }
+      );
+    }
+    if (!desc.hasRegisteredVoice) {
+      return {
+        status: 'missing_voice',
+        fromCache: false,
+        unavailableReason: 'missing_voice',
+      };
     }
     if (!desc.hasPlayableAudio) {
-      return { status: 'empty', fromCache: false };
+      return { status: 'empty', fromCache: false, unavailableReason: 'empty_text' };
     }
 
     const speechSteps =
       desc.deliveryPlan?.steps.filter((s): s is TtsSpeechStep => s.kind === 'speech') || [];
 
+    const s3Opts = desc.model === S3_PRO_FISH_AUDIO_MODEL ? { normalize: true } : undefined;
     if (speechSteps.length > 1) {
       let allCached = true;
       for (const step of speechSteps) {
@@ -1780,6 +2985,14 @@ export class FishAudioService {
           model: desc.model,
           voiceId: desc.voiceId,
           ttsDirectedText: step.ttsText,
+          format: desc.format,
+          performanceMode: step.resolution?.performanceMode || desc.performanceMode,
+          autoToneEnabled: desc.autoToneEnabled,
+          inlineVocalCuesEnabled: desc.inlineVocalCuesEnabled,
+          toneKey: step.resolution?.toneKey,
+          emotion: step.resolution?.emotion,
+          delivery: step.resolution?.delivery,
+          s3ProOptions: s3Opts,
         });
         if (!this.getCachedEntry(fp)) {
           allCached = false;
@@ -1792,6 +3005,9 @@ export class FishAudioService {
           fingerprint: desc.fingerprint,
           voiceId: desc.voiceId,
           model: desc.model,
+          actualModel: desc.model,
+          performanceMode: desc.performanceMode,
+          fallbackUsed: false,
           resolution: desc.resolution,
         };
       }
@@ -1799,15 +3015,23 @@ export class FishAudioService {
         return { status: 'aborted', fromCache: false };
       }
       try {
-        await Promise.all(
-          speechSteps.map((step) =>
+        const isDrama3Perf = Boolean(desc.deliveryPlan?.performancePlan);
+        const entries = await Promise.all(
+          speechSteps.map((step, ordinal) =>
             this.fetchSynthesizedBlob({
               mode: desc.mode,
               messageId: item.messageId,
               speaker: desc.speaker,
+              characterId: desc.characterId,
+              bookId: desc.bookId,
               ttsDirectedText: step.ttsText,
               referenceId: desc.voiceId,
               effectiveModel: desc.model,
+              standardModel: desc.standardModel,
+              performanceMode: step.resolution?.performanceMode || desc.performanceMode,
+              allowFallbackToStandard: desc.allowFallbackToStandard,
+              format: desc.format,
+              s3ProOptions: s3Opts,
               resolution: step.resolution,
               autoToneEnabled: desc.autoToneEnabled,
               inlineVocalCuesEnabled: desc.inlineVocalCuesEnabled,
@@ -1815,15 +3039,26 @@ export class FishAudioService {
               apiKey: item.apiKey,
               signal: options?.signal,
               timeoutMs: options?.timeoutMs,
+              isBackgroundPreload: options?.isBackgroundPreload,
+              ...(isDrama3Perf
+                ? {
+                    performanceSegmentIndex: ordinal,
+                    performanceSegmentCount: speechSteps.length,
+                  }
+                : {}),
             })
           )
         );
+        const actualModel = entries[0]?.model || desc.model;
         return {
           status: 'ready',
           fromCache: false,
           fingerprint: desc.fingerprint,
           voiceId: desc.voiceId,
-          model: desc.model,
+          model: actualModel,
+          actualModel,
+          performanceMode: desc.performanceMode,
+          fallbackUsed: actualModel !== desc.model,
           resolution: desc.resolution,
         };
       } catch (err: any) {
@@ -1835,11 +3070,21 @@ export class FishAudioService {
     }
 
     const singleText = speechSteps.length === 1 ? speechSteps[0].ttsText : desc.ttsDirectedText;
+    const singleResolution =
+      speechSteps.length === 1 ? speechSteps[0].resolution : desc.resolution;
     const singleFp = buildAudioClipFingerprint({
       mode: desc.mode,
       model: desc.model,
       voiceId: desc.voiceId,
       ttsDirectedText: singleText,
+      format: desc.format,
+      performanceMode: singleResolution?.performanceMode || desc.performanceMode,
+      autoToneEnabled: desc.autoToneEnabled,
+      inlineVocalCuesEnabled: desc.inlineVocalCuesEnabled,
+      toneKey: singleResolution?.toneKey,
+      emotion: singleResolution?.emotion,
+      delivery: singleResolution?.delivery,
+      s3ProOptions: s3Opts,
     });
 
     const cached = this.getCachedEntry(singleFp);
@@ -1850,8 +3095,10 @@ export class FishAudioService {
         fromCache: true,
         fingerprint: singleFp,
         voiceId: desc.voiceId,
-        model: desc.model,
-        resolution: cached.resolution || desc.resolution,
+        model: cached.model,
+        actualModel: cached.model,
+        fallbackUsed: false,
+        resolution: cached.resolution || singleResolution,
       };
     }
 
@@ -1864,16 +3111,24 @@ export class FishAudioService {
         mode: desc.mode,
         messageId: item.messageId,
         speaker: desc.speaker,
+        characterId: desc.characterId,
+        bookId: desc.bookId,
         ttsDirectedText: singleText,
         referenceId: desc.voiceId,
         effectiveModel: desc.model,
-        resolution: desc.resolution,
+        standardModel: desc.standardModel,
+        performanceMode: singleResolution?.performanceMode || desc.performanceMode,
+        allowFallbackToStandard: desc.allowFallbackToStandard,
+        format: desc.format,
+        s3ProOptions: s3Opts,
+        resolution: singleResolution,
         autoToneEnabled: desc.autoToneEnabled,
         inlineVocalCuesEnabled: desc.inlineVocalCuesEnabled,
         hasManualToneOverride: desc.hasManualToneOverride,
         apiKey: item.apiKey,
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
+        isBackgroundPreload: options?.isBackgroundPreload,
       });
       return {
         status: 'ready',
@@ -1881,7 +3136,10 @@ export class FishAudioService {
         fingerprint: entry.fingerprint,
         voiceId: entry.voiceId,
         model: entry.model,
-        resolution: entry.resolution || desc.resolution,
+        actualModel: entry.model,
+        performanceMode: desc.performanceMode,
+        fallbackUsed: entry.model !== desc.model,
+        resolution: entry.resolution || singleResolution,
       };
     } catch (err: any) {
       if (err?.name === 'AbortError' || options?.signal?.aborted) {
@@ -1895,7 +3153,7 @@ export class FishAudioService {
    * Plays an eligible narration or NPC dialogue clip immediately from cache if already prepared,
    * or synthesizes (sharing any in-flight preparation request) and plays it, returning a
    * completionPromise that settles when ALL segments & pauses end, are cancelled, or error.
-   * Strictly refuses player dialogue (never triggers a TTS request for the player).
+   * Strictly refuses player dialogue and No Voice characters (never triggers a TTS request).
    */
   async playPreparedOrSynthesizeClip(
     item: FishAudioSequenceItem,
@@ -1905,17 +3163,41 @@ export class FishAudioService {
     if (desc.isPlayerDialogue) {
       return { action: 'skipped_player_boundary', fromCache: false };
     }
-    if (!desc.enabled || !desc.hasPlayableAudio) {
-      return { action: 'disabled', fromCache: false };
+    if (desc.voiceDisabled || !desc.enabled) {
+      return {
+        action: 'voice_disabled',
+        fromCache: false,
+        unavailableReason: desc.voiceUnavailableReason,
+      };
+    }
+    if (!desc.hasRegisteredVoice) {
+      return {
+        action: 'missing_voice',
+        fromCache: false,
+        unavailableReason: 'missing_voice',
+      };
+    }
+    if (!desc.hasPlayableAudio) {
+      return {
+        action: 'disabled',
+        fromCache: false,
+        unavailableReason: 'empty_text',
+      };
     }
 
     const res = await this.synthesizeAndPlayClip({
       mode: desc.mode,
       messageId: item.messageId,
       speaker: desc.speaker,
+      characterId: desc.characterId,
+      bookId: desc.bookId,
       ttsDirectedText: desc.ttsDirectedText,
       referenceId: desc.voiceId,
       effectiveModel: desc.model,
+      standardModel: desc.standardModel,
+      performanceMode: desc.performanceMode,
+      allowFallbackToStandard: desc.allowFallbackToStandard,
+      format: desc.format,
       resolution: desc.resolution,
       deliveryPlan: desc.deliveryPlan,
       autoToneEnabled: desc.autoToneEnabled,
@@ -1930,6 +3212,8 @@ export class FishAudioService {
     return {
       action: res.action,
       fromCache: res.fromCache,
+      actualModel: res.actualModel,
+      fallbackUsed: res.fallbackUsed,
       appliedTone: res.appliedTone,
       deliveryPlan: res.deliveryPlan,
       completionPromise: res.completionPromise,
@@ -1938,25 +3222,24 @@ export class FishAudioService {
 
   /**
    * Plays or stops dialogue audio for `messageId`.
-   * - Reads saved character voice mappings, fallback ID, model, and delivery toggles dynamically.
+   * - Reads saved character voice mappings, fallback ID, per-character model tier, and delivery toggles.
    * - Clicking while `messageId` is playing stops it immediately.
    * - Clicking while `messageId` is paused resumes it seamlessly.
    * - Clicking on a different line immediately stops the previous line.
    * - Reuses cached MP3 Blob(s) on repeated clicks when voice, model, and emotional delivery match.
-   * - Never triggers TTS for player/protagonist dialogue.
+   * - Never triggers TTS for `No Voice` characters or default player/protagonist dialogue.
    */
   async togglePlayDialogue(
     options: PlayDialogueOptions
   ): Promise<{
     action: 'playing' | 'stopped' | 'disabled';
+    fromCache?: boolean;
+    actualModel?: FishAudioModel;
+    fallbackUsed?: boolean;
     appliedTone?: TtsToneResolution;
     deliveryPlan?: TtsDeliveryPlan;
   }> {
     const { messageId } = options;
-
-    if (options.isProtagonist) {
-      return { action: 'disabled' };
-    }
 
     if (
       this.state.playingMessageId === messageId ||
@@ -1973,13 +3256,28 @@ export class FishAudioService {
 
     const {
       storedSettings,
+      routing,
+      resolvedCharacterId,
       effectiveModel,
+      standardModel,
+      allowFallbackToStandard,
+      format,
       effectiveAutoTone,
       effectiveInlineCues,
       hasManualToneOverride,
       prepared,
       referenceId,
     } = this.resolveDialogueClipParams(options);
+
+    // Strictly skip when speaker is configured as No Voice (including Player default 'none')
+    if (routing.voiceDisabled) {
+      return { action: 'disabled' };
+    }
+
+    // Preserve protagonist protection unless explicitly opted in via book playerVoiceTier
+    if (options.isProtagonist && routing.routingSource !== 'player_book_override') {
+      return { action: 'disabled' };
+    }
 
     if (!options.forcePlay && storedSettings.dialogueTtsEnabled === false) {
       return { action: 'disabled' };
@@ -1999,9 +3297,15 @@ export class FishAudioService {
       mode: 'dialogue',
       messageId,
       speaker: options.speaker,
+      characterId: resolvedCharacterId,
+      bookId: options.bookId,
       ttsDirectedText: prepared.ttsText,
       referenceId,
       effectiveModel,
+      standardModel,
+      performanceMode: routing.performanceMode,
+      allowFallbackToStandard,
+      format,
       resolution: prepared.resolution,
       deliveryPlan: prepared.deliveryPlan,
       autoToneEnabled: effectiveAutoTone,
@@ -2013,6 +3317,9 @@ export class FishAudioService {
 
     return {
       action: res.action,
+      fromCache: res.fromCache,
+      actualModel: res.actualModel,
+      fallbackUsed: res.fallbackUsed,
       appliedTone: res.appliedTone,
       deliveryPlan: res.deliveryPlan,
     };
@@ -2020,31 +3327,44 @@ export class FishAudioService {
 
   /**
    * Starts or resumes dialogue playback for `messageId` (does not toggle-stop when already playing).
-   * Never triggers TTS for player/protagonist dialogue.
+   * Never triggers TTS for `No Voice` characters or default player/protagonist dialogue.
    */
   async playDialogue(
     options: PlayDialogueOptions
   ): Promise<{
     action: 'playing' | 'stopped' | 'disabled';
+    fromCache?: boolean;
+    actualModel?: FishAudioModel;
+    fallbackUsed?: boolean;
     appliedTone?: TtsToneResolution;
     deliveryPlan?: TtsDeliveryPlan;
   }> {
-    if (options.isProtagonist) {
-      return { action: 'disabled' };
-    }
     if (this.state.pausedMessageId === options.messageId) {
       await this.resume();
       return { action: 'playing' };
     }
     const {
       storedSettings,
+      routing,
+      resolvedCharacterId,
       effectiveModel,
+      standardModel,
+      allowFallbackToStandard,
+      format,
       effectiveAutoTone,
       effectiveInlineCues,
       hasManualToneOverride,
       prepared,
       referenceId,
     } = this.resolveDialogueClipParams(options);
+
+    if (routing.voiceDisabled) {
+      return { action: 'disabled' };
+    }
+
+    if (options.isProtagonist && routing.routingSource !== 'player_book_override') {
+      return { action: 'disabled' };
+    }
 
     if (!options.forcePlay && storedSettings.dialogueTtsEnabled === false) {
       return { action: 'disabled' };
@@ -2064,9 +3384,15 @@ export class FishAudioService {
       mode: 'dialogue',
       messageId: options.messageId,
       speaker: options.speaker,
+      characterId: resolvedCharacterId,
+      bookId: options.bookId,
       ttsDirectedText: prepared.ttsText,
       referenceId,
       effectiveModel,
+      standardModel,
+      performanceMode: routing.performanceMode,
+      allowFallbackToStandard,
+      format,
       resolution: prepared.resolution,
       deliveryPlan: prepared.deliveryPlan,
       autoToneEnabled: effectiveAutoTone,
@@ -2078,18 +3404,26 @@ export class FishAudioService {
 
     return {
       action: res.action,
+      fromCache: res.fromCache,
+      actualModel: res.actualModel,
+      fallbackUsed: res.fallbackUsed,
       appliedTone: res.appliedTone,
       deliveryPlan: res.deliveryPlan,
     };
   }
 
   /**
-   * Plays narrative prose using the dedicated Narrator voice configuration.
-   * Never uses a previous character's voice or emotional tone.
+   * Plays narrative prose using the dedicated Narrator voice configuration and Standard TTS model.
+   * Never uses a character's voice, emotional tone, or Drama 3 tier.
    */
   async playNarration(
     options: PlayNarrationOptions
-  ): Promise<{ action: 'playing' | 'stopped' | 'disabled'; appliedTone?: TtsToneResolution }> {
+  ): Promise<{
+    action: 'playing' | 'stopped' | 'disabled';
+    fromCache?: boolean;
+    actualModel?: FishAudioModel;
+    appliedTone?: TtsToneResolution;
+  }> {
     if (this.state.pausedMessageId === options.messageId) {
       await this.resume();
       return { action: 'playing' };
@@ -2098,6 +3432,8 @@ export class FishAudioService {
     const {
       storedSettings,
       effectiveModel,
+      standardModel,
+      format,
       effectiveAutoTone,
       hasManualToneOverride,
       prepared,
@@ -2119,9 +3455,14 @@ export class FishAudioService {
       mode: 'narrative',
       messageId: options.messageId,
       speaker: 'Narrator',
+      characterId: 'narrator',
+      bookId: options.bookId,
       ttsDirectedText: prepared.ttsText,
       referenceId,
       effectiveModel,
+      standardModel,
+      allowFallbackToStandard: false,
+      format,
       resolution: prepared.resolution,
       autoToneEnabled: effectiveAutoTone,
       inlineVocalCuesEnabled: false,
@@ -2130,12 +3471,22 @@ export class FishAudioService {
       cancelSequence: true,
     });
 
-    return { action: res.action, appliedTone: res.appliedTone };
+    return {
+      action: res.action,
+      fromCache: res.fromCache,
+      actualModel: res.actualModel,
+      appliedTone: res.appliedTone,
+    };
   }
 
   async togglePlayNarration(
     options: PlayNarrationOptions
-  ): Promise<{ action: 'playing' | 'stopped' | 'disabled'; appliedTone?: TtsToneResolution }> {
+  ): Promise<{
+    action: 'playing' | 'stopped' | 'disabled';
+    fromCache?: boolean;
+    actualModel?: FishAudioModel;
+    appliedTone?: TtsToneResolution;
+  }> {
     if (
       this.state.playingMessageId === options.messageId ||
       this.state.loadingMessageId === options.messageId
@@ -2149,7 +3500,7 @@ export class FishAudioService {
   /**
    * Plays an ordered list of narrative and dialogue segments sequentially using the shared
    * Fish Audio TTS pipeline, guaranteeing segment order and zero overlapping audio.
-   * Automatically skips player dialogue items so player lines never trigger TTS.
+   * Automatically skips player dialogue and No Voice characters so they never trigger TTS.
    */
   async playSequence(
     items: FishAudioSequenceItem[]
@@ -2159,7 +3510,7 @@ export class FishAudioService {
 
     const playable = items.filter((item) => {
       const desc = this.resolveClipDescriptor(item);
-      return !desc.isPlayerDialogue && desc.enabled && desc.hasPlayableAudio;
+      return !desc.isPlayerDialogue && !desc.voiceDisabled && desc.enabled && desc.hasPlayableAudio;
     });
 
     if (playable.length === 0) {
@@ -2194,6 +3545,8 @@ export class FishAudioService {
         if (item.mode === 'narrative') {
           const {
             effectiveModel,
+            standardModel,
+            format,
             effectiveAutoTone,
             hasManualToneOverride,
             prepared,
@@ -2203,9 +3556,14 @@ export class FishAudioService {
             mode: 'narrative',
             messageId: item.messageId,
             speaker: 'Narrator',
+            characterId: 'narrator',
+            bookId: item.bookId,
             ttsDirectedText: prepared.ttsText,
             referenceId,
             effectiveModel,
+            standardModel,
+            allowFallbackToStandard: false,
+            format,
             resolution: prepared.resolution,
             autoToneEnabled: effectiveAutoTone,
             inlineVocalCuesEnabled: false,
@@ -2215,7 +3573,11 @@ export class FishAudioService {
           });
         } else {
           const {
+            resolvedCharacterId,
             effectiveModel,
+            standardModel,
+            allowFallbackToStandard,
+            format,
             effectiveAutoTone,
             effectiveInlineCues,
             hasManualToneOverride,
@@ -2226,9 +3588,14 @@ export class FishAudioService {
             mode: 'dialogue',
             messageId: item.messageId,
             speaker: item.speaker,
+            characterId: resolvedCharacterId,
+            bookId: item.bookId,
             ttsDirectedText: prepared.ttsText,
             referenceId,
             effectiveModel,
+            standardModel,
+            allowFallbackToStandard,
+            format,
             resolution: prepared.resolution,
             deliveryPlan: prepared.deliveryPlan,
             autoToneEnabled: effectiveAutoTone,
@@ -2270,6 +3637,180 @@ export class FishAudioService {
       }
       throw err;
     }
+  }
+
+  /**
+   * Non-mutating Voice Comparison Lab synthesizer.
+   * Generates (or retrieves from cache) audio for an explicit model + performance mode + voice ID
+   * without altering any saved character configuration, book voice routing, or Narrator settings.
+   * Never silently falls back to another model on failure.
+   */
+  async synthesizeComparisonSample(
+    options: VoiceComparisonSampleOptions
+  ): Promise<VoiceComparisonSampleResult> {
+    const startedAt = Date.now();
+    const cleanVoiceId = options.voiceId.trim();
+    const format: 'mp3' | 'wav' | 'opus' = options.format || 'mp3';
+    const effectiveAutoTone = options.autoToneEnabled !== false;
+    const effectiveInlineCues = options.inlineVocalCuesEnabled !== false;
+
+    const toneInput = {
+      dialogueText: options.text,
+      speaker: options.speaker || 'Character',
+      narrationText: options.narrationText,
+      character: options.character || null,
+      aiEmotion: options.aiEmotion || null,
+      aiVocalDelivery: options.aiVocalDelivery || null,
+      model: options.model,
+      performanceMode: options.performanceMode,
+      autoToneEnabled: effectiveAutoTone,
+      inlineVocalCuesEnabled: effectiveInlineCues,
+    };
+
+    const prepared =
+      options.model === DRAMA_3_FISH_AUDIO_MODEL
+        ? planDrama3Performance(toneInput).prepared
+        : prepareFishAudioDialogue(toneInput);
+
+    const speechSteps = prepared.deliveryPlan.steps.filter(
+      (s): s is TtsSpeechStep => s.kind === 'speech'
+    );
+    const primaryStep = speechSteps[0];
+    const sentText = primaryStep ? primaryStep.ttsText : prepared.ttsText;
+    const resolution = primaryStep ? primaryStep.resolution : prepared.resolution;
+
+    if (!sentText.trim()) {
+      throw new FishAudioTtsError('Enter sample dialogue text before generating comparison audio.', {
+        model: options.model,
+      });
+    }
+
+    const effectiveS3Opts: FishAudioS3ProRequestOptions | undefined =
+      options.model === S3_PRO_FISH_AUDIO_MODEL
+        ? options.s3ProOptions || { normalize: true }
+        : undefined;
+
+    const fingerprint = buildAudioClipFingerprint({
+      mode: 'dialogue',
+      model: options.model,
+      voiceId: cleanVoiceId,
+      ttsDirectedText: sentText,
+      format,
+      performanceMode: options.performanceMode,
+      autoToneEnabled: effectiveAutoTone,
+      inlineVocalCuesEnabled: effectiveInlineCues,
+      toneKey: resolution?.toneKey,
+      emotion: resolution?.emotion,
+      delivery: resolution?.delivery,
+      s3ProOptions: effectiveS3Opts,
+    });
+
+    const cached = this.getCachedEntry(fingerprint);
+    if (cached) {
+      const inputUtf8Bytes = measureUtf8Bytes(sentText);
+      const billedBytes =
+        typeof cached.reportedBilledBytes === 'number'
+          ? cached.reportedBilledBytes
+          : inputUtf8Bytes;
+      this.usageTracker.record({
+        bookId: options.bookId || null,
+        mode: 'dialogue',
+        characterId: options.characterId || undefined,
+        speakerName: options.speaker || 'Comparison Lab',
+        voiceId: cleanVoiceId,
+        model: cached.model,
+        performanceMode: options.performanceMode,
+        status: 'cached',
+        inputText: sentText,
+        reportedBilledBytes: cached.reportedBilledBytes,
+        usageSource: cached.usageSource,
+      });
+      return {
+        status: 'ok',
+        model: cached.model,
+        performanceMode: options.performanceMode,
+        voiceId: cleanVoiceId,
+        cleanSpokenText: prepared.cleanSpokenText,
+        sentText,
+        appliedTag: resolution?.instructionTag || null,
+        segmentCount: Math.max(1, speechSteps.length),
+        fromCache: true,
+        audioBlob: cached.blob,
+        inputUtf8Bytes,
+        reportedBilledBytes: cached.reportedBilledBytes,
+        usageSource: cached.usageSource || 'estimated_utf8_bytes',
+        estimatedCostUsd: estimateFishAudioCostUsd(cached.model, billedBytes),
+        durationMs: Date.now() - startedAt,
+        resolution,
+      };
+    }
+
+    const clipId = `__comparison_${options.model}_${options.performanceMode}_${Date.now()}`;
+    const entry = await this.fetchSynthesizedBlob({
+      mode: 'dialogue',
+      messageId: clipId,
+      speaker: options.speaker || 'Comparison Lab',
+      characterId: options.characterId || null,
+      bookId: options.bookId || null,
+      ttsDirectedText: sentText,
+      referenceId: cleanVoiceId,
+      effectiveModel: options.model,
+      performanceMode: options.performanceMode,
+      // Strictly NO silent fallback during comparison!
+      allowFallbackToStandard: false,
+      format,
+      s3ProOptions: effectiveS3Opts,
+      resolution,
+      autoToneEnabled: effectiveAutoTone,
+      inlineVocalCuesEnabled: effectiveInlineCues,
+      hasManualToneOverride: false,
+      apiKey: options.apiKey,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
+
+    const inputUtf8Bytes = measureUtf8Bytes(sentText);
+    const billedBytes =
+      typeof entry.reportedBilledBytes === 'number'
+        ? entry.reportedBilledBytes
+        : inputUtf8Bytes;
+
+    return {
+      status: 'ok',
+      model: entry.model,
+      performanceMode: options.performanceMode,
+      voiceId: cleanVoiceId,
+      cleanSpokenText: prepared.cleanSpokenText,
+      sentText,
+      appliedTag: resolution?.instructionTag || null,
+      segmentCount: Math.max(1, speechSteps.length),
+      fromCache: false,
+      audioBlob: entry.blob,
+      inputUtf8Bytes,
+      reportedBilledBytes: entry.reportedBilledBytes,
+      usageSource: entry.usageSource || 'estimated_utf8_bytes',
+      estimatedCostUsd: estimateFishAudioCostUsd(entry.model, billedBytes),
+      durationMs: Date.now() - startedAt,
+      resolution,
+    };
+  }
+
+  /**
+   * Plays or stops an already-synthesized comparison audio Blob via the shared player
+   * so comparison clips never overlap each other or Story Mode audio.
+   */
+  async togglePlayComparisonBlob(
+    clipId: string,
+    blob: Blob
+  ): Promise<{ action: 'playing' | 'stopped' }> {
+    if (this.state.playingMessageId === clipId) {
+      this.stop();
+      return { action: 'stopped' };
+    }
+    this.stop();
+    const requestToken = ++this.requestCounter;
+    await this.playBlob(clipId, blob, requestToken, 'dialogue');
+    return { action: 'playing' };
   }
 }
 

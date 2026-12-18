@@ -8,7 +8,10 @@ import type {
   ImportedSourceRecord,
   ImportedStoryRecord,
   InteractionAsset,
+  MapLocationRecord,
+  MapMarkerRecord,
   SceneConfig,
+  WorldMapRecord,
 } from '../types/vn';
 import { assetRepository, IAssetRepository } from './storage/assetRepository';
 import {
@@ -24,6 +27,14 @@ import {
   listAllInteractionAssets,
   saveInteractionAssetRecord,
 } from './interactionAssetService';
+import {
+  listAllMapLocations,
+  listAllMapMarkers,
+  listAllWorldMaps,
+  saveMapLocationRecord,
+  saveMapMarkerRecord,
+  saveWorldMapRecord,
+} from './worldMapService';
 import { DEFAULT_PARCHMENT_BLOB_ID } from './diaryTimelineService';
 import {
   collectAllWorkspaceBlobIds,
@@ -89,6 +100,9 @@ export interface LocalWorkspaceInventoryCounts {
   diaryEntries: number;
   interactions: number;
   customFonts: number;
+  worldMaps?: number;
+  mapLocations?: number;
+  mapMarkers?: number;
   settings: number;
   preferences: number;
   blobs: number;
@@ -204,6 +218,9 @@ export interface LocalWorkspaceSnapshotData {
   diaryEntries: DiaryEntry[];
   interactions: InteractionAsset[];
   customFonts: CustomFontAsset[];
+  worldMaps: WorldMapRecord[];
+  mapLocations: MapLocationRecord[];
+  mapMarkers: MapMarkerRecord[];
   syncableSettings: Array<{ key: string; value: any }>;
   syncablePreferences: Array<{ key: string; value: string }>;
   blobs: Array<{ blobId: string; blob: Blob }>;
@@ -284,6 +301,9 @@ export async function readLocalWorkspaceForMigration(
     diaryEntries,
     customFonts,
     interactions,
+    worldMaps,
+    mapLocations,
+    mapMarkers,
   ] = await Promise.all([
     repo.getBooks(),
     repo.getImportedStories(),
@@ -295,6 +315,9 @@ export async function readLocalWorkspaceForMigration(
     getAllDiaryEntries(repo),
     listCustomFonts(repo),
     listAllInteractionAssets(repo),
+    listAllWorldMaps(repo),
+    listAllMapLocations(repo),
+    listAllMapMarkers(repo),
   ]);
 
   const syncablePreferences = collectSyncableLocalPreferences(storage);
@@ -313,6 +336,7 @@ export async function readLocalWorkspaceForMigration(
     interactions,
     customFonts,
     books,
+    worldMaps,
     extraBlobIds,
   });
 
@@ -334,6 +358,9 @@ export async function readLocalWorkspaceForMigration(
     diaryEntries,
     interactions,
     customFonts,
+    worldMaps,
+    mapLocations,
+    mapMarkers,
     syncableSettings,
     syncablePreferences,
     blobs,
@@ -355,6 +382,9 @@ function summarizeLocalWorkspace(data: LocalWorkspaceSnapshotData): LocalWorkspa
     diaryEntries: data.diaryEntries.length,
     interactions: data.interactions.length,
     customFonts: data.customFonts.length,
+    worldMaps: data.worldMaps.length,
+    mapLocations: data.mapLocations.length,
+    mapMarkers: data.mapMarkers.length,
     settings: data.syncableSettings.length,
     preferences: data.syncablePreferences.length,
     blobs: data.blobs.length,
@@ -395,6 +425,12 @@ function getLocalEntitiesByType(
       return data.interactions.map((i) => ({ id: i.id, payload: i }));
     case 'custom_fonts':
       return data.customFonts.map((f) => ({ id: f.id, payload: f }));
+    case 'world_maps':
+      return data.worldMaps.map((m) => ({ id: m.id, payload: m }));
+    case 'map_locations':
+      return data.mapLocations.map((l) => ({ id: l.id, payload: l }));
+    case 'map_markers':
+      return data.mapMarkers.map((m) => ({ id: m.id, payload: m }));
     case 'user_settings':
       return data.syncableSettings.map((s) => ({ id: s.key, payload: s.value }));
     case 'user_preferences':
@@ -462,6 +498,15 @@ async function saveRemoteEntityLocally(params: {
       }
       return;
     }
+    case 'world_maps':
+      await saveWorldMapRecord(payload as WorldMapRecord, repo);
+      return;
+    case 'map_locations':
+      await saveMapLocationRecord(payload as MapLocationRecord, repo);
+      return;
+    case 'map_markers':
+      await saveMapMarkerRecord(payload as MapMarkerRecord, repo);
+      return;
     case 'user_settings': {
       if (!isSettingKeySyncable(id)) return;
       const existingVal = await repo.getSetting(id);
@@ -697,6 +742,9 @@ export async function inspectMigrationPlan(params: {
     local.diaryEntries > 0 ||
     local.interactions > 0 ||
     local.customFonts > 0 ||
+    (local.worldMaps || 0) > 0 ||
+    (local.mapLocations || 0) > 0 ||
+    (local.mapMarkers || 0) > 0 ||
     local.importedSources > 0;
 
   if (!schemaHealth.ready) {
@@ -872,6 +920,9 @@ export async function createPreMigrationRecoverySnapshot(params: {
       diaryEntries: safetySnapshot.diaryEntries?.length || 0,
       interactions: safetySnapshot.interactions?.length || 0,
       customFonts: safetySnapshot.customFonts?.length || 0,
+      worldMaps: safetySnapshot.worldMaps?.length || 0,
+      mapLocations: safetySnapshot.mapLocations?.length || 0,
+      mapMarkers: safetySnapshot.mapMarkers?.length || 0,
       blobs: safetySnapshot.blobs.length,
     },
     snapshotData: safetySnapshot,

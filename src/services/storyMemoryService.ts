@@ -15,6 +15,7 @@ import {
   MemoryRecallRecord,
   MemoryTemporalRecord,
   OmittedMemoryDiagnosticItem,
+  PlayerCharacterProfile,
   RelationshipDevelopmentMemory,
   RelationshipDevelopmentType,
   RetrievedMemoryDiagnosticItem,
@@ -30,6 +31,7 @@ import {
   TemporalConfidence,
   TurnMemoryUpdatePayload,
 } from '../types/vn';
+import { classifyIncomingMemoryProvenance } from './playerFactAuthorityService';
 import { HistoryTurnInput } from './aiOrchestrator';
 import { normalizeAssetSlug, resolveCharacterAsset } from './assetMatcher';
 import {
@@ -55,6 +57,14 @@ import {
   resolveScheduleContext,
   ScheduleResolutionResult,
 } from './scheduleEngineService';
+import {
+  classifyRelationshipStateKind,
+  extractActiveConversationContext,
+  formatRelationshipStateSummaryForPrompt,
+  MemoryTopicRelevanceTier,
+  scoreMemoryTopicRelevance,
+  synthesizeRelationshipStates,
+} from './conversationContinuityService';
 
 export interface CharacterResolverContext {
   characters?: CharacterAsset[];
@@ -915,6 +925,8 @@ export function mergeTurnMemoryUpdates(params: {
   extractedFromLegacy?: boolean;
   locationHint?: string;
   activeBook?: BookRecord | null;
+  playerCharacterProfile?: PlayerCharacterProfile | null;
+  storyBibleText?: string;
   timelineSnapshot?: StoryTimelineSnapshot | null;
   isHistoricalTurn?: boolean;
   temporalConfidenceOverride?: TemporalConfidence;
@@ -1325,7 +1337,7 @@ export function mergeTurnMemoryUpdates(params: {
     );
 
     const existingFact = nextMemory.facts.find((f) => areMemorySummariesSimilar(f.summary, summary));
-    let targetFactId: string;
+    let targetFactId = '';
 
     if (existingFact) {
       if (existingFact.manualOverride) {
@@ -1358,14 +1370,32 @@ export function mergeTurnMemoryUpdates(params: {
         targetFactId = existingFact.id;
         updatesAppliedCount++;
       }
-    } else {
+    }
+    const knownNpcNamesForProvenance = [
+      ...(params.ctx.characters || []).map((c) => c.name),
+      ...witnesses,
+    ];
+    const factProv = classifyIncomingMemoryProvenance({
+      summary,
+      details: rawFact.details,
+      subjectsOrParticipants: [...subjects, ...finalKnownBy],
+      playerAction: params.playerAction,
+      explicitConfidence: rawFact.confidence,
+      explicitProvenance: rawFact.provenance,
+      explicitEpistemicStatus: rawFact.epistemicStatus,
+      forceNeedsReview: params.forceNeedsReview,
+      extractedFromLegacy: params.extractedFromLegacy,
+      playerCharacterProfile: params.playerCharacterProfile || params.activeBook?.playerCharacterProfile,
+      activeBook: params.activeBook,
+      storyBibleText: params.storyBibleText,
+      existingMemory: params.existingMemory,
+      knownNpcNames: knownNpcNamesForProvenance,
+    });
+
+    if (!existingFact) {
       targetFactId = `fact_${ts}_${Math.random().toString(36).slice(2, 7)}`;
-      const factConfidence: MemoryConfidenceStatus =
-        rawFact.confidence || (params.forceNeedsReview ? 'needs_review' : 'confirmed');
-      const factNeedsReview = Boolean(
-        factConfidence === 'needs_review' ||
-          (params.forceNeedsReview && factConfidence !== 'confirmed')
-      );
+      const factConfidence: MemoryConfidenceStatus = factProv.confidence;
+      const factNeedsReview = factProv.needsReview;
       const factDate = rawFact.inBookDate || inferredDateForTurn;
       const factTime = rawFact.inBookTimeOfDay || inferredTimeForTurn;
       const factTempConf: TemporalConfidence =
@@ -1379,7 +1409,9 @@ export function mergeTurnMemoryUpdates(params: {
         subjects,
         knownBy: finalKnownBy,
         ...(unawareCharacters.length > 0 ? { unawareCharacters } : {}),
-        doNotRequestion: Boolean(rawFact.doNotRequestion || category === 'revealed_info' || category === 'settled_fact'),
+        doNotRequestion:
+          factProv.allowDoNotRequestion &&
+          Boolean(rawFact.doNotRequestion || category === 'revealed_info' || category === 'settled_fact'),
         ...(factDate ? { inBookDate: factDate } : {}),
         ...(factTime ? { inBookTimeOfDay: factTime } : {}),
         occurredAt: {
@@ -1392,6 +1424,8 @@ export function mergeTurnMemoryUpdates(params: {
         sourceTurnIds: [params.turnId],
         sourceMessageIds: [...params.messageIds],
         confidence: factConfidence,
+        provenance: factProv.provenance,
+        epistemicStatus: factProv.epistemicStatus,
         ...(rawFact.evidenceQuote?.trim() ? { evidenceQuote: rawFact.evidenceQuote.trim().slice(0, 200) } : {}),
         ...(typeof params.chronologicalOrder === 'number'
           ? { chronologicalOrder: params.chronologicalOrder }
@@ -1405,8 +1439,7 @@ export function mergeTurnMemoryUpdates(params: {
       updatesAppliedCount++;
     }
 
-    const factConfResolved: MemoryConfidenceStatus =
-      rawFact.confidence || (params.forceNeedsReview ? 'needs_review' : 'confirmed');
+    const factConfResolved: MemoryConfidenceStatus = factProv.confidence;
     const factDateResolved = rawFact.inBookDate || inferredDateForTurn;
     const factTimeResolved = rawFact.inBookTimeOfDay || inferredTimeForTurn;
     const factTempConfResolved: TemporalConfidence =
@@ -1434,9 +1467,7 @@ export function mergeTurnMemoryUpdates(params: {
           evidenceQuote: rawFact.evidenceQuote,
           chronologicalOrder: params.chronologicalOrder,
           extractedFromLegacy: params.extractedFromLegacy,
-          needsReview:
-            factConfResolved === 'needs_review' ||
-            Boolean(params.forceNeedsReview && factConfResolved !== 'confirmed'),
+          needsReview: factProv.needsReview,
           timestamp: ts,
         });
       }
@@ -1530,8 +1561,8 @@ export function mergeTurnMemoryUpdates(params: {
 
     let eventOccDate: string | undefined;
     let eventOccTime: 'morning' | 'afternoon' | 'evening' | 'night' | undefined;
-    let eventTempConf: TemporalConfidence;
-    let eventTempStatus: EventTemporalStatus;
+    let eventTempConf: TemporalConfidence = turnTemporalConfidence;
+    let eventTempStatus: EventTemporalStatus = params.isHistoricalTurn ? 'historical' : 'current';
 
     if (existingEv) {
       if (existingEv.manualOverride) {
@@ -1577,12 +1608,28 @@ export function mergeTurnMemoryUpdates(params: {
       eventTempStatus = existingEv.temporalStatus || 'current';
       appliedEvents.push(existingEv);
       updatesAppliedCount++;
-    } else {
-      const evConfidence: MemoryConfidenceStatus =
-        rawEv.confidence || (params.forceNeedsReview ? 'needs_review' : 'confirmed');
-      const evNeedsReview = Boolean(
-        evConfidence === 'needs_review' || (params.forceNeedsReview && evConfidence !== 'confirmed')
-      );
+    }
+    const evProv = classifyIncomingMemoryProvenance({
+      summary,
+      details: rawEv.consequences?.join(' '),
+      subjectsOrParticipants: [...participants, ...finalWitnesses],
+      playerAction: params.playerAction,
+      explicitConfidence: rawEv.confidence,
+      explicitProvenance: rawEv.provenance,
+      explicitEpistemicStatus: rawEv.epistemicStatus,
+      forceNeedsReview: params.forceNeedsReview,
+      extractedFromLegacy: params.extractedFromLegacy,
+      isRecallOnly: rawEv.isRecallOnly,
+      playerCharacterProfile: params.playerCharacterProfile || params.activeBook?.playerCharacterProfile,
+      activeBook: params.activeBook,
+      storyBibleText: params.storyBibleText,
+      existingMemory: params.existingMemory,
+      knownNpcNames: [...(params.ctx.characters || []).map((c) => c.name), ...witnesses],
+    });
+
+    if (!existingEv) {
+      const evConfidence: MemoryConfidenceStatus = evProv.confidence;
+      const evNeedsReview = evProv.needsReview;
       const rawDateCanon = rawEv.inBookDate
         ? extractCanonicalCalendarDateFromText(
             rawEv.inBookDate,
@@ -1653,6 +1700,8 @@ export function mergeTurnMemoryUpdates(params: {
         sourceTurnIds: [params.turnId],
         sourceMessageIds: [...params.messageIds],
         confidence: evConfidence,
+        provenance: evProv.provenance,
+        epistemicStatus: evProv.epistemicStatus,
         ...(rawEv.evidenceQuote?.trim() ? { evidenceQuote: rawEv.evidenceQuote.trim().slice(0, 200) } : {}),
         ...(typeof params.chronologicalOrder === 'number'
           ? { chronologicalOrder: params.chronologicalOrder }
@@ -1668,8 +1717,7 @@ export function mergeTurnMemoryUpdates(params: {
       updatesAppliedCount++;
     }
 
-    const evConfResolved: MemoryConfidenceStatus =
-      rawEv.confidence || (params.forceNeedsReview ? 'needs_review' : 'confirmed');
+    const evConfResolved: MemoryConfidenceStatus = evProv.confidence;
     for (const w of finalWitnesses) {
       const ck = getOrCreateCharacterKnowledge(nextMemory, w, params.ctx, ts);
       if (ck) {
@@ -1693,9 +1741,7 @@ export function mergeTurnMemoryUpdates(params: {
           evidenceQuote: rawEv.evidenceQuote,
           chronologicalOrder: params.chronologicalOrder,
           extractedFromLegacy: params.extractedFromLegacy,
-          needsReview:
-            evConfResolved === 'needs_review' ||
-            Boolean(params.forceNeedsReview && evConfResolved !== 'confirmed'),
+          needsReview: evProv.needsReview,
           timestamp: ts,
         });
       }
@@ -1786,6 +1832,7 @@ export function mergeTurnMemoryUpdates(params: {
     ];
     const relType: RelationshipDevelopmentType =
       rawRel.type && validRelTypes.includes(rawRel.type) ? rawRel.type : 'shared_experience';
+    const inferredStateKind = classifyRelationshipStateKind(summary, rawRel.stateKind, relType);
 
     const existingRel = nextMemory.relationships.find((r) => {
       const rKeys = r.participants
@@ -1798,6 +1845,12 @@ export function mergeTurnMemoryUpdates(params: {
     if (existingRel) {
       if (existingRel.manualOverride) continue;
       if (rawRel.impact?.trim()) existingRel.impact = rawRel.impact.trim();
+      if (!existingRel.stateKind && inferredStateKind !== 'general') {
+        existingRel.stateKind = inferredStateKind;
+      }
+      if (rawRel.relationshipStatus) {
+        existingRel.relationshipStatus = rawRel.relationshipStatus;
+      }
       if (!existingRel.sourceTurnIds.includes(params.turnId)) {
         existingRel.sourceTurnIds.push(params.turnId);
       }
@@ -1807,16 +1860,28 @@ export function mergeTurnMemoryUpdates(params: {
       existingRel.updatedAt = ts;
       updatesAppliedCount++;
     } else {
-      const relConfidence: MemoryConfidenceStatus =
-        rawRel.confidence || (params.forceNeedsReview ? 'needs_review' : 'confirmed');
-      const relNeedsReview = Boolean(
-        relConfidence === 'needs_review' ||
-          (params.forceNeedsReview && relConfidence !== 'confirmed')
-      );
+      const relProv = classifyIncomingMemoryProvenance({
+        summary,
+        details: rawRel.impact,
+        subjectsOrParticipants: pair,
+        playerAction: params.playerAction,
+        explicitConfidence: rawRel.confidence,
+        explicitProvenance: rawRel.provenance,
+        explicitEpistemicStatus: rawRel.epistemicStatus,
+        forceNeedsReview: params.forceNeedsReview,
+        extractedFromLegacy: params.extractedFromLegacy,
+        playerCharacterProfile: params.playerCharacterProfile || params.activeBook?.playerCharacterProfile,
+        activeBook: params.activeBook,
+        storyBibleText: params.storyBibleText,
+        existingMemory: params.existingMemory,
+        knownNpcNames: [...(params.ctx.characters || []).map((c) => c.name), ...witnesses],
+      });
       nextMemory.relationships.push({
         id: `rel_${ts}_${Math.random().toString(36).slice(2, 7)}`,
         participants: pair,
         type: relType,
+        ...(inferredStateKind !== 'general' ? { stateKind: inferredStateKind } : {}),
+        ...(rawRel.relationshipStatus ? { relationshipStatus: rawRel.relationshipStatus } : {}),
         summary,
         ...(rawRel.impact?.trim() ? { impact: rawRel.impact.trim() } : {}),
         ...(inferredDateForTurn ? { inBookDate: inferredDateForTurn } : {}),
@@ -1830,14 +1895,16 @@ export function mergeTurnMemoryUpdates(params: {
         temporalConfidence: turnTemporalConfidence,
         sourceTurnIds: [params.turnId],
         sourceMessageIds: [...params.messageIds],
-        confidence: relConfidence,
+        confidence: relProv.confidence,
+        provenance: relProv.provenance,
+        epistemicStatus: relProv.epistemicStatus,
         ...(rawRel.evidenceQuote?.trim() ? { evidenceQuote: rawRel.evidenceQuote.trim().slice(0, 200) } : {}),
         ...(typeof params.chronologicalOrder === 'number'
           ? { chronologicalOrder: params.chronologicalOrder }
           : {}),
         ...(typeof params.sourceTurnIndex === 'number' ? { sourceTurnIndex: params.sourceTurnIndex } : {}),
         ...(params.extractedFromLegacy ? { extractedFromLegacy: true } : {}),
-        ...(relNeedsReview ? { needsReview: true } : {}),
+        ...(relProv.needsReview ? { needsReview: true } : {}),
         createdAt: ts,
         updatedAt: ts,
       });
@@ -2826,8 +2893,39 @@ export function retrieveRelevantMemoryForPrompt(params: {
   const presentNpcs = sceneCharEntities.filter((e) => e.key !== protagonistKey);
   const relevantKeySet = new Set(sceneCharEntities.map((e) => e.key));
   relevantKeySet.add(protagonistKey);
+  const presentNpcKeySet = new Set(presentNpcs.map((n) => n.key));
 
-  // 1. Score & select Agreements (MANDATORY: active / proposed / recently broken agreements involving present chars or protagonist)
+  // Build active conversational context from playerAction + immediately preceding dialogue beats
+  // so memory retrieval prioritizes what is actually being discussed right now instead of letting
+  // unrelated older unresolved conflicts hijack the active conversation.
+  const allKnownCharacterNames = Array.from(
+    new Set(
+      [
+        ...(params.ctx.characters || []).map((c) => c.name),
+        ...sceneCharEntities.map((c) => c.displayName),
+        ...Object.values(memory.characterKnowledge || {}).map((ck) => ck.characterName),
+        ...(memory.relationships || []).flatMap((r) => r.participants || []),
+        ...(memory.events || []).flatMap((e) => e.participants || []),
+      ]
+        .map((n) => (n || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const activeConversationContext = extractActiveConversationContext({
+    playerAction: params.playerAction,
+    history: params.history,
+    presentCharacterNames: sceneCharEntities.map((c) => c.displayName),
+    allKnownCharacterNames,
+    protagonistName: getProtagonistDisplayName(params.ctx),
+  });
+  const recentTurnIdSet = new Set(
+    (params.history || [])
+      .slice(-6)
+      .map((h) => h.turnId || h.id)
+      .filter((v): v is string => Boolean(v))
+  );
+
+  // 1. Score & select Agreements (prioritize topic-relevant & active agreements involving present cast)
   const scoreAgreement = (ag: StoryAgreementMemory): number => {
     let score = 0;
     const pKeys = ag.participants
@@ -2835,13 +2933,22 @@ export function retrieveRelevantMemoryForPrompt(params: {
       .filter((k): k is string => Boolean(k));
     const involvesPresentNpc = presentNpcs.some((npc) => pKeys.includes(npc.key));
     const involvesProtagonist = pKeys.includes(protagonistKey);
-    if (ag.status === 'active') score += 100;
-    else if (ag.status === 'proposed') score += 75;
-    else if (ag.status === 'broken') score += 55;
-    else if (ag.status === 'fulfilled') score += 30;
-    else score += 15;
-    if (involvesPresentNpc) score += 80;
-    if (involvesProtagonist) score += 25;
+    const isRecent = (ag.sourceTurnIds || []).some((tid) => recentTurnIdSet.has(tid));
+    const topicRel = scoreMemoryTopicRelevance({
+      text: `${ag.summary} ${(ag.conditions || []).join(' ')} ${(ag.obligations || []).join(' ')}`,
+      participantKeys: pKeys,
+      activeContext: activeConversationContext,
+      isRecentTurn: isRecent,
+      isUnresolvedOrConflict: ag.status === 'active' || ag.status === 'proposed',
+    });
+    if (ag.status === 'active') score += 70;
+    else if (ag.status === 'proposed') score += 50;
+    else if (ag.status === 'broken') score += 40;
+    else if (ag.status === 'fulfilled') score += 20;
+    else score += 10;
+    if (involvesPresentNpc) score += 60;
+    if (involvesProtagonist) score += 20;
+    score += topicRel.scoreDelta;
     if (actionLower && tokenizeSimilarity(ag.summary).size > 0) {
       for (const t of tokenizeSimilarity(ag.summary)) {
         if (actionLower.includes(t)) score += 15;
@@ -2854,9 +2961,7 @@ export function retrieveRelevantMemoryForPrompt(params: {
     .sort((a, b) => scoreAgreement(b) - scoreAgreement(a) || b.updatedAt - a.updatedAt)
     .slice(0, 15);
 
-  const presentNpcKeySet = new Set(presentNpcs.map((n) => n.key));
-
-  // 2. Score & select Facts & Settled Information (boost present NPCs so historical secrets/info aren't evicted)
+  // 2. Score & select Facts & Settled Information (topic-relevant & relationship/settled facts first)
   const scoreFact = (f: StoryFactMemory): number => {
     let score = 0;
     const knowerKeys = f.knownBy
@@ -2865,12 +2970,22 @@ export function retrieveRelevantMemoryForPrompt(params: {
     const subjectKeys = f.subjects
       .map((s) => resolveCanonicalEntityName(s, params.ctx)?.key)
       .filter((k): k is string => Boolean(k));
+    const allKeys = Array.from(new Set([...knowerKeys, ...subjectKeys]));
+    const isRecent = (f.sourceTurnIds || []).some((tid) => recentTurnIdSet.has(tid));
+    const topicRel = scoreMemoryTopicRelevance({
+      text: f.summary,
+      participantKeys: allKeys,
+      activeContext: activeConversationContext,
+      isRecentTurn: isRecent,
+      isUnresolvedOrConflict: false,
+    });
 
-    if (f.doNotRequestion) score += 60;
-    if (f.category === 'secret') score += 45;
-    if (f.confidence === 'confirmed' || f.manualOverride) score += 25;
-    if (presentNpcs.some((n) => knowerKeys.includes(n.key) || subjectKeys.includes(n.key))) score += 120;
-    if (knowerKeys.includes(protagonistKey)) score += 20;
+    if (f.doNotRequestion) score += 45;
+    if (f.category === 'secret') score += 30;
+    if (f.confidence === 'confirmed' || f.manualOverride) score += 20;
+    if (presentNpcs.some((n) => knowerKeys.includes(n.key) || subjectKeys.includes(n.key))) score += 65;
+    if (knowerKeys.includes(protagonistKey)) score += 15;
+    score += topicRel.scoreDelta;
     if (actionLower) {
       for (const t of tokenizeSimilarity(f.summary)) {
         if (actionLower.includes(t)) score += 12;
@@ -2884,80 +2999,214 @@ export function retrieveRelevantMemoryForPrompt(params: {
   );
   const factsIncluded = factsSorted.slice(0, 18);
 
+  const currentStoryDate = resolvedTimeline.currentStoryDate;
+  const currentStoryYear = resolvedTimeline.currentStoryYear;
+
+  const isChronologicalMilestoneEvent = (ev: StoryEventMemory): boolean =>
+    ev.category === 'class_attendance' ||
+    ev.category === 'milestone' ||
+    ev.chronologicalEventType === 'first_day' ||
+    ev.chronologicalEventType === 'class_attendance' ||
+    ev.chronologicalEventType === 'milestone';
+
+  const isOlderThanCurrentStoryDate = (ev: StoryEventMemory): boolean => {
+    const evDate = ev.occurredAt?.inBookDate || ev.inBookDate;
+    if (evDate && currentStoryDate) {
+      return compareInBookDates(evDate, currentStoryDate, currentStoryYear) === -1;
+    }
+    return ev.temporalStatus === 'historical';
+  };
+
   // 3. Events, Consequences, First Meetings & Unresolved Tasks
-  // Prioritize unresolved tasks + ANY event/encounter involving NPCs in this scene (so older encounters aren't evicted)
-  const scoreEvent = (ev: StoryEventMemory): number => {
-    let score = ev.resolved ? 20 : 85;
+  // Topic-aware scoring: directly relevant & recent events strongly outrank unrelated older
+  // unresolved conflicts so background subplots never hijack the current conversation.
+  const eventRelevanceMap = new Map<string, MemoryTopicRelevanceTier>();
+  const computeEventRelevance = (ev: StoryEventMemory) => {
     const pKeys = [...ev.participants, ...ev.witnessedBy]
       .map((p) => resolveCanonicalEntityName(p, params.ctx)?.key || '')
       .filter(Boolean);
+    const isRecent =
+      (ev.sourceTurnIds || []).some((tid) => recentTurnIdSet.has(tid)) ||
+      (Boolean(ev.inBookDate && currentStoryDate) &&
+        compareInBookDates(ev.inBookDate!, currentStoryDate!, currentStoryYear) === 0 &&
+        ev.temporalStatus !== 'historical');
+    const isUnresolvedOrConflict =
+      !ev.resolved &&
+      (ev.category === 'conflict' ||
+        ev.category === 'unresolved_task' ||
+        ev.temporalStatus === 'ongoing');
+    const rel = scoreMemoryTopicRelevance({
+      text: `${ev.summary} ${(ev.consequences || []).join(' ')}`,
+      participantKeys: pKeys,
+      activeContext: activeConversationContext,
+      isRecentTurn: isRecent,
+      isUnresolvedOrConflict,
+      isHistoricalOrOlder: isOlderThanCurrentStoryDate(ev),
+    });
+    eventRelevanceMap.set(ev.id, rel.tier);
+    return { rel, pKeys, isRecent, isUnresolvedOrConflict };
+  };
+
+  const scoreEvent = (ev: StoryEventMemory): number => {
+    const { rel, pKeys, isRecent } = computeEventRelevance(ev);
     const involvesPresentNpc = pKeys.some((k) => presentNpcKeySet.has(k));
-    if (involvesPresentNpc) score += 130;
-    else if (pKeys.includes(protagonistKey)) score += 30;
-    if (ev.confidence === 'confirmed' || ev.manualOverride) score += 25;
+    // Unresolved status only adds a meaningful boost when the event is actually relevant to the current conversation
+    let score =
+      rel.tier === 'off_topic_background'
+        ? ev.resolved
+          ? 10
+          : 15
+        : ev.resolved
+        ? 30
+        : 65;
+
+    if (involvesPresentNpc) {
+      score += rel.tier === 'off_topic_background' ? 35 : 95;
+    } else if (pKeys.includes(protagonistKey)) {
+      score += rel.tier === 'off_topic_background' ? 10 : 30;
+    }
+    if (isRecent) score += 55;
+    if (ev.confidence === 'confirmed' || ev.manualOverride) score += 20;
+    score += rel.scoreDelta;
     if (actionLower) {
       for (const t of tokenizeSimilarity(ev.summary)) {
-        if (actionLower.includes(t)) score += 12;
+        if (actionLower.includes(t)) score += 16;
       }
     }
     return score;
   };
 
   const eventsSorted = [...(memory.events || [])].sort(
-    (a, b) => scoreEvent(b) - scoreEvent(a) || (a.chronologicalOrder ?? a.createdAt) - (b.chronologicalOrder ?? b.createdAt)
+    (a, b) =>
+      scoreEvent(b) - scoreEvent(a) ||
+      (b.chronologicalOrder ?? b.createdAt) - (a.chronologicalOrder ?? a.createdAt)
   );
+  // Populate relevance map for every event before filtering/anchoring
+  for (const ev of memory.events || []) {
+    if (!eventRelevanceMap.has(ev.id)) {
+      computeEventRelevance(ev);
+    }
+  }
+
   const eventsIncludedMap = new Map<string, StoryEventMemory>();
-  for (const ev of eventsSorted.slice(0, 14)) {
+  let offTopicBackgroundCount = 0;
+  for (const ev of eventsSorted) {
+    if (eventsIncludedMap.size >= 14) break;
+    const tier = eventRelevanceMap.get(ev.id) || 'contextual';
+    // Cap unrelated off-topic background events tightly (max 2) when there is an active conversation topic
+    if (
+      tier === 'off_topic_background' &&
+      !isChronologicalMilestoneEvent(ev) &&
+      activeConversationContext.immediateTopicTokens.size >= 2
+    ) {
+      if (offTopicBackgroundCount >= 2) continue;
+      offTopicBackgroundCount += 1;
+    }
     eventsIncludedMap.set(ev.id, ev);
   }
   // Always anchor chronological milestones (first day, sorting) and attended classes so AI never resets progress
   for (const ev of memory.events || []) {
-    if (
-      ev.category === 'class_attendance' ||
-      ev.category === 'milestone' ||
-      ev.chronologicalEventType === 'first_day' ||
-      ev.chronologicalEventType === 'class_attendance' ||
-      ev.chronologicalEventType === 'milestone'
-    ) {
+    if (isChronologicalMilestoneEvent(ev)) {
       eventsIncludedMap.set(ev.id, ev);
     }
   }
-  // Guarantee every present NPC keeps at least their top 2 historical encounters/events
+  // Anchor present NPCs' topic-relevant or contextual events (up to 2 per present NPC) —
+  // NEVER force-anchor unrelated older unresolved conflicts over the active conversation!
   for (const npc of presentNpcs) {
     const npcEvents = (memory.events || [])
       .filter((ev) =>
         [...ev.participants, ...ev.witnessedBy].some(
           (p) => resolveCanonicalEntityName(p, params.ctx)?.key === npc.key
         )
-      )
-      .sort((a, b) => (a.chronologicalOrder ?? a.createdAt) - (b.chronologicalOrder ?? b.createdAt));
-    for (const anchor of npcEvents.slice(0, 2)) {
-      eventsIncludedMap.set(anchor.id, anchor);
+      );
+    const relevantNpcEvents = npcEvents
+      .filter((ev) => eventRelevanceMap.get(ev.id) !== 'off_topic_background')
+      .sort((a, b) => (b.chronologicalOrder ?? b.createdAt) - (a.chronologicalOrder ?? a.createdAt));
+    if (relevantNpcEvents.length > 0) {
+      for (const anchor of relevantNpcEvents.slice(0, 2)) {
+        eventsIncludedMap.set(anchor.id, anchor);
+      }
+    } else {
+      // Only fall back to 1 non-conflict encounter anchor (e.g. first meeting) so known NPCs aren't treated as strangers
+      const safeEncounterAnchor = npcEvents
+        .filter((ev) => ev.category !== 'conflict' && ev.category !== 'unresolved_task')
+        .sort((a, b) => (a.chronologicalOrder ?? a.createdAt) - (b.chronologicalOrder ?? b.createdAt))[0];
+      if (safeEncounterAnchor) {
+        eventsIncludedMap.set(safeEncounterAnchor.id, safeEncounterAnchor);
+      }
     }
   }
   const eventsIncluded = Array.from(eventsIncludedMap.values()).sort(
     (a, b) => (a.chronologicalOrder ?? a.createdAt) - (b.chronologicalOrder ?? b.createdAt)
   );
 
-  // 4. Relationship Developments
-  const relationshipsIncluded = [...(memory.relationships || [])]
-    .sort((a, b) => {
-      const aMatch = a.participants.some((p) => presentNpcKeySet.has(resolveCanonicalEntityName(p, params.ctx)?.key || '')) ? 120 : 0;
-      const bMatch = b.participants.some((p) => presentNpcKeySet.has(resolveCanonicalEntityName(p, params.ctx)?.key || '')) ? 120 : 0;
-      return bMatch - aMatch || b.updatedAt - a.updatedAt;
-    })
-    .slice(0, 12);
+  // 4. Relationship Developments (topic-aware + chronologically ordered for clarity)
+  const scoreRelationship = (rel: RelationshipDevelopmentMemory): number => {
+    const pKeys = rel.participants
+      .map((p) => resolveCanonicalEntityName(p, params.ctx)?.key || '')
+      .filter(Boolean);
+    const involvesPresentNpc = pKeys.some((k) => presentNpcKeySet.has(k));
+    const isRecent = (rel.sourceTurnIds || []).some((tid) => recentTurnIdSet.has(tid));
+    const topicRel = scoreMemoryTopicRelevance({
+      text: `${rel.participants.join(' ')} ${rel.summary} ${rel.impact || ''}`,
+      participantKeys: pKeys,
+      activeContext: activeConversationContext,
+      isRecentTurn: isRecent,
+      isUnresolvedOrConflict: false,
+    });
+    const stateKind = classifyRelationshipStateKind(rel.summary, rel.stateKind, rel.type);
+    let score = involvesPresentNpc ? 95 : 25;
+    if (stateKind === 'established_relationship' || stateKind === 'relationship_decision') {
+      score += 65;
+    } else if (stateKind === 'romantic_feeling' || stateKind === 'rejected_advance') {
+      score += 40;
+    }
+    score += topicRel.scoreDelta;
+    return score;
+  };
 
-  const currentStoryDate = resolvedTimeline.currentStoryDate;
-  const currentStoryYear = resolvedTimeline.currentStoryYear;
+  const relationshipsIncluded = [...(memory.relationships || [])]
+    .sort(
+      (a, b) =>
+        scoreRelationship(b) - scoreRelationship(a) ||
+        (b.chronologicalOrder ?? b.updatedAt) - (a.chronologicalOrder ?? a.updatedAt)
+    )
+    .slice(0, 14)
+    .sort((a, b) => (a.chronologicalOrder ?? a.createdAt) - (b.chronologicalOrder ?? b.createdAt));
+
+  // Chronologically synthesize relationship states (established relationships, decisions, preserved feelings, superseded dilemmas)
+  const focusRelationshipEntityKeys = new Set<string>([
+    ...Array.from(activeConversationContext.activeEntityKeys),
+    ...Array.from(presentNpcKeySet),
+    protagonistKey,
+  ]);
+  const relationshipLedger = synthesizeRelationshipStates({
+    relationships: memory.relationships,
+    facts: memory.facts,
+    events: memory.events,
+    focusEntityKeys: focusRelationshipEntityKeys,
+    knownCharacterNames: allKnownCharacterNames,
+  });
 
   const classifyEventScope = (
     ev: StoryEventMemory
   ): 'historical' | 'current' | 'ongoing' | 'recurring' => {
-    if (ev.temporalStatus === 'ongoing' || (ev.category === 'unresolved_task' && !ev.resolved)) {
+    const tier = eventRelevanceMap.get(ev.id) || 'contextual';
+    const evDate = ev.occurredAt?.inBookDate || ev.inBookDate;
+    const isEarlierDate = Boolean(
+      evDate && currentStoryDate && compareInBookDates(evDate, currentStoryDate, currentStoryYear) === -1
+    );
+    // CRITICAL ANTI-HIJACK RULE: An older or off-topic unresolved conflict MUST NOT be labeled
+    // as an active/ongoing current-scene event unless it directly relates to the current conversation!
+    if (tier === 'off_topic_background' && (isEarlierDate || ev.temporalStatus === 'historical' || !evDate)) {
+      return 'historical';
+    }
+    if (
+      (ev.temporalStatus === 'ongoing' || (ev.category === 'unresolved_task' && !ev.resolved)) &&
+      tier !== 'off_topic_background'
+    ) {
       return 'ongoing';
     }
-    const evDate = ev.occurredAt?.inBookDate || ev.inBookDate;
     if (evDate && currentStoryDate) {
       const cmp = compareInBookDates(evDate, currentStoryDate, currentStoryYear);
       if (cmp === -1) return 'historical';
@@ -3012,6 +3261,7 @@ export function retrieveRelevantMemoryForPrompt(params: {
     const unawareList: string[] = [];
 
     // Anchor past shared encounters & relationships involving this NPC first WITH original dates
+    // Prioritize topic-relevant memories so off-topic background conflicts never crowd out the active subject.
     for (const rel of relationshipsIncluded) {
       const rKeys = rel.participants.map((p) => resolveCanonicalEntityName(p, params.ctx)?.key);
       if (rKeys.includes(npc.key)) {
@@ -3026,23 +3276,50 @@ export function retrieveRelevantMemoryForPrompt(params: {
         (p) => resolveCanonicalEntityName(p, params.ctx)?.key
       );
       if (eKeys.includes(npc.key)) {
+        // Skip off-topic unresolved background conflicts in the NPC's immediate KNOWS list when
+        // the NPC already has topic-relevant memories for the active conversation
+        const evTier = eventRelevanceMap.get(ev.id) || 'contextual';
+        if (evTier === 'off_topic_background' && knowsList.length > 0 && !ev.resolved) {
+          continue;
+        }
         const evWhen = formatOccurrenceTemporalLabel(ev);
         const recalledNote =
           ev.recalledAt && ev.recalledAt.length > 0
             ? ` (Recalled ${ev.recalledAt.length}×, last ${ev.recalledAt[ev.recalledAt.length - 1].inBookDate || 'later'})`
             : '';
-        // Allow multiple distinct dated occurrences of the same summary (e.g. walked twice yesterday vs today)
-        const dedupKey = `${evWhen}::${ev.summary}`;
         if (!knowsList.some((k) => k.includes(evWhen) && areMemorySummariesSimilar(k, ev.summary))) {
           knowsList.push(`Shared event [Occurred: ${evWhen}${recalledNote}]: ${ev.summary}`);
         }
-        void dedupKey;
       }
     }
 
-    // Collect what this NPC knows (preserving occurrence dates)
+    // Collect what this NPC knows (preserving occurrence dates; filter out off-topic conflict noise when active topic exists)
     if (ck) {
-      for (const kf of ck.knownFacts.slice(-12)) {
+      const prioritizedFacts = [...ck.knownFacts].sort((a, b) => {
+        const aRel = scoreMemoryTopicRelevance({
+          text: a.summary,
+          participantKeys: [npc.key],
+          activeContext: activeConversationContext,
+          isRecentTurn: recentTurnIdSet.has(a.turnId || ''),
+        });
+        const bRel = scoreMemoryTopicRelevance({
+          text: b.summary,
+          participantKeys: [npc.key],
+          activeContext: activeConversationContext,
+          isRecentTurn: recentTurnIdSet.has(b.turnId || ''),
+        });
+        return bRel.scoreDelta - aRel.scoreDelta || (b.recordedAt ?? 0) - (a.recordedAt ?? 0);
+      });
+      for (const kf of prioritizedFacts.slice(0, 12)) {
+        const kfRel = scoreMemoryTopicRelevance({
+          text: kf.summary,
+          participantKeys: [npc.key],
+          activeContext: activeConversationContext,
+          isRecentTurn: recentTurnIdSet.has(kf.turnId || ''),
+        });
+        if (kfRel.tier === 'off_topic_background' && knowsList.length >= 3) {
+          continue;
+        }
         const kfWhen = formatOccurrenceTemporalLabel(kf);
         const hasSameText = knowsList.some(
           (k) => areMemorySummariesSimilar(k, kf.summary) && (!kf.inBookDate || k.includes(kf.inBookDate))
@@ -3352,7 +3629,7 @@ export function retrieveRelevantMemoryForPrompt(params: {
     blocks.push(timelineSection);
   }
   blocks.push(
-    `=== AUTHORITATIVE STORY MEMORY & CONTINUITY LEDGER (MANDATORY — NEVER IGNORE OR RESET) ===`
+    `=== STORY MEMORY & CONTINUITY LEDGER (CONTEXTUAL MEMORY — NEVER OVERRIDES OR HIJACKS THE ACTIVE CONVERSATION) ===`
   );
 
   if (activePhysicalLocation || recentLocTransitions.length > 0) {
@@ -3368,6 +3645,11 @@ export function retrieveRelevantMemoryForPrompt(params: {
       );
     }
     blocks.push(`[PHYSICAL LOCATION & TRAVEL TIMELINE]:\n${locLines.join('\n')}`);
+  }
+
+  const relationshipStateSummaryBlock = formatRelationshipStateSummaryForPrompt(relationshipLedger);
+  if (relationshipStateSummaryBlock) {
+    blocks.push(relationshipStateSummaryBlock);
   }
 
   if (agreementsIncluded.length > 0) {
@@ -3386,23 +3668,64 @@ export function retrieveRelevantMemoryForPrompt(params: {
     );
   }
 
-  if (factsIncluded.length > 0) {
-    blocks.push(
-      `[SETTLED FACTS, REVEALED INFO & SECRETS]:\n` +
-        factsIncluded
-          .map((f) => {
-            const knownTag = f.knownBy.length > 0 ? ` [Known by: ${f.knownBy.join(', ')}]` : '';
-            const doNotAskTag = f.doNotRequestion ? ' [SETTLED — DO NOT RE-ASK]' : '';
-            const whenTag = formatOccurrenceTemporalLabel(f);
-            return `- [${f.category.toUpperCase()} | Occurred: ${whenTag}] ${f.summary}${knownTag}${doNotAskTag}`;
-          })
-          .join('\n')
+  const isUnverifiedOrSpeculativeClaim = (item: {
+    provenance?: string;
+    epistemicStatus?: string;
+    confidence?: MemoryConfidenceStatus;
+    needsReview?: boolean;
+    manualOverride?: boolean;
+  }): boolean => {
+    if (item.manualOverride && !item.needsReview) return false;
+    return Boolean(
+      item.provenance === 'ai_claim_unverified' ||
+        item.provenance === 'speculative' ||
+        (item.needsReview && item.confidence === 'needs_review')
     );
+  };
+
+  const unverifiedClaimLines: string[] = [];
+
+  if (factsIncluded.length > 0) {
+    const verifiedFacts = factsIncluded.filter((f) => !isUnverifiedOrSpeculativeClaim(f));
+    const unverifiedFacts = factsIncluded.filter((f) => isUnverifiedOrSpeculativeClaim(f));
+    if (verifiedFacts.length > 0) {
+      blocks.push(
+        `[SETTLED FACTS, REVEALED INFO & SECRETS]:\n` +
+          verifiedFacts
+            .map((f) => {
+              const knownTag = f.knownBy.length > 0 ? ` [Known by: ${f.knownBy.join(', ')}]` : '';
+              const doNotAskTag = f.doNotRequestion ? ' [SETTLED — DO NOT RE-ASK]' : '';
+              const provTag = f.provenance === 'player_input' ? ' [PLAYER-ESTABLISHED]' : '';
+              const whenTag = formatOccurrenceTemporalLabel(f);
+              return `- [${f.category.toUpperCase()} | Occurred: ${whenTag}] ${f.summary}${knownTag}${provTag}${doNotAskTag}`;
+            })
+            .join('\n')
+      );
+    }
+    for (const uf of unverifiedFacts) {
+      unverifiedClaimLines.push(
+        `- [UNVERIFIED CLAIM (${uf.provenance || 'needs_review'}) — NOT CONFIRMED FACT] ${uf.summary}`
+      );
+    }
   }
 
   if (eventsIncluded.length > 0) {
-    const historicalEventsList = eventsIncluded.filter((e) => classifyEventScope(e) === 'historical');
-    const currentOngoingEventsList = eventsIncluded.filter((e) => classifyEventScope(e) !== 'historical');
+    const verifiedEvents = eventsIncluded.filter((e) => !isUnverifiedOrSpeculativeClaim(e));
+    const unverifiedEvents = eventsIncluded.filter((e) => isUnverifiedOrSpeculativeClaim(e));
+    for (const ue of unverifiedEvents) {
+      unverifiedClaimLines.push(
+        `- [UNVERIFIED EVENT CLAIM (${ue.provenance || 'needs_review'}) — NOT CONFIRMED HISTORY] ${ue.summary}`
+      );
+    }
+
+    const isOffTopicHijackRisk = (e: StoryEventMemory): boolean =>
+      eventRelevanceMap.get(e.id) === 'off_topic_background' &&
+      !isChronologicalMilestoneEvent(e) &&
+      (!e.resolved || e.category === 'conflict' || e.category === 'unresolved_task');
+    const offTopicBackgroundEventsList = verifiedEvents.filter(isOffTopicHijackRisk);
+    const onTopicEvents = verifiedEvents.filter((e) => !isOffTopicHijackRisk(e));
+    const historicalEventsList = onTopicEvents.filter((e) => classifyEventScope(e) === 'historical');
+    const currentOngoingEventsList = onTopicEvents.filter((e) => classifyEventScope(e) !== 'historical');
 
     const formatEventPromptLine = (e: StoryEventMemory) => {
       const statusTag = e.resolved ? 'RESOLVED' : 'OPEN/UNRESOLVED';
@@ -3419,18 +3742,34 @@ export function retrieveRelevantMemoryForPrompt(params: {
       return `- [${statusTag} · ${e.category} | Occurred: ${occurredLabel}${locTag}] ${e.summary}${cons}${wit}${recalledTag}`;
     };
 
-    if (historicalEventsList.length > 0) {
-      blocks.push(
-        `[HISTORICAL EVENTS (PAST OCCURRENCES — DO NOT ATTRIBUTE TO CURRENT DATE/TONIGHT)]:\n` +
-          historicalEventsList.map(formatEventPromptLine).join('\n')
-      );
-    }
     if (currentOngoingEventsList.length > 0) {
       blocks.push(
         `[CURRENT / ONGOING SCENE EVENTS (${currentStoryDate || 'Present Turn'})]:\n` +
           currentOngoingEventsList.map(formatEventPromptLine).join('\n')
       );
     }
+    if (historicalEventsList.length > 0) {
+      blocks.push(
+        `[HISTORICAL EVENTS (PAST OCCURRENCES — DO NOT ATTRIBUTE TO CURRENT DATE/TONIGHT)]:\n` +
+          historicalEventsList.map(formatEventPromptLine).join('\n')
+      );
+    }
+    if (offTopicBackgroundEventsList.length > 0) {
+      blocks.push(
+        `[PASSIVE BACKGROUND MEMORY (OFF-TOPIC SUBPLOTS — DO NOT SWITCH SUBJECT OR HIJACK CURRENT CONVERSATION WITH THESE)]:\n` +
+          offTopicBackgroundEventsList
+            .slice(0, 2)
+            .map((e) => `- [BACKGROUND ONLY | Occurred: ${formatOccurrenceTemporalLabel(e)}] ${e.summary}`)
+            .join('\n')
+      );
+    }
+  }
+
+  if (unverifiedClaimLines.length > 0) {
+    blocks.push(
+      `[UNVERIFIED / SPECULATIVE CLAIMS (NOT CONFIRMED CANON — NEVER TREAT AS ESTABLISHED PERSONAL HISTORY OR SETTLED FACT)]:\n` +
+        unverifiedClaimLines.slice(0, 4).join('\n')
+    );
   }
 
   if (knowledgeSections.length > 0) {
@@ -3442,11 +3781,13 @@ export function retrieveRelevantMemoryForPrompt(params: {
 
   if (relationshipsIncluded.length > 0) {
     blocks.push(
-      `[ESTABLISHED RELATIONSHIP DEVELOPMENTS]:\n` +
+      `[ESTABLISHED RELATIONSHIP DEVELOPMENTS (CHRONOLOGICAL RECORD)]:\n` +
         relationshipsIncluded
           .map((r) => {
             const whenTag = formatOccurrenceTemporalLabel(r);
-            return `- (${r.participants.join(' & ')} · ${r.type} | Occurred: ${whenTag}): ${r.summary}${
+            const kind = classifyRelationshipStateKind(r.summary, r.stateKind, r.type);
+            const kindTag = kind !== 'general' ? ` · ${kind}` : '';
+            return `- (${r.participants.join(' & ')} · ${r.type}${kindTag} | Occurred: ${whenTag}): ${r.summary}${
               r.impact ? ` [Impact: ${r.impact}]` : ''
             }`;
           })
@@ -3455,15 +3796,17 @@ export function retrieveRelevantMemoryForPrompt(params: {
   }
 
   blocks.push(
-    `[CURRENT CONVERSATION & MANDATORY CONTINUITY CHECKLIST BEFORE WRITING RESPONSE]:\n` +
+    `[CURRENT CONVERSATION & CONTINUITY CHECKLIST BEFORE WRITING RESPONSE]:\n` +
+      `0. ACTIVE CONVERSATION PRIORITY (CRITICAL): Always respond DIRECTLY to the player's latest statement and the immediately preceding dialogue exchange. Story Memory is passive context to keep facts accurate — NEVER hijack or derail the active conversation onto an unrelated older conflict or [BACKGROUND ONLY] subplot.\n` +
       `1. Honor every [ACTIVE] agreement, promise, and obligation involving characters present in this scene.\n` +
       `2. Distinguish [PROPOSED] deals from accepted [ACTIVE] deals — do NOT treat a proposal as accepted unless agreed.\n` +
-      `3. NEVER re-ask or treat as unknown any [SETTLED — DO NOT RE-ASK] fact already revealed.\n` +
-      `4. Enforce STRICT knowledge boundaries: characters marked DOES NOT KNOW must NOT know, hint at, or react to secrets/private deals they were absent from.\n` +
-      `5. NEVER treat previously attended classes or the first day at Hogwarts as happening for the first time, and NEVER advance calendar day/date on chapter/scene changes alone.\n` +
-      `6. STRICT TEMPORAL ACCURACY: Keep EVERY historical event anchored to its original "Occurred:" date/time. NEVER claim a past event happened "today" or "tonight", NEVER turn "happened twice yesterday" into "happened twice tonight", and when only recalling an earlier event set "isRecallOnly": true in "memoryUpdates.events" instead of logging a new event today.\n` +
-      `7. NEVER invent, swap, or fabricate unestablished shared memories, first meetings, or prior locations/events that contradict established encounters or are absent from history.\n` +
-      `8. Report genuinely new or updated agreements, facts, events (including attended classes with category "class_attendance"), knowledge changes, and relationships in "memoryUpdates".`
+      `3. Respect chronologically established relationship states: distinguish internal feelings, active pursuit, established relationships, rejected advances, relationship decisions, and unresolved conflicts. Never treat a [SUPERSEDED] choice as still open.\n` +
+      `4. NEVER re-ask or treat as unknown any [SETTLED — DO NOT RE-ASK] fact already revealed.\n` +
+      `5. Enforce STRICT knowledge boundaries: characters marked DOES NOT KNOW must NOT know, hint at, or react to secrets/private deals they were absent from.\n` +
+      `6. NEVER treat previously attended classes or the first day at Hogwarts as happening for the first time, and NEVER advance calendar day/date on chapter/scene changes alone.\n` +
+      `7. STRICT TEMPORAL ACCURACY: Keep EVERY historical event anchored to its original "Occurred:" date/time. NEVER claim a past event happened "today" or "tonight", NEVER turn "happened twice yesterday" into "happened twice tonight", and when only recalling an earlier event set "isRecallOnly": true in "memoryUpdates.events" instead of logging a new event today.\n` +
+      `8. NEVER invent, swap, or fabricate unestablished shared memories, first meetings, or prior locations/events that contradict established encounters or are absent from history.\n` +
+      `9. Report genuinely new or updated agreements, facts, events (including attended classes with category "class_attendance"), knowledge changes, and relationships (including "stateKind" when applicable) in "memoryUpdates".`
   );
 
   const promptSection = blocks.join('\n\n') + '\n\n';

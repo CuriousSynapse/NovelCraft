@@ -1,15 +1,20 @@
-import { FishAudioModel } from '../config/characterVoices';
-import { CharacterAsset } from '../types/vn';
+import { FishAudioModel, S3_PRO_FISH_AUDIO_MODEL } from '../config/characterVoices';
+import { CharacterAsset, CharacterVoicePerformanceMode } from '../types/vn';
 import { normalizeComparisonKey } from './assetMatcher';
 import {
   analyzeCharacterBeatEmotion,
   extractCharacterAttributableNarration,
+  extractSpeakerOwnDialogueClauses,
   isExpressionContradictoryToBeat,
   normalizeCanonicalEmotionalState,
 } from './expressionSelectionService';
 
-export type TtsEmotionToneKey =
+export type TtsSpeakerEmotion =
   | 'neutral'
+  | 'serious'
+  | 'concerned'
+  | 'sympathetic'
+  | 'afraid'
   | 'happy'
   | 'excited'
   | 'amused'
@@ -31,12 +36,39 @@ export type TtsEmotionToneKey =
   | 'skeptical'
   | 'sarcastic'
   | 'confident'
-  | 'hesitant'
   | 'vulnerable'
   | 'exhausted'
   | 'sincere'
   | 'reassuring'
-  | 'worried'
+  | 'worried';
+
+export type TtsVocalDelivery =
+  | 'natural'
+  | 'calm'
+  | 'controlled'
+  | 'measured'
+  | 'conversational'
+  | 'soft'
+  | 'quiet'
+  | 'gentle'
+  | 'whispering'
+  | 'firm'
+  | 'hesitant'
+  | 'assertive'
+  | 'excited'
+  | 'shouting'
+  | 'polite'
+  | 'cheerful'
+  | 'composed'
+  | 'dry'
+  | 'sharp'
+  | 'tense'
+  | 'subdued'
+  | 'restrained';
+
+export type TtsEmotionToneKey =
+  | TtsSpeakerEmotion
+  | 'hesitant'
   | 'calm'
   | 'restrained'
   | 'whispering'
@@ -54,6 +86,9 @@ export const TTS_TONE_PRESET_OPTIONS: TtsToneOption[] = [
   { value: 'auto', label: 'Auto (Context)', instruction: null },
   { value: 'neutral', label: 'Natural (No Tag)', instruction: null },
   { value: 'off', label: 'Disable Auto Tags', instruction: null },
+  { value: 'serious', label: 'Serious / Deliberate', instruction: 'serious, calm, controlled' },
+  { value: 'concerned', label: 'Concerned', instruction: 'concerned, calm, measured' },
+  { value: 'sympathetic', label: 'Sympathetic', instruction: 'sympathetic, gentle' },
   { value: 'happy', label: 'Happy', instruction: 'happy, warm' },
   { value: 'excited', label: 'Excited', instruction: 'excited, eager, bright' },
   { value: 'amused', label: 'Amused', instruction: 'amused, light smile' },
@@ -72,6 +107,7 @@ export const TTS_TONE_PRESET_OPTIONS: TtsToneOption[] = [
   { value: 'frustrated', label: 'Frustrated', instruction: 'frustrated, tense' },
   { value: 'irritated', label: 'Irritated', instruction: 'irritated, clipped' },
   { value: 'sarcastic', label: 'Sarcastic', instruction: 'sarcastic, dry delivery' },
+  { value: 'afraid', label: 'Afraid', instruction: 'afraid, tense' },
   { value: 'nervous', label: 'Nervous', instruction: 'nervous, hesitant' },
   { value: 'anxious', label: 'Anxious', instruction: 'anxious, uneasy, tense' },
   { value: 'hesitant', label: 'Hesitant', instruction: 'hesitant, tentative, soft' },
@@ -100,8 +136,24 @@ export interface RecentDialogueTurnContext {
 export interface PreviousTtsToneContext {
   speaker?: string;
   toneKey?: string;
+  emotion?: string;
+  delivery?: TtsVocalDelivery | null;
   instructionTag?: string | null;
 }
+
+export type TtsSpeakerIntention =
+  | 'conversational'
+  | 'informing'
+  | 'questioning'
+  | 'reassuring'
+  | 'warning'
+  | 'confiding'
+  | 'apologizing'
+  | 'confronting'
+  | 'teasing'
+  | 'reflecting';
+
+export type TtsDeliveryIntensity = 'low' | 'medium' | 'high';
 
 export interface TtsToneAnalysisInput {
   dialogueText: string;
@@ -112,18 +164,39 @@ export interface TtsToneAnalysisInput {
   isProtagonist?: boolean;
   aiEmotion?: string | null;
   aiExpression?: string | null;
+  /** Independent vocal delivery metadata (e.g. "calm", "controlled", "polite", "cheerful", "composed", "shouting") */
+  aiVocalDelivery?: string | null;
   recentHistory?: RecentDialogueTurnContext[];
   previousTtsTone?: PreviousTtsToneContext | null;
   relationshipHints?: string[];
   model?: FishAudioModel | string;
+  /** Performance mode ('natural' emits clean dialogue with no automatic emotion/delivery tags; 'minimal_direction' emits only high-confidence understated directions) */
+  performanceMode?: CharacterVoicePerformanceMode;
   autoToneEnabled?: boolean;
   inlineVocalCuesEnabled?: boolean;
   manualToneOverride?: TtsManualToneSelection | null;
 }
 
 export interface TtsToneResolution {
+  /** Legacy/UI primary key (matches emotion when an emotion is active, or delivery when pure delivery mode) */
   toneKey: TtsEmotionToneKey | 'custom' | 'disabled';
   secondaryToneKey?: TtsEmotionToneKey | null;
+  /** Dimension A: Speaker's internal emotional state (strictly independent of delivery) */
+  emotion?: TtsSpeakerEmotion | 'custom' | 'disabled';
+  /** Independent conversational intention (strictly separate from emotion and vocal delivery) */
+  intention?: TtsSpeakerIntention;
+  /** Dimension B: How the speaker chooses/happens to speak (strictly independent of emotion) */
+  delivery?: TtsVocalDelivery | null;
+  /** Additional independent delivery modifiers (e.g. ['calm', 'controlled', 'measured']) */
+  deliveryModifiers?: TtsVocalDelivery[];
+  /** Independent vocal intensity ('low' | 'medium' | 'high') */
+  intensity?: TtsDeliveryIntensity;
+  /** Active performance mode applied when producing instructionTag */
+  performanceMode?: CharacterVoicePerformanceMode;
+  /** Dimension C: Extracted vocal events present in the line (e.g. ['pause', 'sigh', 'breath']) */
+  vocalEvents?: string[];
+  /** Human-readable voice direction label combining Emotion & Delivery when both are active */
+  voiceDirectionSummary?: string | null;
   instructionText: string | null;
   instructionTag: string | null;
   source:
@@ -258,6 +331,13 @@ export const SUPPORTED_VOCAL_CUES: InlineVocalCueSpec[] = [
     aliases: ['sobs', 'sob', 'sobbing', 'crying', 'cries', 'choked sob'],
     fishAudioTag: '[sobbing]',
     deliveryTone: 'sad',
+    directlySupportedByFishAudio: true,
+  },
+  {
+    canonicalId: 'breath',
+    kind: 'vocalization',
+    aliases: ['breath', 'breathes', 'deep breath', 'takes a breath', 'inhales', 'inhale', 'steady breath'],
+    fishAudioTag: '[breath]',
     directlySupportedByFishAudio: true,
   },
 
@@ -415,6 +495,8 @@ export interface TtsDeliveryPlan {
   hasDeliveryChanges: boolean;
   inlineCuesEnabled: boolean;
   unsupportedCuesStripped: string[];
+  /** Populated ONLY for Drama 3 characters routed through Sequential Performance Synthesis */
+  performancePlan?: import('./drama3PerformancePlanner').Drama3PerformancePlan;
 }
 
 export interface PreparedFishAudioDialogue {
@@ -672,22 +754,43 @@ const REASSURING_RE =
   /\b(reassur(?:e|es|ed|ing(?:ly)?)|sooth(?:e|es|ed|ing(?:ly)?)|gentle\s+tone|it's\s+going\s+to\s+be\s+(?:okay|alright|fine)|it'll\s+be\s+(?:okay|alright|fine)|don't\s+worry|i'm\s+right\s+here|you're\s+safe|trust\s+me|take\s+a\s+breath|you're\s+going\s+to\s+be\s+(?:okay|alright|fine))\b/i;
 
 const RESTRAINED_RE =
-  /\b(restrained|guarded|tight[- ]lipped|even\s+voice|flatly|quietly\s+controlled|keeps?\s+(?:her|his|their)\s+voice\s+level|masking\s+(?:her|his|their)\s+(?:pain|emotion|hurt|anger|fury)|choking\s+down|barely\s+keeping\s+composed|trying\s+to\s+(?:stay|remain)\s+calm|forc(?:es|ing)\s+(?:her|his|their)\s+voice\s+(?:level|steady|calm)|clench(?:es|ed|ing)\s+(?:her|his|their)\s+jaw|measured\s+voice|controlled\s+tone)\b/i;
+  /\b(restrained|guarded|tight[- ]lipped|even\s+voice|flatly|quietly\s+controlled|keeps?\s+(?:her|his|their)\s+voice\s+level|masking\s+(?:her|his|their)\s+(?:pain|emotion|hurt|anger|fury)|choking\s+down|barely\s+keeping\s+composed|trying\s+to\s+(?:stay|remain)\s+calm|forc(?:es|ing)\s+(?:her|his|their)\s+voice\s+(?:level|steady|calm)|clench(?:es|ed|ing)\s+(?:her|his|their)\s+jaw|measured\s+voice|controlled\s+tone|deliberately\s+low\s+and\s+controlled)\b/i;
 
-const RESTRAINED_ANGER_CONTEXT_RE =
-  /\b(angry|anger|furious|fury|seething|rage|livid|glar(?:es|ed|ing)|jaw\s+(?:clenched|tight)|knuckles\s+white|cold\s+fury|quiet\s+anger|barely\s+contained|bites?\s+back|lied|betray|unacceptable|enough|crossed\s+a\s+line|don't\s+test\s+me|do\s+not\s+push\s+me)\b/i;
+const SPEAKER_ACTION_ANGER_RE =
+  /\b(angry|angrily|furious(?:ly)?|fury|seething|rage|livid|enraged|outraged|glar(?:es|ed|ing)|scowl(?:s|ed|ing)|snarl(?:s|ed|ing)|jaw\s+(?:clenched|tight)|knuckles\s+white|cold\s+fury|quiet\s+anger|barely\s+contained\s+(?:anger|fury|rage)|slams?\s+(?:his|her|their|your)\s+(?:palm|hand|fist)|snaps?\s+(?:angrily|back|sharply)|steps?\s+forward\s+angrily)\b/i;
+
+const SPOKEN_SPEAKER_ANGER_RE =
+  /\b(?:how\s+dare\s+you\b|enough!|get\s+out!|shut\s+up(?:!|\b)|stay\s+(?:back|away)(?:\s+from\s+me)?!|don't\s+touch\s+me!|you\s+ruined\b[^.!?\n]*!|i(?:'m|\s+am)\s+(?:so\s+|really\s+|truly\s+)?(?:angry|furious|livid|enraged|mad\s+at\s+you|sick\s+of\s+this)\b|don't\s+test\s+me\b|do\s+not\s+push\s+me\b|you\s+lied\s+to\s+my\s+face\b|crossed\s+a\s+line\b)/i;
+
+const NEGATED_SPEAKER_ANGER_RE =
+  /\b(?:i(?:'m|\s+am)|we(?:'re|\s+are)|nobody(?:'s|\s+is)|no\s+one(?:'s|\s+is))\s+not\s+(?:angry|mad|furious|upset|yelling|shouting)\b/i;
 
 const IRRITATED_RE =
   /\b(irritat(?:ed|ing)|annoyed|clipped(?:ly)?|curt(?:ly)?|snaps?\s+irritably|rolls?\s+eyes\s+in\s+annoyance|impatient(?:ly)?|tuts?|clicks?\s+(?:her|his|their)\s+tongue|leave\s+me\s+alone|stop\s+(?:it|that)|drop\s+it|forget\s+it)\b/i;
 
+const FRUSTRATED_SPEAKER_RE =
+  /\b(frustrat(?:ed|ion|ingly)|exasperat(?:ed|ion)|for\s+heaven's\s+sake|honestly!|not\s+again!|explained\s+this\s+(?:twice|three\s+times|already|a\s+dozen\s+times)|nobody\s+listened|how\s+many\s+times\s+do\s+i\s+have\s+to)\b/i;
+
 const WORRIED_SPECIFIC_RE =
-  /\b(worried|concerned|troubled|frown(?:s|ed)?\s+with\s+worry|what\s+if\s+something|careful|be\s+careful|dangerous|i'm\s+worried|are\s+you\s+(?:okay|alright|hurt)|you\s+look\s+(?:pale|exhausted|hurt|terrible))\b/i;
+  /\b(worried|troubled|frown(?:s|ed)?\s+with\s+worry|what\s+if\s+something|careful|be\s+careful|dangerous|i'm\s+worried|are\s+you\s+(?:okay|alright|hurt)|you\s+look\s+(?:pale|exhausted|hurt|terrible))\b/i;
+
+const CONCERNED_SPECIFIC_RE =
+  /\b(concerned|concern\s+in\s+(?:his|her|their)\s+(?:voice|eyes|tone)|with\s+(?:quiet\s+)?concern|i'm\s+concerned|i\s+don't\s+want\s+you\s+(?:getting|to\s+get)\s+hurt|you\s+need\s+to\s+be\s+careful\s+about)\b/i;
+
+const SERIOUS_CONFIDENTIAL_RE =
+  /\b(i'll\s+tell\s+you\s+one\s+thing|since\s+we(?:'re|\s+are)\s+being\s+(?:plain|honest|frank)|to\s+be\s+(?:plain|frank|honest\s+with\s+you)|let\s+me\s+be\s+(?:plain|clear|honest)|listen\s+to\s+me\s+carefully|if\s+you\s+go\s+to\s+(?:him|her|them)\s+and\s+tell\s+(?:him|her|them)|between\s+(?:us|you\s+and\s+me)|i'm\s+telling\s+you\s+this\s+because|you\s+need\s+to\s+understand\s+what|for\s+not\s+having\s+shut\s+it\s+down|in\s+dead\s+earnest|gravely|solemnly|seriously|confidentially|deliberate(?:ly)?)\b/i;
+
+const SYMPATHETIC_RE =
+  /\b(sympathetic(?:ally)?|sympathy|compassion(?:ate(?:ly)?)?|i'm\s+sorry\s+you\s+had\s+to|that\s+must\s+have\s+been\s+(?:hard|awful|terrible)|i\s+know\s+how\s+hard\s+that\s+is)\b/i;
+
+const AFRAID_SPEAKER_RE =
+  /\b(terrified|frightened|petrified|i'm\s+(?:so\s+|really\s+)?(?:afraid|scared|terrified)|hiding\s+(?:his|her|their)\s+(?:fear|terror|dread)|mask(?:s|ing)?\s+(?:his|her|their)\s+(?:fear|terror|dread)|fear\s+(?:tightens|grips|clenches)|trembling\s+with\s+fear|dread\s+settles)\b/i;
 
 const RELIEVED_RE =
   /\b(relie(?:f|ved)|exhales?\s+(?:slowly|quietly|softly|in\s+relief)|shoulders?\s+(?:drop|relax|slump\s+in\s+relief)|lets?\s+out\s+a\s+(?:long\s+)?breath|thank\s+(?:goodness|god|merlin|heavens)|i'm\s+(?:so\s+)?glad\s+you\s+didn't|i'm\s+glad\s+(?:you're|you\s+are|that's|it's|we)|thought\s+i\s+(?:lost|was\s+going\s+to)|actually\s+mine\s+and\s+not\s+just\s+luck|felt\s+like\s+it's\s+actually\s+mine|finally\s+(?:worked|over|safe|done|made\s+it)|we\s+made\s+it|you're\s+okay|you're\s+alright)\b/i;
 
 const VULNERABLE_RE =
-  /\b(vulnerab(?:le|ility)|voice\s+(?:breaks?|trembl|shakes?|drops?\s+quietly)|swallows?\s+hard|looks?\s+down\s+(?:at\s+(?:his|her|their)\s+hands|quietly)|i\s+thought\s+you\s+were\s+going\s+to\s+leave|i\s+don't\s+know\s+how\s+to\s+(?:explain|say|do)\s+this|i'm\s+scared|i'm\s+afraid\s+(?:of|to|that)|it\s+actually\s+hurt|please\s+don't\s+(?:leave|go)|for\s+the\s+first\s+time\s+it(?:'s|\s+has)\s+felt|never\s+told\s+anyone|hard\s+for\s+me\s+to\s+say|don't\s+want\s+to\s+lose\s+you)\b/i;
+  /\b(vulnerab(?:le|ility)|voice\s+(?:breaks?|trembl|shakes?|drops?\s+quietly)|swallows?\s+hard|looks?\s+down\s+(?:at\s+(?:his|her|their)\s+hands|quietly)|i\s+thought\s+you\s+were\s+going\s+to\s+leave|i\s+don't\s+know\s+how\s+to\s+(?:explain|say|do)\s+this|it\s+actually\s+hurt|please\s+don't\s+(?:leave|go)|for\s+the\s+first\s+time\s+it(?:'s|\s+has)\s+felt|never\s+told\s+anyone|hard\s+for\s+me\s+to\s+say|don't\s+want\s+to\s+lose\s+you)\b/i;
 
 const SINCERE_APOLOGY_RE =
   /\b(i'm\s+(?:really|so|truly|genuinely)?\s*sorry|i\s+am\s+(?:really|so|truly)?\s*sorry|i\s+apologize|i\s+shouldn't\s+have\s+(?:said|done|snapped|lied|walked)|forgive\s+me|that\s+was\s+my\s+fault|i\s+owe\s+you\s+an\s+apology|i\s+messed\s+up)\b/i;
@@ -696,7 +799,7 @@ const EXHAUSTED_RE =
   /\b(exhaust(?:ed|ing|ion)|rubs?\s+(?:his|her|their)\s+(?:eyes|temples|face)|barely\s+awake|so\s+tired|too\s+tired|drained|worn\s+out|haven't\s+slept|can't\s+keep\s+doing\s+this|heavy\s+sigh|slumps?\s+(?:back|down)\s+wearily|wearily|weary)\b/i;
 
 const EXCITED_RE =
-  /\b(excit(?:ed|edly|ement)|eyes?\s+light(?:s|ing)?\s+up|beams?\s+brightly|bounces?|can't\s+wait|we\s+actually\s+did\s+it|i\s+did\s+it!|no\s+way,\s*we\s+won|this\s+is\s+amazing|i\s+got\s+it!|thrilled|ecstatic|eagerly)\b/i;
+  /\b(excit(?:ed|edly|ement)|eyes?\s+light(?:s|ing)?\s+up|beams?\s+brightly|bounces?|can't\s+wait|we\s+(?:actually\s+)?(?:did\s+it|won)|i\s+did\s+it!|no\s+way,\s*we\s+won|this\s+is\s+amazing|i\s+got\s+it!|thrilled|ecstatic|eagerly)\b/i;
 
 const DISAPPOINTED_RE =
   /\b(disappoint(?:ed|ment|ing)|face\s+falls?|shoulders?\s+sag|deflates?|let\s+down|i\s+thought\s+you\s+(?:would|were\s+going\s+to|cared)|guess\s+i\s+shouldn't\s+have\s+expected|oh\.\.\.\s*okay|never\s+mind\s+then|hoped\s+you'd)\b/i;
@@ -724,6 +827,128 @@ const AMBIGUOUS_ARE_YOU_SERIOUS_RE = /^\s*(?:wait[—–-]?[\s,]*)?are\s+you\s+(
 const AMBIGUOUS_IM_FINE_RE = /^\s*(?:i'm|i\s+am|it's|it\s+is)\s+(?:fine|okay|alright)(?:,?\s*(?:really|honestly|don't\s+worry))?[.!]?\s*$/i;
 const AMBIGUOUS_I_MISSED_YOU_RE = /^\s*i(?:'ve)?\s+missed\s+you(?:,?\s+[a-z]+)?[.!?]?\s*$/i;
 
+// ============================================================================
+// Independent Vocal Delivery Parser & Detector (Dimension B)
+// ============================================================================
+
+const DELIVERY_PARSERS: Array<[RegExp, TtsVocalDelivery]> = [
+  [/\b(whisper(?:s|ed|ing)?|hushed|murmur(?:s|ed|ing)?|sotto\s+voce|under\s+(?:his|her|their)\s+breath)\b/i, 'whispering'],
+  [/\b(shout(?:s|ed|ing)?|yell(?:s|ed|ing)?|roar(?:s|ed|ing)?|bellow(?:s|ed|ing)?|scream(?:s|ed|ing)?|at\s+the\s+top\s+of)\b/i, 'shouting'],
+  [/\b(cheerful(?:ly)?|upbeat|brightly|bright\s+(?:voice|tone)|perky|sunny\s+(?:voice|tone)|forced\s+cheer)\b/i, 'cheerful'],
+  [/\b(polite(?:ly)?|courteous(?:ly)?|civil(?:ly)?|diplomatic(?:ally)?|polished\s+(?:voice|tone))\b/i, 'polite'],
+  [/\b(composed|unflappable|hiding\s+(?:his|her|their)\s+(?:fear|terror|panic)|mask(?:s|ed|ing)?\s+(?:his|her|their)\s+(?:fear|terror|panic|sadness|grief))\b/i, 'composed'],
+  [/\b(controlled|deliberate(?:ly)?|level\s+voice|even\s+voice|evenly|keeping\s+(?:his|her|their)\s+voice\s+(?:level|controlled|steady|even)|trying\s+to\s+(?:stay|remain)\s+calm)\b/i, 'controlled'],
+  [/\b(measured|methodical(?:ly)?|unhurried)\b/i, 'measured'],
+  [/\b(restrained|guarded|tight[- ]lipped|understated)\b/i, 'restrained'],
+  [/\b(quiet(?:ly)?|low\s+(?:voice|tone)|keeping\s+(?:his|her|their)\s+voice\s+low|terrifyingly\s+quiet|deadly\s+quiet|soft[- ]spoken)\b/i, 'quiet'],
+  [/\b(soft(?:ly)?|soft\s+(?:voice|tone))\b/i, 'soft'],
+  [/\b(gentle|gently|gentle\s+(?:voice|tone))\b/i, 'gentle'],
+  [/\b(conversational(?:ly)?|casual(?:ly)?|easygoing)\b/i, 'conversational'],
+  [/\b(calm(?:ly)?|calm\s+(?:voice|tone)|steadily|steady\s+(?:voice|tone)|matter[- ]of[- ]factly|plainly|confidential(?:ly)?)\b/i, 'calm'],
+  [/\b(firm(?:ly)?|firm\s+(?:voice|tone)|resolute(?:ly)?|decisive(?:ly)?)\b/i, 'firm'],
+  [/\b(assertive(?:ly)?|authoritative(?:ly)?|commanding(?:ly)?)\b/i, 'assertive'],
+  [/\b(hesitant(?:ly)?|tentative(?:ly)?|falters?|stammers?)\b/i, 'hesitant'],
+  [/\b(dry(?:ly)?|deadpan|flatly)\b/i, 'dry'],
+  [/\b(sharp(?:ly)?|snaps?\s+(?:sharply|angrily|back)|slams?\s+(?:his|her|their)\s+(?:palm|hand|fist))\b/i, 'sharp'],
+  [/\b(tense(?:ly)?|tight(?:ly)?)\b/i, 'tense'],
+  [/\b(subdued|muted)\b/i, 'subdued'],
+  [/\b(excited(?:ly)?|eager(?:ly)?|enthusiastic(?:ally)?)\b/i, 'excited'],
+  [/\b(natural(?:ly)?)\b/i, 'natural'],
+];
+
+export function parseVocalDeliveryMetadata(rawDelivery?: string | null): TtsVocalDelivery[] {
+  if (!rawDelivery || typeof rawDelivery !== 'string') return [];
+  const norm = rawDelivery.trim();
+  if (!norm) return [];
+  const found: TtsVocalDelivery[] = [];
+  for (const [re, delivery] of DELIVERY_PARSERS) {
+    if (re.test(norm) && !found.includes(delivery)) {
+      found.push(delivery);
+    }
+  }
+  return found;
+}
+
+function detectIndependentVocalDelivery(params: {
+  aiVocalDelivery?: string | null;
+  combinedAction: string;
+  cleanSpoken: string;
+  inlineCues: string;
+  aiEmotion?: string | null;
+}): {
+  primary: TtsVocalDelivery | null;
+  modifiers: TtsVocalDelivery[];
+  isExplicit: boolean;
+  isWhispering: boolean;
+  isShouting: boolean;
+} {
+  const { aiVocalDelivery, combinedAction, cleanSpoken, inlineCues, aiEmotion } = params;
+  const explicitFromAi = parseVocalDeliveryMetadata(aiVocalDelivery);
+  const fromAction = parseVocalDeliveryMetadata(combinedAction);
+  const fromInline = parseVocalDeliveryMetadata(inlineCues);
+
+  // Check ONLY speaker-owned delivery clues (never reported speech about others like "people were shouting")
+  const hasAllCapsShout = /\b[A-Z]{4,}\b/.test(
+    cleanSpoken.replace(/\b(?:I|OK|HP|OWL|NEWT|USA|UK|TV|ID|AI|TTS)\b/g, '')
+  );
+
+  const modifiers: TtsVocalDelivery[] = [];
+  const pushUnique = (d: TtsVocalDelivery) => {
+    if (!modifiers.includes(d)) modifiers.push(d);
+  };
+
+  for (const d of explicitFromAi) pushUnique(d);
+  for (const d of fromInline) pushUnique(d);
+  for (const d of fromAction) pushUnique(d);
+
+  // Also inspect explicit delivery hints nested inside legacy combined aiEmotion strings
+  // (e.g. "restrained anger", "angry but trying to remain calm", "quietly relieved")
+  if (aiEmotion && explicitFromAi.length === 0) {
+    const aiLower = aiEmotion.toLowerCase();
+    if (/\b(whisper|hushed)\b/.test(aiLower)) pushUnique('whispering');
+    if (/\b(shout|yell|scream)\b/.test(aiLower)) pushUnique('shouting');
+    if (/\b(restrain|trying\s+to\s+(?:stay|remain)\s+calm|controlled)\b/.test(aiLower)) {
+      pushUnique('controlled');
+      pushUnique('restrained');
+    }
+    if (/\b(quietly|quiet)\b/.test(aiLower)) pushUnique('quiet');
+    if (/\b(calm|composed)\b/.test(aiLower)) pushUnique('calm');
+    if (/\b(polite)\b/.test(aiLower)) pushUnique('polite');
+    if (/\b(cheerful|upbeat)\b/.test(aiLower)) pushUnique('cheerful');
+    if (/\b(conversational)\b/.test(aiLower)) pushUnique('conversational');
+  }
+
+  if (hasAllCapsShout) {
+    pushUnique('shouting');
+  }
+
+  const isWhispering =
+    modifiers.includes('whispering') || WHISPER_RE.test(combinedAction) || WHISPER_RE.test(inlineCues);
+  const isShouting =
+    modifiers.includes('shouting') ||
+    SHOUT_RE.test(combinedAction) ||
+    SHOUT_RE.test(inlineCues) ||
+    hasAllCapsShout;
+
+  if (isWhispering && !modifiers.includes('whispering')) modifiers.unshift('whispering');
+  if (isShouting && !modifiers.includes('shouting')) modifiers.unshift('shouting');
+
+  const isExplicit =
+    explicitFromAi.length > 0 ||
+    fromInline.length > 0 ||
+    fromAction.length > 0 ||
+    isWhispering ||
+    isShouting;
+
+  return {
+    primary: modifiers[0] || null,
+    modifiers,
+    isExplicit,
+    isWhispering,
+    isShouting,
+  };
+}
+
 function isSameSpeaker(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return false;
   const na = normalizeComparisonKey(a);
@@ -736,8 +961,9 @@ function isSameSpeaker(a?: string | null, b?: string | null): boolean {
 }
 
 /**
- * Parses rich or mixed AI-generated emotion labels (e.g. "relieved", "relieved, slightly embarrassed",
- * "angry but trying to remain calm", "quietly vulnerable") into primary & optional secondary tones.
+ * Parses rich or mixed AI-generated emotion labels (e.g. "serious", "concerned", "relieved",
+ * "relieved, slightly embarrassed", "angry but trying to remain calm", "quietly vulnerable")
+ * into primary & optional secondary tones.
  */
 export function parseRichEmotionMetadata(
   rawMeta?: string | null
@@ -751,37 +977,41 @@ export function parseRichEmotionMetadata(
   }
 
   const orderedDetectors: Array<[RegExp, TtsEmotionToneKey]> = [
-    [/\b(sarcas|ironic|deadpan|mocking|dry\s+humou?r)\b/, 'sarcastic'],
-    [/\b(whisper|hushed|murmur)\b/, 'whispering'],
-    [/\b(shout|yell|scream|roar)\b/, 'shouting'],
-    [/\b(relie(?:f|ved))\b/, 'relieved'],
-    [/\b(vulnerab|fragile|voice\s+trembl|choked\s+up|emotional)\b/, 'vulnerable'],
-    [/\b(exhaust|weary|drained|tired)\b/, 'exhausted'],
-    [/\b(disappoint|let\s+down|deflated)\b/, 'disappointed'],
-    [/\b(restrain|guard|controlled|trying\s+to\s+(?:stay|remain)\s+calm|suppress)\b/, 'restrained'],
-    [/\b(angry|anger|furious|fury|livid|rage|mad)\b/, 'angry'],
-    [/\b(frustrat|exasperat)\b/, 'frustrated'],
-    [/\b(irritat|annoy|impatient|curt|clipped)\b/, 'irritated'],
-    [/\b(anxious|anxiety|panick|on\s+edge)\b/, 'anxious'],
-    [/\b(nervous|jittery|fidget)\b/, 'nervous'],
-    [/\b(hesitan|tentative|uncertain|unsure)\b/, 'hesitant'],
-    [/\b(shy|bashful|timid)\b/, 'shy'],
-    [/\b(embarrass|fluster|blush)\b/, 'embarrassed'],
-    [/\b(tender|fond|loving)\b/, 'tender'],
-    [/\b(affection|adoring|devoted)\b/, 'affectionate'],
-    [/\b(reassur|sooth|comfort)\b/, 'reassuring'],
-    [/\b(sincere|earnest|heartfelt|apologet|remorse|grateful)\b/, 'sincere'],
-    [/\b(excit|thrill|ecstatic|eager|elated)\b/, 'excited'],
-    [/\b(playful|teas|mischiev)\b/, 'playful'],
-    [/\b(amused|smirk|grin|laugh|chuckl|wry)\b/, 'amused'],
-    [/\b(happy|glad|cheerful|delighted|pleased|warm|smiling)\b/, 'happy'],
-    [/\b(sad|grief|sorrow|hurt|heartbroken|melanchol|tear)\b/, 'sad'],
-    [/\b(worr|concern|troubled)\b/, 'worried'],
-    [/\b(surpris|shock|startl|stunned|astonish)\b/, 'surprised'],
-    [/\b(skeptic|doubt|dubious|disbelie|suspicious)\b/, 'skeptical'],
-    [/\b(curious|intrigued|inquisitive)\b/, 'curious'],
-    [/\b(confiden|assured|proud)\b/, 'confident'],
-    [/\b(calm|composed|serene|gentle|steady)\b/, 'calm'],
+    [/\b(sarcas\w*|ironic\w*|deadpan|mocking\w*|dry\s+humou?r)\b/, 'sarcastic'],
+    [/\b(whisper\w*|hushed|murmur\w*)\b/, 'whispering'],
+    [/\b(shout\w*|yell\w*|scream\w*|roar\w*)\b/, 'shouting'],
+    [/\b(relie(?:f|ved|ving))\b/, 'relieved'],
+    [/\b(vulnerab\w*|fragile|voice\s+trembl\w*|choked\s+up|emotional\w*)\b/, 'vulnerable'],
+    [/\b(exhaust\w*|weary|wearily|drained|tired\w*)\b/, 'exhausted'],
+    [/\b(disappoint\w*|let\s+down|deflated)\b/, 'disappointed'],
+    [/\b(restrain\w*|guard\w*|controlled|trying\s+to\s+(?:stay|remain)\s+calm|suppress\w*)\b/, 'restrained'],
+    [/\b(angry|angrily|anger|furious\w*|fury|livid|rage|raging|mad)\b/, 'angry'],
+    [/\b(frustrat\w*|exasperat\w*)\b/, 'frustrated'],
+    [/\b(irritat\w*|annoy\w*|impatient\w*|curt\w*|clipped)\b/, 'irritated'],
+    [/\b(afraid|scared|terrif\w*|frighten\w*|fearful\w*|dread\w*)\b/, 'afraid'],
+    [/\b(anxious\w*|anxiety|panick\w*|on\s+edge)\b/, 'anxious'],
+    [/\b(nervous\w*|jittery|fidget\w*)\b/, 'nervous'],
+    [/\b(hesitan\w*|tentative\w*|uncertain\w*|unsure)\b/, 'hesitant'],
+    [/\b(shy|shyly|bashful\w*|timid\w*)\b/, 'shy'],
+    [/\b(embarrass\w*|fluster\w*|blush\w*)\b/, 'embarrassed'],
+    [/\b(sympath\w*|compassion\w*)\b/, 'sympathetic'],
+    [/\b(tender\w*|fond\w*|loving\w*)\b/, 'tender'],
+    [/\b(affection\w*|adoring\w*|devoted\w*)\b/, 'affectionate'],
+    [/\b(reassur\w*|sooth\w*|comfort\w*)\b/, 'reassuring'],
+    [/\b(sincere\w*|earnest\w*|heartfelt|apologet\w*|remorse\w*|grateful\w*)\b/, 'sincere'],
+    [/\b(excit\w*|thrill\w*|ecstatic\w*|eager\w*|elated\w*)\b/, 'excited'],
+    [/\b(playful\w*|teas\w*|mischiev\w*)\b/, 'playful'],
+    [/\b(amused\w*|smirk\w*|grin\w*|laugh\w*|chuckl\w*|wry|wryly)\b/, 'amused'],
+    [/\b(happy|happily|glad|cheerful\w*|delighted\w*|pleased|warm|warmly|smiling)\b/, 'happy'],
+    [/\b(sad|sadly|sadness|grief|sorrow\w*|hurt|heartbroken|melanchol\w*|tearful\w*|teary)\b/, 'sad'],
+    [/\b(concern\w*)\b/, 'concerned'],
+    [/\b(worr\w*|troubled)\b/, 'worried'],
+    [/\b(serious\w*|solemn\w*|grave|gravely|deliberate\w*|confidential\w*)\b/, 'serious'],
+    [/\b(surpris\w*|shock\w*|startl\w*|stunned|astonish\w*)\b/, 'surprised'],
+    [/\b(skeptic\w*|doubt\w*|dubious\w*|disbelie\w*|suspicious\w*)\b/, 'skeptical'],
+    [/\b(curious\w*|intrigued\w*|inquisitive\w*)\b/, 'curious'],
+    [/\b(confiden\w*|assured\w*|proud\w*)\b/, 'confident'],
+    [/\b(calm\w*|composed\w*|serene\w*|gentle|gently|steady|steadily)\b/, 'calm'],
   ];
 
   const found: TtsEmotionToneKey[] = [];
@@ -804,6 +1034,7 @@ export function parseRichEmotionMetadata(
     else if (canonical === 'surprised') found.push('surprised');
     else if (canonical === 'curious') found.push('curious');
     else if (canonical === 'confident') found.push('confident');
+    else if (canonical === 'serious') found.push('serious');
   }
 
   // If "angry" and "restrained" both appear (e.g. "angry but trying to remain calm"),
@@ -818,14 +1049,67 @@ export function parseRichEmotionMetadata(
   };
 }
 
+const DELIVERY_ONLY_TONE_KEYS = new Set<TtsEmotionToneKey>([
+  'calm',
+  'restrained',
+  'whispering',
+  'shouting',
+  'hesitant',
+]);
+
+function mapToneKeyToSpeakerEmotion(
+  toneKey: TtsEmotionToneKey,
+  secondaryToneKey?: TtsEmotionToneKey | null
+): TtsSpeakerEmotion {
+  if (!DELIVERY_ONLY_TONE_KEYS.has(toneKey)) {
+    return toneKey as TtsSpeakerEmotion;
+  }
+  if (secondaryToneKey && !DELIVERY_ONLY_TONE_KEYS.has(secondaryToneKey)) {
+    return secondaryToneKey as TtsSpeakerEmotion;
+  }
+  if (toneKey === 'hesitant') return 'nervous';
+  return 'neutral';
+}
+
+function formatVoiceDirectionSummary(
+  emotion: TtsSpeakerEmotion | 'custom' | 'disabled',
+  delivery: TtsVocalDelivery | null,
+  toneKey: TtsEmotionToneKey | 'custom' | 'disabled'
+): string | null {
+  if (toneKey === 'disabled') return null;
+  if (toneKey === 'custom') return 'custom';
+  if (emotion === 'neutral') {
+    if (delivery && delivery !== 'natural') {
+      return delivery;
+    }
+    return null;
+  }
+  if (delivery && delivery !== 'natural' && delivery !== (emotion as string)) {
+    return `${emotion} (${delivery})`;
+  }
+  return emotion;
+}
+
 function getToneInstructionForKey(
   toneKey: TtsEmotionToneKey,
   tendencies: CharacterPersonalityTendencies,
-  modifiers: { whispering: boolean; shouting: boolean; extraModifierText?: string | null },
+  modifiers: {
+    whispering: boolean;
+    shouting: boolean;
+    extraModifierText?: string | null;
+    explicitDelivery?: TtsVocalDelivery | null;
+    deliveryModifiers?: TtsVocalDelivery[];
+    hasHeatedAngerCue?: boolean;
+  },
   rawCombined: string,
   secondaryToneKey?: TtsEmotionToneKey | null
 ): string | null {
-  if (toneKey === 'neutral' && !modifiers.extraModifierText) return null;
+  const delivery = modifiers.explicitDelivery || null;
+  const deliveryMods = modifiers.deliveryModifiers || [];
+
+  if (toneKey === 'neutral' && !modifiers.extraModifierText && (!delivery || delivery === 'natural')) {
+    return null;
+  }
 
   if (toneKey === 'whispering') {
     if (secondaryToneKey && secondaryToneKey !== 'neutral' && secondaryToneKey !== 'whispering') {
@@ -840,15 +1124,96 @@ function getToneInstructionForKey(
     return 'shouting, intense';
   }
 
-  let base = PRESET_TO_INSTRUCTION.get(toneKey) || toneKey;
+  // Strictly independent Emotion + Delivery compositions (Emotion NEVER forces delivery!)
+  const emotion = mapToneKeyToSpeakerEmotion(toneKey, secondaryToneKey);
 
-  // Special mixed-emotion phrasing (subtle & human, never melodramatic)
   if (
     (toneKey === 'restrained' && secondaryToneKey === 'angry') ||
     (toneKey === 'angry' && secondaryToneKey === 'restrained')
   ) {
-    base = 'restrained anger, low, tense';
-  } else if (toneKey === 'relieved' && secondaryToneKey === 'embarrassed') {
+    let base = 'restrained anger, low, tense';
+    if (delivery === 'calm') {
+      base = 'angry, calm, restrained';
+    } else if (delivery === 'quiet') {
+      base = 'angry, quiet, restrained';
+    } else if (delivery === 'polite') {
+      base = 'angry, polite, restrained';
+    }
+    if (modifiers.whispering) return 'whispering, restrained anger';
+    return base;
+  }
+
+  if (emotion === 'angry' && delivery && ['calm', 'quiet', 'controlled', 'measured', 'polite', 'soft', 'composed', 'restrained'].includes(delivery)) {
+    const extra = delivery === 'calm' || delivery === 'quiet' || delivery === 'polite' ? 'restrained' : 'low';
+    const composed = `angry, ${delivery}, ${extra}`;
+    return modifiers.whispering ? `whispering, ${composed}` : composed;
+  }
+
+  if (emotion === 'sad' && delivery === 'cheerful') {
+    return 'sad, cheerful, upbeat';
+  }
+
+  if (emotion === 'afraid' && (delivery === 'composed' || delivery === 'calm' || delivery === 'controlled')) {
+    return `afraid, ${delivery}, steady`;
+  }
+
+  if (emotion === 'happy' && (delivery === 'quiet' || delivery === 'soft' || delivery === 'gentle')) {
+    return `happy, ${delivery}, gentle`;
+  }
+
+  if (emotion === 'serious') {
+    if (delivery === 'conversational') {
+      return 'serious, conversational, measured';
+    }
+    if (delivery === 'calm' || delivery === 'controlled' || delivery === 'measured') {
+      const parts: string[] = ['serious'];
+      for (const m of deliveryMods) {
+        if (['calm', 'controlled', 'measured', 'quiet', 'firm', 'conversational'].includes(m) && !parts.includes(m)) {
+          parts.push(m);
+        }
+        if (parts.length >= 3) break;
+      }
+      if (parts.length === 1) parts.push(delivery);
+      if (parts.length === 2 && delivery === 'calm') parts.push('controlled');
+      const composed = parts.join(', ');
+      if (modifiers.whispering) return `whispering, ${composed}`;
+      return composed;
+    }
+    if (delivery === 'firm' || delivery === 'assertive') {
+      return `serious, ${delivery}`;
+    }
+    if (delivery === 'soft' || delivery === 'quiet' || delivery === 'gentle') {
+      return `serious, ${delivery}`;
+    }
+    const baseSerious = 'serious, calm, controlled';
+    return modifiers.whispering ? 'whispering, serious' : baseSerious;
+  }
+
+  if (emotion === 'concerned') {
+    if (delivery === 'conversational') return 'concerned, conversational';
+    if (delivery === 'calm' || delivery === 'controlled' || delivery === 'measured') {
+      const second = delivery === 'measured' ? 'calm, measured' : `${delivery}, measured`;
+      return modifiers.whispering ? `whispering, concerned` : `concerned, ${second}`;
+    }
+    if (delivery === 'soft' || delivery === 'gentle' || delivery === 'quiet') {
+      return `concerned, ${delivery}`;
+    }
+    return modifiers.whispering ? 'whispering, concerned' : 'concerned, calm, measured';
+  }
+
+  if (emotion === 'frustrated' && delivery && ['polite', 'calm', 'controlled', 'measured', 'quiet', 'restrained', 'conversational'].includes(delivery)) {
+    const tail = delivery === 'polite' || delivery === 'calm' ? ', restrained' : '';
+    return `frustrated, ${delivery}${tail}`;
+  }
+
+  if (emotion === 'excited' && modifiers.shouting) {
+    return 'excited, shouting';
+  }
+
+  let base = PRESET_TO_INSTRUCTION.get(toneKey) || toneKey;
+
+  // Special mixed-emotion phrasing (subtle & human, never melodramatic)
+  if (toneKey === 'relieved' && secondaryToneKey === 'embarrassed') {
     base = 'quietly relieved, slightly embarrassed';
   } else if (toneKey === 'relieved' && secondaryToneKey === 'vulnerable') {
     base = 'quietly relieved, slightly emotional, sincere';
@@ -862,10 +1227,12 @@ function getToneInstructionForKey(
     base = 'soft, tender, worried';
   } else if (toneKey === 'angry' && modifiers.shouting) {
     base = 'angry, shouting';
+  } else if (toneKey === 'angry' && modifiers.hasHeatedAngerCue === false && !delivery) {
+    base = 'angry, controlled';
   } else if (toneKey === 'surprised' && modifiers.shouting) {
     base = 'shocked, shouting';
   } else {
-    // Character-identity-consistent delivery tailoring (Requirement 6)
+    // Character-identity-consistent delivery tailoring
     if (toneKey === 'amused' && tendencies.dryRestrained) {
       base = 'dryly amused, restrained';
     } else if (toneKey === 'affectionate' && tendencies.emotionallyReserved) {
@@ -888,6 +1255,15 @@ function getToneInstructionForKey(
       base = 'gentle, dreamy';
     } else if (toneKey === 'affectionate' && tendencies.dreamyGentle) {
       base = 'soft, dreamy warmth';
+    } else if (
+      delivery &&
+      delivery !== 'natural' &&
+      delivery !== 'whispering' &&
+      delivery !== 'shouting' &&
+      !base.toLowerCase().includes(delivery)
+    ) {
+      // Combine detected emotion cleanly with explicit independent delivery
+      base = `${emotion !== 'neutral' ? emotion : base.split(',')[0].trim()}, ${delivery}`;
     } else if (secondaryToneKey && secondaryToneKey !== toneKey && secondaryToneKey !== 'neutral') {
       const secLead = (PRESET_TO_INSTRUCTION.get(secondaryToneKey) || secondaryToneKey)
         .split(',')[0]
@@ -922,10 +1298,64 @@ function getToneInstructionForKey(
   return base;
 }
 
+const MENTIONED_THIRD_PARTY_EMOTION_RE =
+  /\b(?:he|she|they|him|her|them|someone|everybody|everyone|people|draco|harry|hermione|ron|pansy|blaise|lucius|snape|father|mother)\s+(?:is|was|looks?|looked|seems?|seemed|sounds?|sounded|gets?|got|will\s+be|would\s+be|'ll\s+be|'s|'re)\s+(?:so\s+|very\s+|really\s+|too\s+|quite\s+|a\s+bit\s+)?(serious|angry|furious|mad|sad|upset|afraid|scared|nervous|anxious|worried|confident|happy|excited|frustrated|irritated|disappointed)\b|\bdon'?t\s+(?:be|get|sound|look)\s+(?:so\s+)?(serious|angry|mad|sad|upset|afraid|scared|nervous|worried)\b/i;
+
+function inferIndependentIntentionAndIntensity(
+  cleanSpoken: string,
+  emotion: TtsSpeakerEmotion,
+  delivery: TtsVocalDelivery | null
+): { intention: TtsSpeakerIntention; intensity: TtsDeliveryIntensity } {
+  let intention: TtsSpeakerIntention = 'conversational';
+  if (/\b(?:i'?m\s+sorry|forgive\s+me|my\s+fault|i\s+apologize)\b/i.test(cleanSpoken)) {
+    intention = 'apologizing';
+  } else if (/\b(?:be\s+careful|watch\s+out|don'?t\s+let|if\s+he\s+finds\s+out|warning)\b/i.test(cleanSpoken)) {
+    intention = 'warning';
+  } else if (/\b(?:it'?s\s+okay|you'?re\s+safe|don'?t\s+worry|i'?ve\s+got\s+you|everything\s+will\s+be)\b/i.test(cleanSpoken)) {
+    intention = 'reassuring';
+  } else if (delivery === 'whispering' || /\b(?:between\s+us|don'?t\s+tell|secret|listen\s+closely)\b/i.test(cleanSpoken)) {
+    intention = 'confiding';
+  } else if (emotion === 'playful' || emotion === 'sarcastic') {
+    intention = 'teasing';
+  } else if (/\?\s*$/.test(cleanSpoken.trim())) {
+    intention = 'questioning';
+  } else if (emotion === 'angry' || delivery === 'shouting' || delivery === 'sharp') {
+    intention = 'confronting';
+  } else if (emotion === 'sad' || emotion === 'vulnerable' || emotion === 'exhausted') {
+    intention = 'reflecting';
+  } else if (cleanSpoken.length > 45) {
+    intention = 'informing';
+  }
+
+  let intensity: TtsDeliveryIntensity = 'low';
+  if (delivery === 'shouting' || (emotion === 'angry' && /!/.test(cleanSpoken))) {
+    intensity = 'high';
+  } else if (
+    emotion !== 'neutral' &&
+    delivery !== 'quiet' &&
+    delivery !== 'soft' &&
+    delivery !== 'calm' &&
+    delivery !== 'conversational' &&
+    delivery !== 'natural' &&
+    delivery !== null
+  ) {
+    intensity = 'medium';
+  }
+
+  return { intention, intensity };
+}
+
 /**
- * Context-aware emotional tone resolver for a dialogue line or clause.
- * Analyzes dialogue meaning, preceding conversation, scene actions, character personality,
- * and existing AI emotion metadata without making extra LLM API calls.
+ * Context-aware emotional tone & independent vocal delivery resolver for a dialogue line or clause.
+ * Strictly separates four independent dimensions:
+ *   A. Emotion (what the speaker feels)
+ *   B. Intention (what the speaker is trying to do conversationally)
+ *   C. Vocal delivery (how the speaker speaks) & Intensity
+ *   D. Vocal events ([pause], [sigh], [laugh], [gasp], [breath], etc.)
+ *
+ * In Natural Performance Mode (`performanceMode: 'natural'`), analysis metadata is preserved
+ * for diagnostics, while `instructionTag` is kept `null` so clean spoken dialogue is sent to S3 Pro
+ * without forced or theatrical tags.
  */
 export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsToneResolution {
   const {
@@ -937,16 +1367,26 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     isProtagonist = false,
     aiEmotion,
     aiExpression,
+    aiVocalDelivery,
     recentHistory = [],
     previousTtsTone,
     relationshipHints = [],
     model,
+    performanceMode,
     autoToneEnabled = true,
     manualToneOverride,
   } = input;
 
+  const isNaturalPerformanceMode = performanceMode === 'natural';
+  const isS3ProMinimalDirection =
+    model === S3_PRO_FISH_AUDIO_MODEL && performanceMode === 'minimal_direction';
+
   const cleanSpoken = stripStageDirectionsForTts(dialogueText);
   const inlineCues = extractInlineStageCues(dialogueText);
+  const parsedCueTokens = parseInlineVocalCues(dialogueText || '');
+  const extractedVocalEvents = parsedCueTokens
+    .filter((t): t is Extract<ParsedVocalCueToken, { type: 'cue' }> => t.type === 'cue' && Boolean(t.spec))
+    .map((t) => t.spec!.canonicalId);
 
   // 1. Respect manual tone override or disabled automatic mode first
   const manualNorm = manualToneOverride?.trim();
@@ -955,6 +1395,11 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     if (lower === 'neutral' || lower === 'natural') {
       return {
         toneKey: 'neutral',
+        emotion: 'neutral',
+        delivery: 'natural',
+        deliveryModifiers: [],
+        vocalEvents: extractedVocalEvents,
+        voiceDirectionSummary: null,
         instructionText: null,
         instructionTag: null,
         source: 'manual_override',
@@ -965,6 +1410,11 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     if (lower === 'off' || lower === 'disabled') {
       return {
         toneKey: 'disabled',
+        emotion: 'disabled',
+        delivery: null,
+        deliveryModifiers: [],
+        vocalEvents: extractedVocalEvents,
+        voiceDirectionSummary: null,
         instructionText: null,
         instructionTag: null,
         source: 'disabled',
@@ -976,8 +1426,20 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     const presetInstr = PRESET_TO_INSTRUCTION.get(lower);
     const customInstr = presetInstr || manualNorm;
     const tag = formatFishAudioInstructionTag(customInstr, model);
+    const resolvedKey = presetInstr ? (lower as TtsEmotionToneKey) : 'custom';
+    const resolvedEmotion: TtsSpeakerEmotion | 'custom' =
+      resolvedKey === 'custom' ? 'custom' : mapToneKeyToSpeakerEmotion(resolvedKey);
+    const resolvedDelivery: TtsVocalDelivery | null =
+      resolvedKey !== 'custom' && DELIVERY_ONLY_TONE_KEYS.has(resolvedKey)
+        ? (resolvedKey as TtsVocalDelivery)
+        : null;
     return {
-      toneKey: presetInstr ? (lower as TtsEmotionToneKey) : 'custom',
+      toneKey: resolvedKey,
+      emotion: resolvedEmotion,
+      delivery: resolvedDelivery,
+      deliveryModifiers: resolvedDelivery ? [resolvedDelivery] : [],
+      vocalEvents: extractedVocalEvents,
+      voiceDirectionSummary: formatVoiceDirectionSummary(resolvedEmotion, resolvedDelivery, resolvedKey),
       instructionText: customInstr,
       instructionTag: tag,
       source: 'manual_override',
@@ -989,6 +1451,11 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
   if (autoToneEnabled === false) {
     return {
       toneKey: 'disabled',
+      emotion: 'disabled',
+      delivery: null,
+      deliveryModifiers: [],
+      vocalEvents: extractedVocalEvents,
+      voiceDirectionSummary: null,
       instructionText: null,
       instructionTag: null,
       source: 'disabled',
@@ -1000,6 +1467,11 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
   if (!cleanSpoken) {
     return {
       toneKey: 'neutral',
+      emotion: 'neutral',
+      delivery: 'natural',
+      deliveryModifiers: [],
+      vocalEvents: extractedVocalEvents,
+      voiceDirectionSummary: null,
       instructionText: null,
       instructionTag: null,
       source: 'neutral_natural',
@@ -1023,15 +1495,28 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
   const combinedAction = [inlineCues, narrationDeliverySnippet].filter(Boolean).join(' ').trim();
   const combinedAll = [cleanSpoken, combinedAction].filter(Boolean).join(' ').trim();
 
+  // Extract ONLY speaker-owned clauses from dialogue so discussing someone else's anger
+  // ("he'll be angry", "she was furious", "there was a violent fight") never corrupts speaker emotion!
+  const { speakerOwnText, hasThirdPartyOrDiscussedEmotion } =
+    extractSpeakerOwnDialogueClauses(cleanSpoken);
+  const speakerAttributedAll = [speakerOwnText, combinedAction].filter(Boolean).join(' ').trim();
+
   const tendencies = getCharacterPersonalityTendencies(character, speaker, relationshipHints);
 
-  // 3. Check vocal delivery modifiers
-  const isWhispering = WHISPER_RE.test(combinedAll);
-  const isShouting =
-    SHOUT_RE.test(combinedAll) ||
-    /\b[A-Z]{4,}\b/.test(cleanSpoken.replace(/\b(?:I|OK|HP|OWL|NEWT)\b/g, ''));
+  // 3. Dimension B: Detect Vocal Delivery INDEPENDENTLY of Emotion
+  const deliveryAnalysis = detectIndependentVocalDelivery({
+    aiVocalDelivery,
+    combinedAction,
+    cleanSpoken,
+    inlineCues,
+    aiEmotion,
+  });
+  const isWhispering = deliveryAnalysis.isWhispering;
+  const isShouting = deliveryAnalysis.isShouting;
+  let chosenDelivery: TtsVocalDelivery | null = deliveryAnalysis.primary;
+  let deliveryModifiers: TtsVocalDelivery[] = [...deliveryAnalysis.modifiers];
 
-  // 4. Reuse existing NovelCraft emotional beat analyzer (protects calm lines & logistical questions)
+  // 4. Reuse NovelCraft emotional beat analyzer (speaker-attributed; protects calm lines & questions)
   const beatAnalysis = analyzeCharacterBeatEmotion({
     dialogueText: cleanSpoken,
     characterActionText: combinedAction,
@@ -1045,10 +1530,10 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
   const fullContextText = [recentText, narrationText || '', combinedAction].filter(Boolean).join(' ');
 
   const hasSincereCue =
-    SINCERE_PRAISE_CUE_RE.test(combinedAction) || SINCERE_PRAISE_CUE_RE.test(cleanSpoken);
+    SINCERE_PRAISE_CUE_RE.test(combinedAction) || SINCERE_PRAISE_CUE_RE.test(speakerOwnText);
   const hasExplicitSarcasmCue =
     EXPLICIT_SARCASTIC_RE.test(combinedAction) ||
-    EXPLICIT_SARCASTIC_RE.test(cleanSpoken) ||
+    EXPLICIT_SARCASTIC_RE.test(speakerOwnText) ||
     /\b(sarcas|ironic|deadpan|dryly|mocking)\b/i.test(aiEmotion || '') ||
     /\b(sarcas|ironic|deadpan|dryly|mocking)\b/i.test(aiExpression || '');
 
@@ -1059,6 +1544,18 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     NEGATIVE_FAILURE_HISTORY_RE.test(recentText) ||
     /\b(smirk|scoff|glare|coldly|rival|snap|argue)\b/i.test(recentText);
 
+  const hasSpeakerActionAnger = SPEAKER_ACTION_ANGER_RE.test(combinedAction);
+  const hasSpeakerOwnSpokenAnger =
+    !NEGATED_SPEAKER_ANGER_RE.test(cleanSpoken) && SPOKEN_SPEAKER_ANGER_RE.test(speakerOwnText);
+  const hasGenuineSpeakerAngerCue =
+    beatAnalysis.hasAngerCue || hasSpeakerActionAnger || hasSpeakerOwnSpokenAnger;
+  const hasHeatedAngerCue =
+    hasSpeakerOwnSpokenAnger ||
+    /\b(angrily|furious(?:ly)?|snarl|slams?\s+(?:his|her|their)\s+(?:palm|hand|fist)|snaps?\s+(?:angrily|sharply|back)|steps?\s+forward\s+angrily|glares?\s+furiously)\b/i.test(
+      combinedAction
+    ) ||
+    (/!/.test(cleanSpoken) && hasGenuineSpeakerAngerCue);
+
   let chosenTone: TtsEmotionToneKey | null = null;
   let secondaryTone: TtsEmotionToneKey | null = null;
   let reason = '';
@@ -1067,6 +1564,10 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
   // Priority A: Explicit sarcasm vs. sincere praise disambiguation
   if (hasExplicitSarcasmCue && !hasSincereCue) {
     chosenTone = 'sarcastic';
+    if (!chosenDelivery) {
+      chosenDelivery = 'dry';
+      deliveryModifiers = ['dry'];
+    }
     reason = 'Detected explicit sarcastic/dry delivery cue.';
   } else if (
     isPraiseLine &&
@@ -1077,6 +1578,10 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
       /\bsmirk\b/i.test(combinedAction))
   ) {
     chosenTone = 'sarcastic';
+    if (!chosenDelivery) {
+      chosenDelivery = 'dry';
+      deliveryModifiers = ['dry'];
+    }
     reason = 'Detected ironic praise from conversational context and speaker demeanor.';
   } else if (isPraiseLine && (hasSincereCue || (!looksLikeIronicPraise && !tendencies.sarcasticWit))) {
     if (
@@ -1157,27 +1662,60 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     }
   }
 
-  // Priority B: Rich contextual emotional cues (restrained anger, relief, vulnerability, sincere apology, etc.)
-  if (!chosenTone) {
-    const hasRestrainedMarker = RESTRAINED_RE.test(combinedAction) || RESTRAINED_RE.test(aiEmotion || '');
-    const hasAngerContext =
-      beatAnalysis.hasAngerCue ||
-      RESTRAINED_ANGER_CONTEXT_RE.test(combinedAll) ||
-      RESTRAINED_ANGER_CONTEXT_RE.test(aiEmotion || '') ||
-      /\b(angry|furious|livid|rage|betray|lied)\b/i.test(recentText);
+  // Priority A3: Respect explicit independent Emotion + Vocal Delivery pair provided by AI metadata
+  // (e.g. angry + calm, sad + cheerful, afraid + composed, happy + quiet, serious + conversational, frustrated + polite)
+  if (!chosenTone && aiEmotion && aiVocalDelivery && deliveryAnalysis.primary) {
+    const parsedAi = parseRichEmotionMetadata(aiEmotion);
+    const aiIsFalseThirdPartyAnger =
+      parsedAi.primary === 'angry' &&
+      hasThirdPartyOrDiscussedEmotion &&
+      !hasGenuineSpeakerAngerCue &&
+      !/\b(quiet|calm|restrained|controlled)\b/i.test(aiVocalDelivery);
 
-    if (hasRestrainedMarker && hasAngerContext && !isShouting) {
+    if (parsedAi.primary && !aiIsFalseThirdPartyAnger) {
+      chosenTone = parsedAi.primary;
+      secondaryTone = parsedAi.secondary;
+      source = 'auto_metadata';
+      reason = `Applied independent emotion ("${aiEmotion}") with vocal delivery ("${aiVocalDelivery}").`;
+    }
+  }
+
+  // Priority B: Rich contextual emotional cues (strictly speaker-attributed!)
+  if (!chosenTone) {
+    const hasRestrainedMarker =
+      RESTRAINED_RE.test(combinedAction) ||
+      RESTRAINED_RE.test(aiEmotion || '') ||
+      deliveryModifiers.includes('restrained') ||
+      deliveryModifiers.includes('controlled');
+
+    // Speaker anger context MUST come from speaker-attributed action/metadata/own angry speech,
+    // NEVER from a third-party description like "he'll be angry"!
+    const hasSpeakerRestrainedAngerContext =
+      hasGenuineSpeakerAngerCue ||
+      (!hasThirdPartyOrDiscussedEmotion &&
+        /\b(angry|anger|furious|fury|livid|rage|cold\s+fury|quiet\s+anger)\b/i.test(aiEmotion || ''));
+
+    const hasExcitedCue = EXCITED_RE.test(speakerAttributedAll);
+
+    if (hasRestrainedMarker && hasSpeakerRestrainedAngerContext && !isShouting) {
       chosenTone = 'restrained';
       secondaryTone = 'angry';
-      reason = 'Detected angry character trying to remain calm (restrained, tense anger).';
-    } else if (hasRestrainedMarker) {
-      chosenTone = 'restrained';
-      reason = 'Detected emotionally restrained delivery cue.';
-    } else if (RELIEVED_RE.test(combinedAll)) {
+      if (!chosenDelivery) {
+        chosenDelivery = 'controlled';
+        deliveryModifiers = ['controlled', 'restrained'];
+      }
+      reason = 'Detected angry character speaking with calm/controlled restraint.';
+    } else if (hasExcitedCue) {
+      chosenTone = 'excited';
+      reason = 'Detected excited/enthusiastic emotion (independent of volume/shouting).';
+    } else if (RELIEVED_RE.test(speakerAttributedAll)) {
       chosenTone = 'relieved';
-      if (/\b(embarrass|fluster|blush|looks?\s+away)\b/i.test(combinedAll)) {
+      if (/\b(embarrass|fluster|blush|looks?\s+away)\b/i.test(speakerAttributedAll)) {
         secondaryTone = 'embarrassed';
-      } else if (VULNERABLE_RE.test(combinedAll) || /\b(actually\s+mine|first\s+time|emotional|quietly)\b/i.test(combinedAll)) {
+      } else if (
+        VULNERABLE_RE.test(speakerAttributedAll) ||
+        /\b(actually\s+mine|first\s+time|emotional|quietly)\b/i.test(speakerAttributedAll)
+      ) {
         secondaryTone = 'vulnerable';
       } else {
         secondaryTone = 'sincere';
@@ -1191,22 +1729,17 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
         secondaryTone = 'vulnerable';
       }
       reason = 'Detected sincere, remorseful apology.';
-    } else if (
-      beatAnalysis.hasAngerCue ||
-      /\b(angry|angrily|furious(?:ly)?|fury|livid|seething|temper|get\s+out|shut\s+up|stay\s+(?:back|away)|you\s+ruined\b[^.!?\n]*!)\b/i.test(
-        combinedAll
-      )
-    ) {
+    } else if (hasGenuineSpeakerAngerCue) {
       chosenTone = 'angry';
-      reason = 'Detected genuine anger cue.';
-    } else if (IRRITATED_RE.test(combinedAll) || beatAnalysis.detectedEmotion === 'frustrated') {
-      chosenTone =
-        IRRITATED_RE.test(combinedAll) && !/\b(frustrat|exasperat|for\s+heaven)\b/i.test(combinedAll)
-          ? 'irritated'
-          : 'frustrated';
-      reason = `Detected ${chosenTone} tone from dialogue/action.`;
+      reason = 'Detected speaker-attributed anger cue.';
+    } else if (FRUSTRATED_SPEAKER_RE.test(speakerAttributedAll) || beatAnalysis.detectedEmotion === 'frustrated') {
+      chosenTone = 'frustrated';
+      reason = 'Detected speaker frustration cue.';
+    } else if (IRRITATED_RE.test(speakerAttributedAll)) {
+      chosenTone = 'irritated';
+      reason = 'Detected irritated tone from dialogue/action.';
     } else if (
-      EXHAUSTED_RE.test(combinedAll) &&
+      EXHAUSTED_RE.test(speakerAttributedAll) &&
       !(
         /\byou\s+(?:look|seem|sound)\s+(?:so\s+|really\s+)?(?:exhausted|tired|drained|worn\s+out|pale)\b/i.test(
           cleanSpoken
@@ -1215,46 +1748,56 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     ) {
       chosenTone = 'exhausted';
       reason = 'Detected physical or emotional exhaustion cue.';
-    } else if (VULNERABLE_RE.test(combinedAll)) {
+    } else if (AFRAID_SPEAKER_RE.test(speakerAttributedAll)) {
+      chosenTone = 'afraid';
+      reason = 'Detected speaker fear/dread cue.';
+    } else if (VULNERABLE_RE.test(speakerAttributedAll)) {
       chosenTone = 'vulnerable';
       if (/\b(hesitat|pause|swallow)\b/i.test(combinedAction)) {
         secondaryTone = 'hesitant';
       }
       reason = 'Detected vulnerable, personal emotional meaning.';
-    } else if (DISAPPOINTED_RE.test(combinedAll)) {
+    } else if (DISAPPOINTED_RE.test(speakerAttributedAll)) {
       chosenTone = 'disappointed';
       reason = 'Detected disappointment cue.';
     } else if (beatAnalysis.hasSadnessCue) {
       chosenTone = 'sad';
       reason = 'Detected sadness cue.';
-    } else if (SHY_RE.test(combinedAll)) {
+    } else if (SHY_RE.test(speakerAttributedAll)) {
       chosenTone = 'shy';
       reason = 'Detected shy/bashful cue.';
     } else if (beatAnalysis.detectedEmotion === 'embarrassed') {
       chosenTone = 'embarrassed';
       reason = 'Detected embarrassment cue.';
-    } else if (ANXIOUS_RE.test(combinedAll)) {
+    } else if (ANXIOUS_RE.test(speakerAttributedAll)) {
       chosenTone = 'anxious';
       reason = 'Detected anxious/uneasy cue.';
     } else if (beatAnalysis.detectedEmotion === 'nervous') {
       chosenTone =
-        WORRIED_SPECIFIC_RE.test(combinedAll) && !/\b(stammer|stutter|fidget|nervous)\b/i.test(combinedAll)
+        WORRIED_SPECIFIC_RE.test(speakerAttributedAll) && !/\b(stammer|stutter|fidget|nervous)\b/i.test(speakerAttributedAll)
           ? 'worried'
           : 'nervous';
       reason = `Detected ${chosenTone} cue.`;
-    } else if (WORRIED_SPECIFIC_RE.test(combinedAll)) {
+    } else if (CONCERNED_SPECIFIC_RE.test(speakerAttributedAll)) {
+      chosenTone = 'concerned';
+      if (!chosenDelivery) {
+        chosenDelivery = 'calm';
+        deliveryModifiers = ['calm', 'measured'];
+      }
+      reason = 'Detected speaker concern cue.';
+    } else if (WORRIED_SPECIFIC_RE.test(speakerAttributedAll)) {
       chosenTone = 'worried';
       if (TENDER_RE.test(combinedAction) || /\b(exhausted|pale|hurt)\b/i.test(cleanSpoken)) {
         secondaryTone = 'tender';
       }
       reason = 'Detected worry/concern cue.';
-    } else if (EXCITED_RE.test(combinedAll)) {
-      chosenTone = 'excited';
-      reason = 'Detected excited/enthusiastic cue.';
+    } else if (SYMPATHETIC_RE.test(speakerAttributedAll)) {
+      chosenTone = 'sympathetic';
+      reason = 'Detected sympathetic emotion cue.';
     } else if (beatAnalysis.hasSurpriseCue) {
       chosenTone = 'surprised';
       reason = 'Detected surprise cue.';
-    } else if (REASSURING_RE.test(combinedAll)) {
+    } else if (REASSURING_RE.test(speakerAttributedAll)) {
       chosenTone = 'reassuring';
       reason = 'Detected reassuring cue.';
     } else if (TENDER_RE.test(combinedAction)) {
@@ -1263,7 +1806,7 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     } else if (beatAnalysis.detectedEmotion === 'affectionate') {
       chosenTone = 'affectionate';
       reason = 'Detected affectionate/warm cue.';
-    } else if (PLAYFUL_RE.test(combinedAll)) {
+    } else if (PLAYFUL_RE.test(speakerAttributedAll)) {
       chosenTone = 'playful';
       reason = 'Detected playful/teasing cue.';
     } else if (
@@ -1278,14 +1821,25 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
       beatAnalysis.detectedEmotion === 'happy' ||
       beatAnalysis.detectedEmotion === 'smiling'
     ) {
-      chosenTone = /\b(warm|delighted|joy|glad|cheerful)\b/i.test(combinedAll)
+      chosenTone = /\b(warm|delighted|joy|glad|cheerful)\b/i.test(speakerAttributedAll)
         ? 'sincere'
         : 'amused';
       reason = 'Detected upbeat warm/amused emotion.';
-    } else if (HESITANT_RE.test(combinedAll)) {
+    } else if (SERIOUS_CONFIDENTIAL_RE.test(combinedAll)) {
+      chosenTone = /\b(concerned)\b/i.test(aiEmotion || '') ? 'concerned' : 'serious';
+      if (!chosenDelivery) {
+        chosenDelivery = 'calm';
+        deliveryModifiers = ['calm', 'controlled', 'measured'];
+      }
+      reason =
+        'Detected serious, candid, controlled explanation of a sensitive situation (not anger).';
+    } else if (hasRestrainedMarker) {
+      chosenTone = 'restrained';
+      reason = 'Detected emotionally restrained delivery cue.';
+    } else if (HESITANT_RE.test(speakerAttributedAll)) {
       chosenTone = 'hesitant';
       reason = 'Detected hesitant/tentative delivery cue.';
-    } else if (SKEPTICAL_RE.test(combinedAll)) {
+    } else if (SKEPTICAL_RE.test(speakerAttributedAll)) {
       chosenTone = 'skeptical';
       reason = 'Detected skepticism cue.';
     } else if (beatAnalysis.detectedEmotion === 'curious') {
@@ -1304,34 +1858,38 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
   }
 
   // Priority C: Reuse rich structured emotion/expression metadata from NovelCraft AI
-  // (now supports all 23+ vocal emotion categories + mixed emotions, still validated against contradictions!)
+  // Validated against contradictions AND third-party emotion misattribution!
   if (!chosenTone && (aiEmotion || aiExpression)) {
     const rawMeta = (aiEmotion || aiExpression || '').trim();
     const contra = isExpressionContradictoryToBeat(rawMeta, beatAnalysis);
+    const parsedMeta = parseRichEmotionMetadata(rawMeta);
+    const isThirdPartyAngerFalsePositive =
+      parsedMeta.primary === 'angry' &&
+      hasThirdPartyOrDiscussedEmotion &&
+      !hasGenuineSpeakerAngerCue;
 
-    if (!contra.contradictory) {
-      const parsedMeta = parseRichEmotionMetadata(rawMeta);
-      if (parsedMeta.primary) {
-        if (parsedMeta.primary === 'curious' && beatAnalysis.isCalmQuestion) {
-          // Protect plain logistical questions from false curiosity tagging
-        } else if (parsedMeta.primary === 'confident' && beatAnalysis.isCalmOrExplanatory) {
-          // Protect plain calm explanations
-        } else {
-          chosenTone = parsedMeta.primary;
-          secondaryTone = parsedMeta.secondary;
-          source = 'auto_metadata';
-          reason = `Reused non-contradictory story metadata ("${rawMeta}").`;
-        }
+    if (!contra.contradictory && !isThirdPartyAngerFalsePositive && parsedMeta.primary) {
+      if (parsedMeta.primary === 'curious' && beatAnalysis.isCalmQuestion) {
+        // Protect plain logistical questions from false curiosity tagging
+      } else if (parsedMeta.primary === 'confident' && beatAnalysis.isCalmOrExplanatory) {
+        // Protect plain calm explanations
+      } else {
+        chosenTone = parsedMeta.primary;
+        secondaryTone = parsedMeta.secondary;
+        source = 'auto_metadata';
+        reason = `Reused non-contradictory story metadata ("${rawMeta}").`;
       }
     }
   }
 
-  // Priority D: Pure vocal delivery (whispering / shouting)
+  // Priority D: Pure vocal delivery (whispering / shouting / explicit non-natural delivery)
   if (!chosenTone && isWhispering) {
     chosenTone = 'whispering';
+    chosenDelivery = 'whispering';
     reason = 'Detected whispered delivery.';
   } else if (!chosenTone && isShouting) {
     chosenTone = 'shouting';
+    chosenDelivery = 'shouting';
     reason = 'Detected raised/shouting delivery.';
   }
 
@@ -1344,16 +1902,21 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     )
   ) {
     chosenTone = 'calm';
+    chosenDelivery = 'gentle';
     reason = 'Applied gentle, serene delivery matching speaker character and line.';
   }
 
-  // Priority F: Consecutive beat continuity for the same speaker when emotion hasn't meaningfully shifted
+  // Priority F: Consecutive beat continuity for the same speaker ONLY when emotion hasn't shifted
+  // (never carry a stale angry/shouting tone onto a calm/explanatory or third-party-discussion line!)
   const hasExplicitCalmReset =
     NEUTRAL_RESET_RE.test(combinedAll) ||
-    /\b(calms?\s+down|relaxes?|settles?\s+back|smiles?\s+warmly|matter[- ]of[- ]factly|calmly|evenly)\b/i.test(
-      combinedAction
+    /\b(calms?\s+down|relaxes?|settles?\s+back|smiles?\s+warmly|matter[- ]of[- ]factly|calmly|evenly|plainly|being\s+plain)\b/i.test(
+      combinedAll
     ) ||
-    /\b(calm|neutral)\b/i.test(aiEmotion || '');
+    /\b(calm|neutral|serious|concerned)\b/i.test(aiEmotion || '') ||
+    (hasThirdPartyOrDiscussedEmotion &&
+      previousTtsTone?.toneKey === 'angry' &&
+      !hasGenuineSpeakerAngerCue);
 
   if (
     !chosenTone &&
@@ -1365,19 +1928,34 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
     !hasExplicitCalmReset
   ) {
     const prevKey = previousTtsTone.toneKey as TtsEmotionToneKey;
+    const prevDelivery = previousTtsTone.delivery || chosenDelivery;
     const prevInstr =
       getToneInstructionForKey(
         prevKey,
         tendencies,
-        { whispering: isWhispering, shouting: isShouting },
+        {
+          whispering: isWhispering,
+          shouting: isShouting,
+          explicitDelivery: prevDelivery,
+          deliveryModifiers,
+          hasHeatedAngerCue: prevKey === 'angry',
+        },
         combinedAll
       ) ||
       previousTtsTone.instructionTag?.replace(/^\[|\]$/g, '') ||
       null;
 
     if (prevInstr) {
+      const prevEmotion =
+        (previousTtsTone.emotion as TtsSpeakerEmotion | undefined) ||
+        mapToneKeyToSpeakerEmotion(prevKey);
       return {
         toneKey: prevKey,
+        emotion: prevEmotion,
+        delivery: prevDelivery,
+        deliveryModifiers,
+        vocalEvents: extractedVocalEvents,
+        voiceDirectionSummary: formatVoiceDirectionSummary(prevEmotion, prevDelivery, prevKey),
         instructionText: prevInstr,
         instructionTag: formatFishAudioInstructionTag(prevInstr, model),
         source: 'preserved_consecutive',
@@ -1389,28 +1967,184 @@ export function analyzeDialogueEmotionalTone(input: TtsToneAnalysisInput): TtsTo
 
   // Priority G: Neutral restraint — ordinary matter-of-fact dialogue stays untagged!
   if (!chosenTone) {
+    const { intention, intensity } = inferIndependentIntentionAndIntensity(
+      cleanSpoken,
+      'neutral',
+      chosenDelivery || 'natural'
+    );
     return {
       toneKey: 'neutral',
+      emotion: 'neutral',
+      intention,
+      delivery: chosenDelivery || 'natural',
+      deliveryModifiers,
+      intensity,
+      ...(performanceMode ? { performanceMode } : {}),
+      vocalEvents: extractedVocalEvents,
+      voiceDirectionSummary: null,
       instructionText: null,
       instructionTag: null,
       source: 'neutral_natural',
-      reason: 'Neutral dialogue uses natural voice delivery without unnecessary tags.',
+      reason: isNaturalPerformanceMode
+        ? 'Natural Performance Mode: clean conversational dialogue without automatic emotion tags.'
+        : 'Neutral dialogue uses natural voice delivery without unnecessary tags.',
       modelSyntax: 'square_bracket_natural_language',
     };
   }
 
-  const instructionText = getToneInstructionForKey(
+  const resolvedEmotion = mapToneKeyToSpeakerEmotion(chosenTone, secondaryTone);
+  if (!chosenDelivery && DELIVERY_ONLY_TONE_KEYS.has(chosenTone)) {
+    chosenDelivery = chosenTone as TtsVocalDelivery;
+  }
+
+  const { intention: resolvedIntention, intensity: resolvedIntensity } =
+    inferIndependentIntentionAndIntensity(
+      cleanSpoken,
+      resolvedEmotion,
+      chosenDelivery || 'natural'
+    );
+
+  // Guard against inferring speaker emotion solely from an emotion mentioned about someone else
+  // (e.g. "He looked so serious", "She was sad", "Don't be angry") when no speaker action/delivery cue confirms it!
+  const mentionedOnlyMatch = MENTIONED_THIRD_PARTY_EMOTION_RE.exec(cleanSpoken);
+  if (
+    mentionedOnlyMatch &&
+    !combinedAction &&
+    !aiVocalDelivery &&
+    !hasGenuineSpeakerAngerCue &&
+    !isWhispering &&
+    !isShouting
+  ) {
+    const mentionedWord = (mentionedOnlyMatch[1] || mentionedOnlyMatch[2] || '').toLowerCase();
+    const mentionedMatchesChosen =
+      mentionedWord === resolvedEmotion ||
+      (mentionedWord === 'mad' && resolvedEmotion === 'angry') ||
+      (mentionedWord === 'furious' && resolvedEmotion === 'angry') ||
+      (mentionedWord === 'scared' && resolvedEmotion === 'afraid') ||
+      (mentionedWord === 'upset' && (resolvedEmotion === 'sad' || resolvedEmotion === 'angry'));
+    if (mentionedMatchesChosen) {
+      return {
+        toneKey: 'neutral',
+        emotion: 'neutral',
+        intention: resolvedIntention,
+        delivery: 'natural',
+        deliveryModifiers: [],
+        intensity: 'low',
+        ...(performanceMode ? { performanceMode } : {}),
+        vocalEvents: extractedVocalEvents,
+        voiceDirectionSummary: null,
+        instructionText: null,
+        instructionTag: null,
+        source: 'neutral_natural',
+        reason: `Ignored mentioned/third-party emotion ("${mentionedWord}") in dialogue; using natural delivery.`,
+        modelSyntax: 'square_bracket_natural_language',
+      };
+    }
+  }
+
+  // Natural Performance Mode (default for S3 Pro, selectable for any character):
+  // Preserve independent emotion/intention/delivery/intensity diagnostics,
+  // but emit ZERO automatic emotion or delivery tags so spoken dialogue stays clean & natural!
+  if (isNaturalPerformanceMode) {
+    return {
+      toneKey: chosenTone,
+      ...(secondaryTone ? { secondaryToneKey: secondaryTone } : {}),
+      emotion: resolvedEmotion,
+      intention: resolvedIntention,
+      delivery: chosenDelivery || 'natural',
+      deliveryModifiers,
+      intensity: resolvedIntensity,
+      performanceMode: 'natural',
+      vocalEvents: extractedVocalEvents,
+      voiceDirectionSummary: null,
+      instructionText: null,
+      instructionTag: null,
+      source: 'neutral_natural',
+      reason:
+        'Natural Performance Mode: sending clean dialogue without automatic emotion or delivery tags.',
+      modelSyntax: 'square_bracket_natural_language',
+    };
+  }
+
+  // S3 Pro Minimal Direction Mode: keep directions strictly understated and high-confidence.
+  // Never translate bare/low-confidence "serious", "confident", "curious", or "concerned"
+  // into forceful bracket tags unless explicit delivery metadata/cues request a distinct vocal style!
+  if (isS3ProMinimalDirection) {
+    const hasExplicitDeliverySignal = Boolean(
+      aiVocalDelivery?.trim() ||
+        inlineCues?.trim() ||
+        isWhispering ||
+        isShouting ||
+        hasExplicitSarcasmCue ||
+        deliveryAnalysis.primary
+    );
+    const isOverusedForcefulLabel =
+      chosenTone === 'serious' ||
+      chosenTone === 'confident' ||
+      chosenTone === 'curious' ||
+      chosenTone === 'concerned' ||
+      chosenTone === 'calm';
+    if (isOverusedForcefulLabel && !hasExplicitDeliverySignal) {
+      return {
+        toneKey: chosenTone,
+        ...(secondaryTone ? { secondaryToneKey: secondaryTone } : {}),
+        emotion: resolvedEmotion,
+        intention: resolvedIntention,
+        delivery: chosenDelivery || 'natural',
+        deliveryModifiers,
+        intensity: 'low',
+        performanceMode: 'minimal_direction',
+        vocalEvents: extractedVocalEvents,
+        voiceDirectionSummary: null,
+        instructionText: null,
+        instructionTag: null,
+        source: 'neutral_natural',
+        reason: `Minimal Direction Mode: suppressed unnecessary [${chosenTone}] tag for natural conversational delivery.`,
+        modelSyntax: 'square_bracket_natural_language',
+      };
+    }
+  }
+
+  let instructionText = getToneInstructionForKey(
     chosenTone,
     tendencies,
-    { whispering: isWhispering, shouting: isShouting },
+    {
+      whispering: isWhispering,
+      shouting: isShouting,
+      explicitDelivery: chosenDelivery,
+      deliveryModifiers,
+      hasHeatedAngerCue,
+    },
     combinedAll,
     secondaryTone
   );
+
+  // In S3 Pro Minimal Direction mode, avoid sending the forceful literal word "serious" in TTS tags
+  // when delivery is calm/conversational/quiet — express the delivery itself instead.
+  if (isS3ProMinimalDirection && instructionText && /^serious\b/i.test(instructionText)) {
+    const deliveryOnly = instructionText
+      .replace(/^serious\s*,?\s*/i, '')
+      .trim();
+    instructionText = deliveryOnly || 'calm, measured';
+  }
+
   const instructionTag = formatFishAudioInstructionTag(instructionText, model);
 
   return {
     toneKey: chosenTone,
     ...(secondaryTone ? { secondaryToneKey: secondaryTone } : {}),
+    emotion: resolvedEmotion,
+    intention: resolvedIntention,
+    delivery: chosenDelivery || 'natural',
+    deliveryModifiers,
+    intensity: resolvedIntensity,
+    ...(performanceMode ? { performanceMode } : {}),
+    vocalEvents: extractedVocalEvents,
+    voiceDirectionSummary: formatVoiceDirectionSummary(
+      resolvedEmotion,
+      chosenDelivery,
+      chosenTone
+    ),
     instructionText,
     instructionTag,
     source,
@@ -1469,9 +2203,10 @@ function splitByMidLineEmotionalShift(
   cleanText: string,
   baseInput: TtsToneAnalysisInput
 ): Array<{ text: string; resolution: TtsToneResolution }> | null {
-  // Never split when manual override or auto-tone is off
+  // Never split in Natural Performance Mode or when manual override / auto-tone is off
   const manualNorm = baseInput.manualToneOverride?.trim().toLowerCase();
   if (
+    baseInput.performanceMode === 'natural' ||
     baseInput.autoToneEnabled === false ||
     (manualNorm && manualNorm !== 'auto')
   ) {
@@ -1718,8 +2453,10 @@ export function buildTtsDeliveryPlan(input: TtsToneAnalysisInput): TtsDeliveryPl
       }
     }
 
-    // Compute per-segment emotional resolution (inheriting continuity across pauses so the
-    // speaker doesn't sound like a disconnected recording, while allowing segment-level shifts!)
+    // Compute per-segment emotional resolution:
+    // Keep pause-separated clauses of ONE continuous speech turn coherent with `overallResolution`
+    // unless a clause carries an explicit inline delivery shift (e.g. [whispers], [shouting],
+    // [hesitates], [voice trembling]) or has an explicit manual override.
     let segResolution: TtsToneResolution;
     const isSingleUnmodifiedSegment =
       speechDraftCount === 1 &&
@@ -1734,57 +2471,83 @@ export function buildTtsDeliveryPlan(input: TtsToneAnalysisInput): TtsDeliveryPl
 
       if (hasExplicitManualOverride) {
         segResolution = overallResolution;
-      } else {
+      } else if (
+        input.performanceMode !== 'natural' &&
+        (draft.forcedDeliveryTone ||
+          (draft.extraModifierText && input.autoToneEnabled !== false))
+      ) {
         const segmentAnalysis = analyzeDialogueEmotionalTone({
           ...input,
           dialogueText: draftCleanSpoken || rawWithInlineTags,
-          // Keep full narration on first segment; on later segments after a pause, prioritize the
-          // segment's own emotional meaning while keeping rolling speaker continuity!
           narrationText: seenSpeechDrafts === 1 ? input.narrationText : '',
           aiEmotion: seenSpeechDrafts === 1 ? input.aiEmotion : null,
           aiExpression: seenSpeechDrafts === 1 ? input.aiExpression : null,
+          aiVocalDelivery: seenSpeechDrafts === 1 ? input.aiVocalDelivery : null,
           previousTtsTone: rollingPrevTone,
         });
-
-        if (
+        const isWhisp = draft.forcedDeliveryTone === 'whispering';
+        const isShout = draft.forcedDeliveryTone === 'shouting';
+        const effectiveToneKey: TtsEmotionToneKey =
           draft.forcedDeliveryTone ||
-          (draft.extraModifierText && input.autoToneEnabled !== false)
-        ) {
-          const isWhisp = draft.forcedDeliveryTone === 'whispering';
-          const isShout = draft.forcedDeliveryTone === 'shouting';
-          const effectiveToneKey: TtsEmotionToneKey =
-            draft.forcedDeliveryTone ||
-            (segmentAnalysis.toneKey !== 'disabled' && segmentAnalysis.toneKey !== 'custom'
-              ? segmentAnalysis.toneKey
-              : 'neutral');
-          const mergedInstr = getToneInstructionForKey(
-            effectiveToneKey,
-            tendencies,
-            {
-              whispering: isWhisp,
-              shouting: isShout,
-              extraModifierText: draft.extraModifierText,
-            },
-            draftCleanSpoken,
-            segmentAnalysis.toneKey !== effectiveToneKey &&
-              segmentAnalysis.toneKey !== 'neutral' &&
-              segmentAnalysis.toneKey !== 'disabled' &&
-              segmentAnalysis.toneKey !== 'custom'
-              ? segmentAnalysis.toneKey
-              : segmentAnalysis.secondaryToneKey
-          );
-          const mergedTag = formatFishAudioInstructionTag(mergedInstr, input.model);
-          segResolution = {
-            ...segmentAnalysis,
-            toneKey: effectiveToneKey,
-            instructionText: mergedInstr,
-            instructionTag: mergedTag,
-            source: 'auto_context',
-            reason: `Applied inline delivery cue (${draft.appliedCueIds.join(', ')}).`,
-          };
-        } else {
-          segResolution = segmentAnalysis;
-        }
+          (segmentAnalysis.toneKey !== 'disabled' && segmentAnalysis.toneKey !== 'custom'
+            ? segmentAnalysis.toneKey
+            : 'neutral');
+        const effectiveDelivery: TtsVocalDelivery | null = isWhisp
+          ? 'whispering'
+          : isShout
+          ? 'shouting'
+          : draft.forcedDeliveryTone === 'hesitant'
+          ? 'hesitant'
+          : segmentAnalysis.delivery || null;
+        const mergedInstr = getToneInstructionForKey(
+          effectiveToneKey,
+          tendencies,
+          {
+            whispering: isWhisp,
+            shouting: isShout,
+            extraModifierText: draft.extraModifierText,
+            explicitDelivery: effectiveDelivery,
+            deliveryModifiers: effectiveDelivery ? [effectiveDelivery] : [],
+          },
+          draftCleanSpoken,
+          segmentAnalysis.toneKey !== effectiveToneKey &&
+            segmentAnalysis.toneKey !== 'neutral' &&
+            segmentAnalysis.toneKey !== 'disabled' &&
+            segmentAnalysis.toneKey !== 'custom'
+            ? segmentAnalysis.toneKey
+            : segmentAnalysis.secondaryToneKey
+        );
+        const mergedTag = formatFishAudioInstructionTag(mergedInstr, input.model);
+        const mergedEmotion = mapToneKeyToSpeakerEmotion(
+          effectiveToneKey,
+          segmentAnalysis.toneKey !== effectiveToneKey &&
+            segmentAnalysis.toneKey !== 'neutral' &&
+            segmentAnalysis.toneKey !== 'disabled' &&
+            segmentAnalysis.toneKey !== 'custom'
+            ? segmentAnalysis.toneKey
+            : segmentAnalysis.secondaryToneKey
+        );
+        segResolution = {
+          ...segmentAnalysis,
+          toneKey: effectiveToneKey,
+          emotion: mergedEmotion,
+          delivery: effectiveDelivery,
+          deliveryModifiers: effectiveDelivery ? [effectiveDelivery] : [],
+          voiceDirectionSummary: formatVoiceDirectionSummary(
+            mergedEmotion,
+            effectiveDelivery,
+            effectiveToneKey
+          ),
+          instructionText: mergedInstr,
+          instructionTag: mergedTag,
+          source: 'auto_context',
+          reason: `Applied inline delivery cue (${draft.appliedCueIds.join(', ')}).`,
+        };
+      } else {
+        // Pure pause-separated clause inside a single cohesive spoken line:
+        // preserve the line's coherent emotion & delivery (so "[pause] ... he'll be angry ... [pause] At himself."
+        // stays consistently calm/serious across every pause without fragment-level drift!).
+        segResolution = overallResolution;
       }
     }
 
@@ -1796,6 +2559,8 @@ export function buildTtsDeliveryPlan(input: TtsToneAnalysisInput): TtsDeliveryPl
       rollingPrevTone = {
         speaker: input.speaker,
         toneKey: segResolution.toneKey,
+        emotion: segResolution.emotion,
+        delivery: segResolution.delivery,
         instructionTag: segResolution.instructionTag,
       };
     }

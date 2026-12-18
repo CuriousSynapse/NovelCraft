@@ -2005,6 +2005,7 @@ export class DeepSeekParser {
     narration?: string;
     speakerExpression?: string;
     speakerEmotion?: string;
+    speakerVocalDelivery?: string;
     protagonistExpression?: string;
     protagonistEmotion?: string;
     choices: StoryChoice[];
@@ -2339,6 +2340,7 @@ export class DeepSeekParser {
       characterId?: string;
       expression?: string;
       emotion?: string;
+      vocalDelivery?: string;
       protagonistExpression?: string;
       protagonistEmotion?: string;
       treatNarratorExplicitlyAsBlock?: boolean;
@@ -2510,6 +2512,11 @@ export class DeepSeekParser {
                   (resolvedSubSpk && rawSpkClean && resolvedSubSpk.toLowerCase() === rawSpkClean.toLowerCase())
                     ? params.emotion
                     : undefined,
+                ...(params.vocalDelivery &&
+                (bIdx === 0 ||
+                  (resolvedSubSpk && rawSpkClean && resolvedSubSpk.toLowerCase() === rawSpkClean.toLowerCase()))
+                  ? { vocalDelivery: params.vocalDelivery }
+                  : {}),
                 protagonistExpression:
                   params.protagonistExpression ||
                   (segments.length === 0 ? topProtagonistExpr : undefined),
@@ -2545,6 +2552,7 @@ export class DeepSeekParser {
         characterId: params.characterId,
         expression: params.expression,
         ...(params.emotion ? { emotion: params.emotion } : {}),
+        ...(params.vocalDelivery ? { vocalDelivery: params.vocalDelivery } : {}),
         protagonistExpression:
           params.protagonistExpression || (segments.length === 0 ? topProtagonistExpr : undefined),
         ...(params.protagonistEmotion || (segments.length === 0 && topProtagonistEmotion)
@@ -2616,6 +2624,12 @@ export class DeepSeekParser {
           characterId: seg.characterId,
           expression: typeof seg.expression === 'string' ? seg.expression.trim() || undefined : undefined,
           emotion: typeof seg.emotion === 'string' ? seg.emotion.trim() || undefined : undefined,
+          vocalDelivery:
+            typeof seg.vocalDelivery === 'string'
+              ? seg.vocalDelivery.trim() || undefined
+              : typeof seg.delivery === 'string'
+              ? seg.delivery.trim() || undefined
+              : undefined,
           protagonistExpression: segProtExpr || (idx === 0 ? topProtagonistExpr : undefined),
           protagonistEmotion: segProtEmotion || (idx === 0 ? topProtagonistEmotion : undefined),
           treatNarratorExplicitlyAsBlock: true,
@@ -2657,6 +2671,12 @@ export class DeepSeekParser {
             characterId: blk.characterId,
             expression: typeof blk.expression === 'string' ? blk.expression.trim() || undefined : undefined,
             emotion: typeof blk.emotion === 'string' ? blk.emotion.trim() || undefined : undefined,
+            vocalDelivery:
+              typeof blk.vocalDelivery === 'string'
+                ? blk.vocalDelivery.trim() || undefined
+                : typeof blk.delivery === 'string'
+                ? blk.delivery.trim() || undefined
+                : undefined,
             protagonistExpression: blkProtExpr,
             protagonistEmotion: blkProtEmotion,
             treatNarratorExplicitlyAsBlock: true,
@@ -2698,6 +2718,12 @@ export class DeepSeekParser {
           characterId: item.characterId,
           expression: typeof item.expression === 'string' ? item.expression.trim() || undefined : undefined,
           emotion: typeof item.emotion === 'string' ? item.emotion.trim() || undefined : undefined,
+          vocalDelivery:
+            typeof item.vocalDelivery === 'string'
+              ? item.vocalDelivery.trim() || undefined
+              : typeof item.delivery === 'string'
+              ? item.delivery.trim() || undefined
+              : undefined,
           protagonistExpression: itemProtExpr,
           protagonistEmotion: itemProtEmotion,
           treatNarratorExplicitlyAsBlock: true,
@@ -2712,6 +2738,12 @@ export class DeepSeekParser {
           rawText: rawDlgStr,
           expression: typeof parsed.expression === 'string' ? parsed.expression.trim() || undefined : undefined,
           emotion: typeof parsed.emotion === 'string' ? parsed.emotion.trim() || undefined : undefined,
+          vocalDelivery:
+            typeof parsed.vocalDelivery === 'string'
+              ? parsed.vocalDelivery.trim() || undefined
+              : typeof parsed.delivery === 'string'
+              ? parsed.delivery.trim() || undefined
+              : undefined,
           protagonistExpression: topProtagonistExpr,
           protagonistEmotion: topProtagonistEmotion,
         });
@@ -2753,6 +2785,7 @@ export class DeepSeekParser {
       narration: first.narration,
       speakerExpression: first.expression,
       speakerEmotion: first.emotion,
+      speakerVocalDelivery: first.vocalDelivery,
       protagonistExpression: first.protagonistExpression || topProtagonistExpr,
       protagonistEmotion: first.protagonistEmotion || topProtagonistEmotion,
       choices: rawChoices,
@@ -2907,6 +2940,8 @@ export class DeepSeekParser {
           speaker: structured.speaker,
           dialogue: structured.dialogue,
           narration: structured.narration,
+          ...(structured.speakerEmotion ? { emotion: structured.speakerEmotion } : {}),
+          ...(structured.speakerVocalDelivery ? { vocalDelivery: structured.speakerVocalDelivery } : {}),
           protagonistExpression: structured.protagonistExpression,
           ...(structured.protagonistEmotion ? { protagonistEmotion: structured.protagonistEmotion } : {}),
           choices: isDecisionPoint ? structured.choices : undefined,

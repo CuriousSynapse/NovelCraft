@@ -4,6 +4,7 @@ import {
   BookRecord,
   ExplicitLocationTransitionTarget,
   ImportedStoryRecord,
+  MapLocationRecord,
   SceneConfig,
 } from '../../types/vn';
 import {
@@ -28,6 +29,7 @@ import {
   ChevronRight,
   Clock,
   Compass,
+  Map as MapIcon,
   MapPin,
   PlusCircle,
   Search,
@@ -40,12 +42,14 @@ interface LocationSelectorModalProps {
   activeStory?: ImportedStoryRecord | null;
   savedScenes: SceneConfig[];
   backgrounds: BackgroundAsset[];
+  mapLocations?: MapLocationRecord[];
   currentBackgroundId?: string;
   currentLocationName?: string;
   currentSceneId?: string;
   currentBackground?: BackgroundAsset | null;
   isGenerating?: boolean;
   onSelectDestination: (target: ExplicitLocationTransitionTarget) => void;
+  onOpenWorldMap?: () => void;
   onClose: () => void;
 }
 
@@ -54,12 +58,14 @@ export const LocationSelectorModal: React.FC<LocationSelectorModalProps> = ({
   activeStory,
   savedScenes,
   backgrounds,
+  mapLocations = [],
   currentBackgroundId,
   currentLocationName,
   currentSceneId,
   currentBackground,
   isGenerating = false,
   onSelectDestination,
+  onOpenWorldMap,
   onClose,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -74,6 +80,8 @@ export const LocationSelectorModal: React.FC<LocationSelectorModalProps> = ({
         activeStory,
         savedScenes,
         backgrounds,
+        mapLocations,
+        worldMapState: activeBook?.worldMapState || null,
         currentBackgroundId,
         currentLocationName,
         currentSceneId,
@@ -84,6 +92,7 @@ export const LocationSelectorModal: React.FC<LocationSelectorModalProps> = ({
       activeStory,
       savedScenes,
       backgrounds,
+      mapLocations,
       currentBackgroundId,
       currentLocationName,
       currentSceneId,
@@ -420,14 +429,29 @@ export const LocationSelectorModal: React.FC<LocationSelectorModalProps> = ({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close Go To Location selector"
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenWorldMap && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenWorldMap();
+                }}
+                className="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-amber-200 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <MapIcon className="w-3.5 h-3.5 text-amber-400" />
+                <span>World Map</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Go To Location selector"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Search Filter */}
